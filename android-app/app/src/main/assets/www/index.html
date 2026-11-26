@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>Splitwise P2P — Offline Mesh Expense Sharing</title>
+  <title>SettleMint — Nearby &amp; Cloud Expense Sharing</title>
   <meta name="description" content="Offline-first peer-to-peer expense splitting with local Wi-Fi database synchronization">
   <meta name="theme-color" content="#10b981">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -23,7 +23,7 @@
           <path d="M12 3v6M12 15v6M3 12h6M15 12h6" />
         </svg>
       </div>
-      <span>Splitwise <span style="color: var(--primary);">P2P</span></span>
+      <span>Settle<span style="color: var(--primary);">Mint</span></span>
     </div>
 
     <div class="header-actions">
@@ -43,10 +43,10 @@
         <span>Scan QR</span>
       </button>
 
-      <!-- Mesh / Sync Status Pill -->
-      <div class="status-pill" id="status-pill" onclick="switchView('view-network')" title="Click to view network sync status">
+      <!-- Network & Cloud Sync Status Pill -->
+      <div class="status-pill" id="status-pill" onclick="switchView('view-network')" title="Click to view Nearby &amp; Cloud status">
         <div class="status-dot" id="status-dot"></div>
-        <span id="status-text">Mesh</span>
+        <span id="status-text">Nearby</span>
       </div>
     </div>
   </header>
@@ -57,7 +57,7 @@
     <!-- Quick Install Banner -->
     <section class="install-banner" id="install-banner" style="display: none;">
       <div class="install-banner-text">
-        <h4>Install Splitwise P2P</h4>
+        <h4>Install SettleMint</h4>
         <p>Run 100% offline like a native app on your home screen</p>
       </div>
       <button class="btn-install-quick" id="btn-install-pwa">Install</button>
@@ -169,10 +169,10 @@
         <div class="empty-state" style="padding: 30px 16px;">
           <div class="empty-state-icon">💬</div>
           <h3>No Conversations Yet</h3>
-          <p>Create a group with your friends or discover nearby users running Splitwise P2P to chat directly offline!</p>
+          <p>Create a group with your friends or discover nearby &amp; cloud friends running SettleMint to chat directly!</p>
           <div style="display: flex; gap: 10px; justify-content: center; margin-top: 14px; flex-wrap: wrap;">
             <button class="btn btn-primary btn-sm" onclick="openModal('modal-create-group')">+ Create Group</button>
-            <button class="btn btn-secondary btn-sm" onclick="switchView('view-network')">📡 Discover Nearby Friends</button>
+            <button class="btn btn-secondary btn-sm" onclick="switchView('view-network')">📡 Find Friends</button>
           </div>
         </div>
       </div>
@@ -337,7 +337,7 @@
         <div class="profile-info-col">
           <div class="profile-name-title" id="profile-card-name">You</div>
           <div class="profile-meta-sub">
-            <span id="profile-card-dev-id">Device: ...</span> • <span style="color: var(--primary);">Mesh Active</span>
+            <span id="profile-card-dev-id">Device: ...</span> • <span style="color: var(--primary);">Sync Active</span>
           </div>
         </div>
         <div style="display: flex; gap: 8px; flex-shrink: 0;">
@@ -354,7 +354,7 @@
       <div class="menu-tabs-bar">
         <button class="menu-tab-btn active" data-subtab="tab-mesh" onclick="switchMenuSubTab('tab-mesh')">
           <span style="font-size: 1.05rem;">📡</span>
-          <span>Mesh Discover</span>
+          <span>Live Peers</span>
         </button>
         <button class="menu-tab-btn" data-subtab="tab-mongo" onclick="switchMenuSubTab('tab-mongo')">
           <span style="font-size: 1.05rem;">☁️</span>
@@ -402,7 +402,7 @@
         <!-- Discovered Peers Section Header -->
         <div class="section-header" style="margin-top: 18px;">
           <div style="display: flex; align-items: center; gap: 8px;">
-            <h3 class="section-title" style="font-size: 1rem;">Discovered Peers (Mesh &amp; Cloud)</h3>
+            <h3 class="section-title" style="font-size: 1rem;">Discovered Peers (Nearby &amp; Cloud)</h3>
             <span class="peer-count-badge" id="mesh-peer-count">0</span>
           </div>
           <button class="btn btn-secondary btn-sm" onclick="triggerManualSync()">🔄 Refresh</button>
@@ -498,7 +498,7 @@
             2. Open <strong>SQL Editor</strong> and run the <code>supabase_schema.sql</code> script from the repo.<br>
             3. Go to <strong>Project Settings → API</strong>, copy the <strong>Project URL</strong> &amp; <strong>anon public key</strong>, and paste above.<br>
             4. Tap <strong>Share Config</strong> (or <strong>Show QR → Copy Cloud Invite</strong>) to configure friends' phones in 1 tap!<br>
-            5. Connected cloud friends appear with live <strong>🟢 Online</strong> status in <strong>Mesh &amp; Cloud</strong> and <strong>Chat</strong> for remote 1-on-1 DMs.
+            5. Connected cloud friends appear with live <strong>🟢 Online</strong> status in <strong>Live Peers</strong> and <strong>Chat</strong> for remote 1-on-1 DMs.
           </div>
         </div>
       </div>
@@ -515,7 +515,7 @@
               🛡️
             </div>
             <div>
-              <h3 style="font-size: 1.05rem;">Splitwise P2P Local CA</h3>
+              <h3 style="font-size: 1.05rem;">SettleMint Local CA</h3>
               <span style="font-size: 0.78rem; color: var(--primary);">Verified Local Authority</span>
             </div>
           </div>
@@ -556,7 +556,7 @@
                 🚀
               </div>
               <div>
-                <div style="font-weight: 700; font-size: 1rem;">Splitwise P2P Native</div>
+                <div style="font-weight: 700; font-size: 1rem;">SettleMint Native</div>
                 <div style="font-size: 0.78rem; color: var(--text-dim);" id="app-version-label">v1.3.2 • FLAMEPOSEIDON/splitwise-p2p</div>
               </div>
             </div>
@@ -754,7 +754,7 @@
           </div>
         </div>
         <h2 style="font-size: 1.4rem; font-weight: 800; margin-top: 14px; margin-bottom: 6px; color: var(--text);">
-          Welcome to Splitwise <span style="color: var(--primary);">P2P</span>
+          Welcome to Settle<span style="color: var(--primary);">Mint</span>
         </h2>
         <p style="font-size: 0.85rem; color: var(--text-muted); line-height: 1.5; margin-造成: 0 auto;">
           Enter your name to register on this device. Your name will be used across all your groups, expense splits, and nearby mesh discovery.

@@ -422,7 +422,7 @@ window.openModal = openModal;
 window.closeModal = closeModal;
 window.switchView = switchView;
 
-document.querySelectorAll('.btn-close').forEach((btn) => {
+document.querySelectorAll('[data-close]').forEach((btn) => {
   btn.addEventListener('click', () => {
     const modalId = btn.getAttribute('data-close');
     if (modalId) closeModal(modalId);
@@ -477,7 +477,7 @@ window.switchMenuSubTab = switchMenuSubTab;
 function triggerManualSync() {
   if (isNativeApp && window.AndroidBridge && typeof window.AndroidBridge.syncNow === 'function') {
     window.AndroidBridge.syncNow();
-    showToast('🔄 Syncing mesh with nearby devices...');
+    showToast('🔄 Syncing nearby & cloud peers...');
   } else {
     showToast('🔄 Refreshing data...');
   }
@@ -587,7 +587,7 @@ if (isNativeApp) {
         loadMessages(state.activeChatConversationId);
       }
       if (state.activeView === 'view-chat') {
-        renderChatConversationChips(state.activeChatConversationId);
+        renderChatConversationChips(state.activeChatConversationId, false);
       }
       if (state.activeView === 'view-activity') {
         loadActivityFeed();
@@ -598,7 +598,7 @@ if (isNativeApp) {
     } else if (eventType && eventType.includes('PEER')) {
       loadInfo();
       if (state.activeView === 'view-chat') {
-        renderChatConversationChips(state.activeChatConversationId);
+        renderChatConversationChips(state.activeChatConversationId, false);
       }
     }
   };
@@ -871,8 +871,7 @@ function connectWebSocket() {
     state.ws = new WebSocket(wsUrl);
     state.ws.onopen = () => {
       state.wsConnected = true;
-      el.statusDot.className = 'status-dot online';
-      el.statusText.textContent = 'Wi-Fi Synced';
+      updateHeaderStatusPill();
       refreshData();
     };
     state.ws.onmessage = (event) => {
@@ -891,15 +890,40 @@ function connectWebSocket() {
     };
     state.ws.onclose = () => {
       state.wsConnected = false;
-      el.statusDot.className = 'status-dot';
-      el.statusText.textContent = 'Offline';
+      updateHeaderStatusPill();
       setTimeout(connectWebSocket, 4000);
     };
     state.ws.onerror = () => state.ws.close();
   } catch (_) {
+    updateHeaderStatusPill();
+    setTimeout(connectWebSocket, 4000);
+  }
+}
+
+function updateHeaderStatusPill() {
+  if (!el.statusDot || !el.statusText) return;
+  const cloud = state.cloudConfig;
+  const isCloudEnabled = Boolean(cloud && (cloud.enabled === true || cloud.mode === 'dual'));
+  if (isCloudEnabled) {
+    if (cloud.connected === true) {
+      el.statusDot.className = 'status-dot online';
+      el.statusText.textContent = 'Hybrid';
+    } else {
+      el.statusDot.className = 'status-dot syncing';
+      el.statusText.textContent = cloud.lastError ? 'Local Only' : 'Cloud...';
+    }
+    return;
+  }
+
+  if (isNativeApp) {
+    el.statusDot.className = 'status-dot online';
+    el.statusText.textContent = 'Nearby';
+  } else if (state.wsConnected) {
+    el.statusDot.className = 'status-dot online';
+    el.statusText.textContent = 'Wi-Fi';
+  } else {
     el.statusDot.className = 'status-dot';
     el.statusText.textContent = 'Offline';
-    setTimeout(connectWebSocket, 4000);
   }
 }
 
@@ -948,6 +972,7 @@ function renderInfo() {
 
   renderPeers(state.info.peers || []);
   updateActiveDirectChatHeaderStatus();
+  updateHeaderStatusPill();
 
   // Automatic onboarding: if user name was never configured, prompt them with Welcome Registration!
   const hasRegistered = localStorage.getItem('splitwise_p2p_registered_name') || (state.info.nameConfigured === true && !dName.startsWith('Android User '));
@@ -1036,9 +1061,9 @@ function renderPeers(peers) {
     el.peersListContainer.innerHTML = `
       <div class="mesh-empty-state">
         <div class="mesh-radar-icon">📡</div>
-        <div class="mesh-empty-title">${cloudEnabled ? 'Scanning Nearby Mesh & Cloud...' : 'Scanning for Nearby Friends...'}</div>
+        <div class="mesh-empty-title">${cloudEnabled ? 'Scanning Nearby &amp; Cloud Peers...' : 'Scanning for Nearby Friends...'}</div>
         <div class="mesh-empty-sub">
-          Keep Splitwise P2P open on both phones.<br>
+          Keep SettleMint open on both phones.<br>
           ${cloudEnabled
             ? 'Nearby phones (Wi-Fi / Quick Share) and remote friends connected to Supabase appear here with live status!'
             : 'Nearby phones on Quick Share or Wi-Fi appear here automatically!'}
@@ -1701,7 +1726,8 @@ function buildRemoteInviteLink(group) {
   if (!group) return '';
   let link = `splitwise://join?gid=${group.id}&name=${encodeURIComponent(group.name)}`;
   if (state.cloudConfig && state.cloudConfig.enabled && state.cloudConfig.url && state.cloudConfig.anonKey) {
-    link += `&sbUrl=${encodeURIComponent(state.cloudConfig.url)}&sbKey=${encodeURIComponent(state.cloudConfig.anonKey)}`;
+    const cloudQs = getCompactCloudParams(state.cloudConfig.url, state.cloudConfig.anonKey);
+    if (cloudQs) link += `&${cloudQs}`;
   }
   return link;
 }
@@ -2677,7 +2703,7 @@ function populateCreateGroupNearbyPeers() {
   if (peers.length === 0) {
     container.innerHTML = `
       <div style="font-size: 0.8rem; color: var(--text-muted); text-align: center; padding: 10px;">
-        No nearby friends discovered yet. Keep Splitwise P2P open on both phones to discover automatically!
+        No nearby friends discovered yet. Keep SettleMint open on both phones to discover automatically!
       </div>
     `;
     return;
@@ -2992,7 +3018,7 @@ function initChatView(preferredConvId) {
 }
 window.initChatView = initChatView;
 
-function renderChatConversationChips(selectedConvId) {
+function renderChatConversationChips(selectedConvId, autoSelect = true) {
   const chipsContainer = document.getElementById('chat-conversation-chips');
   if (!chipsContainer) return;
 
@@ -3000,6 +3026,24 @@ function renderChatConversationChips(selectedConvId) {
   const peers = (state.info && state.info.peers) || [];
   const myDeviceId = (state.info && state.info.deviceId) || '';
   const validPeers = peers.filter((p) => p.deviceId && p.deviceId !== myDeviceId);
+
+  // Sort online first ONLY when explicitly opening Chat view so reading DMs never shifts chips unexpectedly
+  const sortedPeers = [...validPeers].sort((a, b) => {
+    const aOn = getPeerPresenceInfo(a).isOnline ? 1 : 0;
+    const bOn = getPeerPresenceInfo(b).isOnline ? 1 : 0;
+    return bOn - aOn;
+  });
+
+  const chipSig = [
+    ...groups.map((g) => `G:${g.id}:${g.name}`),
+    ...sortedPeers.map((p) => `P:${p.deviceId}:${p.name || ''}`),
+  ].join('|');
+
+  if (!autoSelect && chipsContainer.dataset.chipSig === chipSig) {
+    updateActiveDirectChatHeaderStatus();
+    return;
+  }
+  chipsContainer.dataset.chipSig = chipSig;
 
   let html = '';
 
@@ -3017,13 +3061,7 @@ function renderChatConversationChips(selectedConvId) {
     `;
   });
 
-  // 2. Discovered Nearby & Cloud Peers (Online first)
-  const sortedPeers = [...validPeers].sort((a, b) => {
-    const aOn = getPeerPresenceInfo(a).isOnline ? 1 : 0;
-    const bOn = getPeerPresenceInfo(b).isOnline ? 1 : 0;
-    return bOn - aOn;
-  });
-
+  // 2. Discovered Nearby & Cloud Peers
   sortedPeers.forEach((p) => {
     const pName = p.name || 'Nearby Friend';
     const dmId = getDirectChatId(myDeviceId, p.deviceId);
@@ -3045,15 +3083,20 @@ function renderChatConversationChips(selectedConvId) {
 
   chipsContainer.innerHTML = html;
 
+  if (!autoSelect) {
+    updateActiveDirectChatHeaderStatus();
+    return;
+  }
+
   if (selectedConvId) {
     const grp = groups.find((g) => g.id === selectedConvId);
     if (grp) {
-      selectChatConversation(grp.id, 'GROUP', grp.name, false);
+      selectChatConversation(grp.id, 'GROUP', grp.name, false, true);
       return;
     }
     const peer = validPeers.find((p) => getDirectChatId(myDeviceId, p.deviceId) === selectedConvId);
     if (peer) {
-      selectChatConversation(selectedConvId, 'DIRECT', peer.name || 'Nearby Friend', false);
+      selectChatConversation(selectedConvId, 'DIRECT', peer.name || 'Nearby Friend', false, true);
       return;
     }
   }
@@ -3096,7 +3139,7 @@ function updateActiveDirectChatHeaderStatus() {
   }
 }
 
-function selectChatConversation(convId, convType, title, shouldRerenderChips = true) {
+function selectChatConversation(convId, convType, title, shouldRerenderChips = true, forceScrollToBottom = true) {
   state.activeChatConversationId = convId;
   state.activeChatConversationType = convType;
   state.activeChatPeerName = title;
@@ -3134,16 +3177,20 @@ function selectChatConversation(convId, convType, title, shouldRerenderChips = t
     clearBtn.style.display = 'inline-flex';
   }
 
+  const strip = document.getElementById('chat-conversation-chips');
   document.querySelectorAll('#chat-conversation-chips .chat-conv-chip').forEach((chip) => {
     if (chip.getAttribute('data-conv-id') === convId) {
       chip.classList.add('active');
-      chip.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+      if (forceScrollToBottom && strip) {
+        const left = chip.offsetLeft - Math.max(0, (strip.clientWidth - chip.offsetWidth) / 2);
+        strip.scrollTo({ left, behavior: 'smooth' });
+      }
     } else {
       chip.classList.remove('active');
     }
   });
 
-  loadMessages(convId, true);
+  loadMessages(convId, forceScrollToBottom);
 }
 window.selectChatConversation = selectChatConversation;
 
@@ -3711,7 +3758,7 @@ function schedulePresencePull() {
     await loadInfo();
     const newCount = ((state.info && state.info.peers) || []).length;
     if (state.activeView === 'view-chat' && newCount !== prevCount) {
-      renderChatConversationChips(state.activeChatConversationId);
+      renderChatConversationChips(state.activeChatConversationId, false);
     }
   }, 400);
 }
@@ -3929,6 +3976,7 @@ async function loadMongoStatus() {
     }
     stopSupabaseRealtime();
   }
+  updateHeaderStatusPill();
 }
 
 if (el.supabaseUrl) {

@@ -1,7 +1,7 @@
 {
-  "name": "Splitwise P2P",
-  "short_name": "Splitwise",
-  "description": "Offline-first peer-to-peer expense sharing on local network",
+  "name": "SettleMint",
+  "short_name": "SettleMint",
+  "description": "Nearby & cloud peer-to-peer expense sharing and chat",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
