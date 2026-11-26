@@ -22,8 +22,9 @@ const DM_BUCKET_ID = '__dms__';
 const ZERO_HLC = '000000000000000-0000-0000';
 
 class SupabaseSyncManager {
-  constructor({ deviceId, hlcClock, onDataMerged, onStatusChanged, onLog } = {}) {
+  constructor({ deviceId, deviceName, hlcClock, onDataMerged, onStatusChanged, onLog } = {}) {
     this.deviceId = deviceId || 'node_local';
+    this.deviceName = (deviceName && String(deviceName).trim()) || 'Node Peer';
     this.hlcClock = hlcClock;
     this.onDataMerged = onDataMerged || (() => {});
     this.onStatusChanged = onStatusChanged || (() => {});
@@ -37,6 +38,12 @@ class SupabaseSyncManager {
     if (this.isEnabled()) {
       this._startPolling();
       this.scheduleSync();
+    }
+  }
+
+  setDeviceName(name) {
+    if (name && String(name).trim()) {
+      this.deviceName = String(name).trim();
     }
   }
 
@@ -343,6 +350,20 @@ class SupabaseSyncManager {
         expenses.updateSyncCheckpoint(DM_BUCKET_ID, CP_MSG_PUSH, maxPushedDmHlc);
       }
 
+      // 3. Best-effort sync cloud_presence (online status + remote peer discovery)
+      try {
+        await this._pushInBatches(`${baseUrl}/rest/v1/cloud_presence?on_conflict=device_id`, [{
+          device_id: this.deviceId,
+          device_name: this.deviceName || 'Node Peer',
+          is_online: true,
+          last_seen_at: new Date().toISOString(),
+        }], 'resolution=merge-duplicates,return=minimal');
+        const remotePresence = await this._getJson(`${baseUrl}/rest/v1/cloud_presence?select=device_id,device_name,is_online,last_seen_at&order=last_seen_at.desc&limit=100`);
+        if (Array.isArray(remotePresence)) {
+          expenses.upsertCloudPeersBatch(remotePresence);
+        }
+      } catch (_) {}
+
       this.config.connected = true;
       this.config.lastError = null;
       this.config.lastSyncTime = new Date().toISOString();
@@ -458,10 +479,12 @@ class SupabaseSyncManager {
 
       const headers = {
         apikey: this.config.anonKey,
-        Authorization: `Bearer ${this.config.anonKey}`,
         Accept: 'application/json',
         ...extraHeaders,
       };
+      if (this.config.anonKey && this.config.anonKey.startsWith('eyJ')) {
+        headers.Authorization = `Bearer ${this.config.anonKey}`;
+      }
       if (payload !== null) {
         headers['Content-Type'] = 'application/json; charset=utf-8';
         headers['Content-Length'] = Buffer.byteLength(payload);
@@ -483,7 +506,7 @@ class SupabaseSyncManager {
           if (res.statusCode === 404 || msg.includes('PGRST205') || msg.includes('does not exist')) {
             msg = 'Supabase tables missing! Please run supabase_schema.sql in your Supabase SQL Editor.';
           } else if (res.statusCode === 401 || res.statusCode === 403) {
-            msg = 'Invalid Supabase Anon Key or RLS policy denied access.';
+            msg = `Supabase access denied (${res.statusCode}): ${msg}`;
           }
           reject(new Error(msg));
         });

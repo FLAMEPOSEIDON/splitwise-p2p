@@ -56,6 +56,7 @@ public class SupabaseSyncService {
 
     private final Context context;
     private final String deviceId;
+    private volatile String deviceName;
     private final HlcClock hlcClock;
     private final DatabaseHelper db;
     private final OnCloudSyncListener listener;
@@ -78,13 +79,26 @@ public class SupabaseSyncService {
     private volatile boolean connected = false;
 
     public SupabaseSyncService(Context context, String deviceId, HlcClock hlcClock, DatabaseHelper db, OnCloudSyncListener listener) {
+        this(context, deviceId, "Android Peer", hlcClock, db, listener);
+    }
+
+    public SupabaseSyncService(Context context, String deviceId, String deviceName, HlcClock hlcClock, DatabaseHelper db, OnCloudSyncListener listener) {
         this.context = context.getApplicationContext();
         this.deviceId = deviceId;
+        this.deviceName = (deviceName != null && !deviceName.trim().isEmpty()) ? deviceName.trim() : "Android Peer";
         this.hlcClock = hlcClock;
         this.db = db;
         this.listener = listener;
         loadConfig();
         registerNetworkCallback();
+    }
+
+    public void setDeviceName(String name) {
+        if (name == null || name.trim().isEmpty()) return;
+        this.deviceName = name.trim();
+        if (isEnabled()) {
+            pushPresenceAsync(isForeground);
+        }
     }
 
     public synchronized void loadConfig() {
@@ -204,6 +218,7 @@ public class SupabaseSyncService {
         isForeground = true;
         if (isEnabled()) {
             startPolling();
+            pushPresenceAsync(true);
             scheduleSync();
         }
     }
@@ -211,6 +226,54 @@ public class SupabaseSyncService {
     public void onAppPause() {
         isForeground = false;
         stopPolling();
+        if (isEnabled()) {
+            pushPresenceAsync(false);
+        }
+    }
+
+    public void pushPresenceAsync(final boolean isOnline) {
+        if (!isEnabled() || !isNetworkAvailable()) return;
+        final String url = this.supabaseUrl;
+        final String key = this.anonKey;
+        if (url.isEmpty() || key.isEmpty()) return;
+        Thread t = new Thread(() -> {
+            try {
+                pushPresenceDirect(url, key, isOnline);
+            } catch (Exception e) {
+                Log.d(TAG, "Presence update skipped: " + e.getMessage());
+            }
+        }, "cloud-presence-push");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void pushPresenceDirect(String baseUrl, String key, boolean isOnline) throws Exception {
+        JSONObject row = new JSONObject();
+        row.put("device_id", deviceId);
+        String name = (deviceName != null && !deviceName.trim().isEmpty()) ? deviceName.trim() : "Android Peer";
+        row.put("device_name", name);
+        row.put("is_online", isOnline);
+        row.put("last_seen_at", nowIso());
+        JSONArray arr = new JSONArray();
+        arr.put(row);
+
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Prefer", "resolution=merge-duplicates,return=minimal");
+        httpRequest("POST", baseUrl + "/rest/v1/cloud_presence?on_conflict=device_id", arr.toString(), key, headers);
+    }
+
+    private void syncCloudPresenceInternal() {
+        // Best-effort so deployments without cloud_presence table still sync groups/messages normally
+        try {
+            pushPresenceDirect(supabaseUrl, anonKey, isForeground);
+            String pullUrl = supabaseUrl + "/rest/v1/cloud_presence?select=device_id,device_name,is_online,last_seen_at&order=last_seen_at.desc&limit=100";
+            JSONArray remotePresence = getJsonArray(pullUrl);
+            if (remotePresence != null) {
+                db.upsertCloudPeersBatch(remotePresence);
+            }
+        } catch (Exception e) {
+            Log.d(TAG, "Cloud presence sync unavailable: " + e.getMessage());
+        }
     }
 
     public void shutdown() {
@@ -577,6 +640,9 @@ public class SupabaseSyncService {
                 db.updateCheckpoint(DM_BUCKET_ID, CP_MSG_PUSH, maxPushedDmHlc);
             }
 
+            // 3. Sync live cloud presence (online status + remote peer discovery)
+            syncCloudPresenceInternal();
+
             this.connected = true;
             this.lastError = "";
             this.lastSyncTime = nowIso();
@@ -751,6 +817,14 @@ public class SupabaseSyncService {
         }
     }
 
+    private void applyAuthHeaders(HttpURLConnection conn, String key) {
+        conn.setRequestProperty("apikey", key);
+        // Only send Bearer token when key is a JWT (eyJ...); newer sb_publishable_... keys use apikey only
+        if (key != null && key.startsWith("eyJ")) {
+            conn.setRequestProperty("Authorization", "Bearer " + key);
+        }
+    }
+
     private void testEndpoint(String baseUrl, String key) throws Exception {
         HttpURLConnection conn = null;
         try {
@@ -759,21 +833,21 @@ public class SupabaseSyncService {
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(8000);
             conn.setReadTimeout(8000);
-            conn.setRequestProperty("apikey", key);
-            conn.setRequestProperty("Authorization", "Bearer " + key);
+            applyAuthHeaders(conn, key);
             conn.setRequestProperty("Accept", "application/json");
             int code = conn.getResponseCode();
             if (code >= 200 && code < 300) {
                 return;
             }
             String errBody = readStream(conn.getErrorStream());
+            String detail = extractPgError(errBody);
             if (code == 404 || errBody.contains("PGRST205") || errBody.contains("does not exist")) {
                 throw new Exception("Supabase tables missing! Please run supabase_schema.sql in your Supabase SQL Editor.");
             }
             if (code == 401 || code == 403) {
-                throw new Exception("Invalid Supabase Anon Key or RLS policy denied access.");
+                throw new Exception("Supabase access denied (" + code + "): " + detail);
             }
-            throw new Exception("HTTP " + code + (errBody.isEmpty() ? "" : (": " + extractPgError(errBody))));
+            throw new Exception("HTTP " + code + (detail.isEmpty() ? "" : (": " + detail)));
         } finally {
             if (conn != null) conn.disconnect();
         }
@@ -792,8 +866,7 @@ public class SupabaseSyncService {
             }
             conn.setConnectTimeout(8000);
             conn.setReadTimeout(15000);
-            conn.setRequestProperty("apikey", anonKey);
-            conn.setRequestProperty("Authorization", "Bearer " + anonKey);
+            applyAuthHeaders(conn, anonKey);
             conn.setRequestProperty("Accept", "application/json");
             if (extraHeaders != null) {
                 for (Map.Entry<String, String> entry : extraHeaders.entrySet()) {

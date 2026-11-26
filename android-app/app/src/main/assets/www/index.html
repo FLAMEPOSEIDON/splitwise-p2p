@@ -402,7 +402,7 @@
         <!-- Discovered Peers Section Header -->
         <div class="section-header" style="margin-top: 18px;">
           <div style="display: flex; align-items: center; gap: 8px;">
-            <h3 class="section-title" style="font-size: 1rem;">Discovered Mesh Peers</h3>
+            <h3 class="section-title" style="font-size: 1rem;">Discovered Peers (Mesh &amp; Cloud)</h3>
             <span class="peer-count-badge" id="mesh-peer-count">0</span>
           </div>
           <button class="btn btn-secondary btn-sm" onclick="triggerManualSync()">🔄 Refresh</button>
@@ -441,6 +441,19 @@
             <button type="button" class="btn btn-secondary btn-sm" id="mode-btn-mongo" style="flex: 1;">☁️ Local + Supabase</button>
           </div>
 
+          <div id="cloud-connected-summary" class="cloud-connected-card" style="display: none;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+              <div style="min-width: 0; flex: 1;">
+                <div style="font-size: 0.9rem; font-weight: 700; color: var(--primary);" id="cloud-connected-heading">🟢 Cloud Connected</div>
+                <div style="font-size: 0.76rem; color: var(--text-muted); font-family: monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px;" id="cloud-connected-project"></div>
+              </div>
+              <div style="display: flex; gap: 6px; flex-shrink: 0;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-edit-cloud">✏️ Edit</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-disable-cloud-summary" style="color: var(--rose); border-color: rgba(244, 63, 94, 0.35);">Disable</button>
+              </div>
+            </div>
+          </div>
+
           <form id="form-mongo-addon" style="display: none;">
             <div class="form-group">
               <label class="form-label">Supabase Project URL</label>
@@ -452,6 +465,7 @@
             </div>
             <div style="display: flex; gap: 8px; flex-wrap: wrap;">
               <button type="submit" class="btn btn-primary" id="btn-save-mongo" style="flex: 2; min-width: 140px;">Save &amp; Connect</button>
+              <button type="button" class="btn btn-secondary" id="btn-cancel-edit-cloud" style="display: none; flex: 1;">Cancel</button>
               <button type="button" class="btn btn-secondary" id="btn-disable-mongo" style="flex: 1;">Disable</button>
             </div>
           </form>
@@ -476,7 +490,8 @@
             1. Create a free project at <strong>supabase.com</strong>.<br>
             2. Open <strong>SQL Editor</strong> and run the <code>supabase_schema.sql</code> script from the repo.<br>
             3. Go to <strong>Project Settings → API</strong>, copy the <strong>Project URL</strong> &amp; <strong>anon public key</strong>, and paste above.<br>
-            4. Tap <strong>Share Config</strong> (or <strong>Show QR → Copy Cloud Invite</strong>) to configure friends' phones in 1 tap!
+            4. Tap <strong>Share Config</strong> (or <strong>Show QR → Copy Cloud Invite</strong>) to configure friends' phones in 1 tap!<br>
+            5. Connected cloud friends appear with live <strong>🟢 Online</strong> status in <strong>Mesh &amp; Cloud</strong> and <strong>Chat</strong> for remote 1-on-1 DMs.
           </div>
         </div>
       </div>

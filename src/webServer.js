@@ -51,11 +51,62 @@ class WebServer {
     // Initialize Supabase Online Cloud Sync Bridge
     this.supabaseSync = new SupabaseSyncManager({
       deviceId: this.deviceId,
+      deviceName: this.deviceName,
       hlcClock: this.hlcClock,
       onDataMerged: () => this._broadcastBrowserEvent('DATA_MERGED', {}),
       onStatusChanged: () => this._broadcastBrowserEvent('CLOUD_STATUS_CHANGED', this.supabaseSync ? this.supabaseSync.getStatus() : {}),
       onLog: (msg) => console.log(`[supabase] ${msg}`),
     });
+  }
+
+  _getMergedPeers() {
+    const peerMap = new Map();
+    const localPeers = this.discovery ? this.discovery.getPeers() : [];
+    for (const p of localPeers) {
+      const devId = (p.deviceId || '').trim();
+      const name = (p.name || 'Nearby Peer').trim();
+      const key = devId ? `dev:${devId}` : `name:${name.toLowerCase()}`;
+      peerMap.set(key, { ...p });
+    }
+
+    if (this.supabaseSync && this.supabaseSync.isEnabled()) {
+      const cloudPeers = expenses.listCloudPeers();
+      const nowMs = Date.now();
+      for (const cp of cloudPeers) {
+        const devId = (cp.device_id || '').trim();
+        if (!devId || devId === this.deviceId) continue;
+        const name = (cp.name || 'Cloud Peer').trim() || 'Cloud Peer';
+        const seenMs = Date.parse(cp.last_seen_at || '');
+        const isCloudOnline = Boolean(cp.is_online) && Number.isFinite(seenMs) && (nowMs - seenMs <= 45000);
+        const key = `dev:${devId}`;
+        let existing = peerMap.get(key);
+        if (!existing) {
+          for (const candidate of peerMap.values()) {
+            if ((candidate.name || '').toLowerCase() === name.toLowerCase()) {
+              existing = candidate;
+              break;
+            }
+          }
+        }
+        if (existing) {
+          existing.isCloud = true;
+          existing.isCloudOnline = isCloudOnline;
+          existing.lastSeenAt = cp.last_seen_at;
+          if (!existing.deviceId) existing.deviceId = devId;
+        } else {
+          peerMap.set(key, {
+            deviceId: devId,
+            name,
+            isCloud: true,
+            isCloudOnline,
+            lastSeenAt: cp.last_seen_at,
+            connected: isCloudOnline,
+            type: isCloudOnline ? 'Cloud Online' : 'Cloud Offline',
+          });
+        }
+      }
+    }
+    return Array.from(peerMap.values());
   }
 
   start() {
@@ -207,7 +258,7 @@ class WebServer {
     // GET /api/info
     if (pathname === '/api/info' && req.method === 'GET') {
       const localIPs = getLocalIPs();
-      const peers = this.discovery ? this.discovery.getPeers() : [];
+      const peers = this._getMergedPeers();
       const connectedCount = this.sync ? this.sync.connectedPeers.size : 0;
 
       sendJson(200, {
@@ -585,7 +636,7 @@ class WebServer {
 
     // GET /api/peers
     if (pathname === '/api/peers' && req.method === 'GET') {
-      const peers = this.discovery ? this.discovery.getPeers() : [];
+      const peers = this._getMergedPeers();
       const connected = this.sync ? Array.from(this.sync.connectedPeers) : [];
       sendJson(200, { peers, connected });
       return;

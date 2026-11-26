@@ -1089,6 +1089,36 @@ function mergeMessagesBatch(groupId, messagesArr, hlcClock) {
   return merged;
 }
 
+function upsertCloudPeersBatch(peers) {
+  if (!Array.isArray(peers) || peers.length === 0) return 0;
+  let count = 0;
+  const stmt = db.prepare(
+    `INSERT OR REPLACE INTO cloud_peers (device_id, name, is_online, last_seen_at)
+     VALUES (?, ?, ?, ?)`
+  );
+  const txn = db.transaction((items) => {
+    for (const p of items) {
+      const devId = (p.device_id || '').trim();
+      if (!devId) continue;
+      const name = (p.device_name || p.name || 'Cloud Peer').trim() || 'Cloud Peer';
+      const isOnline = (p.is_online === true || p.is_online === 1) ? 1 : 0;
+      const lastSeen = p.last_seen_at || new Date().toISOString();
+      stmt.run(devId, name, isOnline, lastSeen);
+      count++;
+    }
+  });
+  txn(peers);
+  return count;
+}
+
+function listCloudPeers() {
+  try {
+    return db.prepare(`SELECT device_id, name, is_online, last_seen_at FROM cloud_peers ORDER BY last_seen_at DESC`).all();
+  } catch (_) {
+    return [];
+  }
+}
+
 module.exports = {
   createGroup,
   renameGroup,
@@ -1123,4 +1153,6 @@ module.exports = {
   addPendingInvite,
   listPendingInvites,
   dismissInvite,
+  upsertCloudPeersBatch,
+  listCloudPeers,
 };

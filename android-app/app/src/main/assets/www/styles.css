@@ -2151,3 +2151,49 @@ body {
   background: rgba(255, 255, 255, 0.1);
   transform: scale(1.15);
 }
+
+/* Cloud Presence & Online/Offline Status Badges */
+.peer-online-dot.offline {
+  background: #64748b;
+}
+
+.peer-avatar.cloud-online {
+  background: linear-gradient(135deg, #10b981, #3b82f6);
+  box-shadow: 0 0 10px rgba(16, 185, 129, 0.35);
+}
+
+.peer-avatar.cloud-offline {
+  background: rgba(71, 85, 105, 0.75);
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.peer-tech-badge.cloud-online {
+  background: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+
+.peer-tech-badge.cloud-offline {
+  background: rgba(100, 116, 139, 0.18);
+  color: #94a3b8;
+  border: 1px solid rgba(100, 116, 139, 0.3);
+}
+
+.status-dot-tiny.offline {
+  background: #64748b !important;
+  box-shadow: none !important;
+  animation: none !important;
+}
+
+.cloud-connected-card {
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+
+.cloud-connected-card.error {
+  background: rgba(244, 63, 94, 0.08);
+  border-color: rgba(244, 63, 94, 0.35);
+}

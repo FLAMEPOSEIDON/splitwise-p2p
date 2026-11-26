@@ -91,6 +91,11 @@ public class DatabaseHelper extends SQLiteOpenHelper {
             db.execSQL("CREATE TABLE IF NOT EXISTS chat_clear_state (" +
                     "group_id TEXT PRIMARY KEY, " +
                     "cleared_at TEXT NOT NULL);");
+            db.execSQL("CREATE TABLE IF NOT EXISTS cloud_peers (" +
+                    "device_id TEXT PRIMARY KEY, " +
+                    "name TEXT NOT NULL, " +
+                    "is_online INTEGER NOT NULL DEFAULT 0, " +
+                    "last_seen_at TEXT NOT NULL);");
         } catch (Exception ignored) {}
     }
 
@@ -1715,5 +1720,62 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         SQLiteDatabase db = getWritableDatabase();
         ensureChatAndInviteTables(db);
         db.delete("group_invites", "group_id = ?", new String[]{groupId});
+    }
+
+    public int upsertCloudPeersBatch(JSONArray peers) {
+        if (peers == null || peers.length() == 0) return 0;
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        int count = 0;
+        db.beginTransaction();
+        try {
+            for (int i = 0; i < peers.length(); i++) {
+                try {
+                    JSONObject p = peers.getJSONObject(i);
+                    String devId = p.optString("device_id", "").trim();
+                    if (devId.isEmpty()) continue;
+                    String name = p.optString("device_name", p.optString("name", "Cloud Peer")).trim();
+                    if (name.isEmpty()) name = "Cloud Peer";
+                    boolean isOnline = p.optBoolean("is_online", false);
+                    if (!isOnline && p.optInt("is_online", 0) == 1) {
+                        isOnline = true;
+                    }
+                    String lastSeenAt = p.optString("last_seen_at", nowIso());
+
+                    ContentValues cv = new ContentValues();
+                    cv.put("device_id", devId);
+                    cv.put("name", name);
+                    cv.put("is_online", isOnline ? 1 : 0);
+                    cv.put("last_seen_at", lastSeenAt);
+                    db.insertWithOnConflict("cloud_peers", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+                    count++;
+                } catch (Exception ignored) {}
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+        return count;
+    }
+
+    public JSONArray listCloudPeers() {
+        SQLiteDatabase db = getReadableDatabase();
+        ensureChatAndInviteTables(db);
+        JSONArray arr = new JSONArray();
+        Cursor c = db.rawQuery("SELECT device_id, name, is_online, last_seen_at FROM cloud_peers ORDER BY last_seen_at DESC", null);
+        try {
+            while (c.moveToNext()) {
+                JSONObject obj = new JSONObject();
+                obj.put("device_id", c.getString(c.getColumnIndexOrThrow("device_id")));
+                obj.put("name", c.getString(c.getColumnIndexOrThrow("name")));
+                obj.put("is_online", c.getInt(c.getColumnIndexOrThrow("is_online")) == 1);
+                obj.put("last_seen_at", c.getString(c.getColumnIndexOrThrow("last_seen_at")));
+                arr.put(obj);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            c.close();
+        }
+        return arr;
     }
 }

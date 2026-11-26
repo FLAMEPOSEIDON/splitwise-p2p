@@ -100,10 +100,16 @@ const el = {
   cloudRealtimeBadge: document.getElementById('cloud-realtime-badge'),
   modeBtnLocal: document.getElementById('mode-btn-local'),
   modeBtnMongo: document.getElementById('mode-btn-mongo'),
+  cloudConnectedSummary: document.getElementById('cloud-connected-summary'),
+  cloudConnectedHeading: document.getElementById('cloud-connected-heading'),
+  cloudConnectedProject: document.getElementById('cloud-connected-project'),
+  btnEditCloud: document.getElementById('btn-edit-cloud'),
+  btnDisableCloudSummary: document.getElementById('btn-disable-cloud-summary'),
   formMongoAddon: document.getElementById('form-mongo-addon'),
   supabaseUrl: document.getElementById('supabase-url'),
   supabaseAnonKey: document.getElementById('supabase-anon-key'),
   btnSaveMongo: document.getElementById('btn-save-mongo'),
+  btnCancelEditCloud: document.getElementById('btn-cancel-edit-cloud'),
   btnDisableMongo: document.getElementById('btn-disable-mongo'),
   mongoSyncInfo: document.getElementById('mongo-sync-info'),
   mongoLastSyncTime: document.getElementById('mongo-last-sync-time'),
@@ -583,6 +589,7 @@ if (isNativeApp) {
       }
     } else if (eventType === 'CLOUD_STATUS_CHANGED') {
       loadMongoStatus();
+      loadInfo();
     } else if (eventType && eventType.includes('PEER')) {
       loadInfo();
       if (state.activeView === 'view-chat') {
@@ -854,6 +861,7 @@ function connectWebSocket() {
         const parsed = event && event.data ? JSON.parse(event.data) : {};
         if (parsed.type === 'CLOUD_STATUS_CHANGED') {
           loadMongoStatus();
+          loadInfo();
           return;
         }
         refreshData();
@@ -920,6 +928,7 @@ function renderInfo() {
   if (el.netLocalIp) el.netLocalIp.textContent = `${primaryIp}:${port}`;
 
   renderPeers(state.info.peers || []);
+  updateActiveDirectChatHeaderStatus();
 
   // Automatic onboarding: if user name was never configured, prompt them with Welcome Registration!
   const hasRegistered = localStorage.getItem('splitwise_p2p_registered_name') || (state.info.nameConfigured === true && !dName.startsWith('Android User '));
@@ -929,6 +938,29 @@ function renderInfo() {
     }
     setTimeout(() => openModal('modal-welcome-register'), 350);
   }
+}
+
+function getPeerPresenceInfo(p) {
+  if (!p) {
+    return {
+      isNearbyOnline: false,
+      isCloud: false,
+      isCloudOnline: false,
+      isOnline: false,
+      isWifi: false,
+      isNearby: false,
+      isDual: false,
+    };
+  }
+  const typeLower = (p.type || '').toLowerCase();
+  const isWifi = Boolean(p.isWifi || p.host || typeLower.includes('wi-fi'));
+  const isNearby = Boolean(p.isNearby || typeLower.includes('quick') || typeLower.includes('ble'));
+  const isDual = Boolean(p.isDual || (isWifi && isNearby) || typeLower.includes('dual'));
+  const isCloud = Boolean(p.isCloud || typeLower.includes('cloud'));
+  const isCloudOnline = Boolean(p.isCloudOnline);
+  const isNearbyOnline = (isDual || isWifi || isNearby) && (p.connected !== false);
+  const isOnline = isNearbyOnline || isCloudOnline;
+  return { isNearbyOnline, isCloud, isCloudOnline, isOnline, isWifi, isNearby, isDual };
 }
 
 function renderPeers(peers) {
@@ -942,20 +974,38 @@ function renderPeers(peers) {
     const rawDevId = (p.deviceId || '').trim();
     const rawName = (p.name || '').trim().toLowerCase();
     const key = rawDevId ? ('dev:' + rawDevId) : ('name:' + rawName);
+    const flags = getPeerPresenceInfo(p);
 
     if (seenMap.has(key)) {
       const existing = seenMap.get(key);
-      existing.isDual = true;
-      existing.type = 'Dual Mesh (Wi-Fi + BLE)';
+      if (flags.isWifi) existing.isWifi = true;
+      if (flags.isNearby) existing.isNearby = true;
+      if (flags.isDual || (existing.isWifi && existing.isNearby)) {
+        existing.isDual = true;
+        existing.type = 'Dual Mesh (Wi-Fi + BLE)';
+      }
+      if (flags.isCloud) existing.isCloud = true;
+      if (flags.isCloudOnline) existing.isCloudOnline = true;
+      if (p.lastSeenAt && (!existing.lastSeenAt || p.lastSeenAt > existing.lastSeenAt)) {
+        existing.lastSeenAt = p.lastSeenAt;
+      }
       if (!existing.host && p.host) existing.host = p.host;
       if (!existing.deviceId && p.deviceId) existing.deviceId = p.deviceId;
-      if (p.connected) existing.connected = true;
+      if (flags.isOnline) existing.connected = true;
     } else {
-      const copy = { ...p };
+      const copy = { ...p, ...flags };
       seenMap.set(key, copy);
       uniquePeers.push(copy);
     }
   }
+
+  // Sort online peers first, then offline cloud peers
+  uniquePeers.sort((a, b) => {
+    const aOn = getPeerPresenceInfo(a).isOnline ? 1 : 0;
+    const bOn = getPeerPresenceInfo(b).isOnline ? 1 : 0;
+    if (aOn !== bOn) return bOn - aOn;
+    return (b.lastSeenAt || '').localeCompare(a.lastSeenAt || '');
+  });
 
   if (countBadge) {
     countBadge.textContent = uniquePeers.length;
@@ -963,16 +1013,19 @@ function renderPeers(peers) {
   if (!el.peersListContainer) return;
 
   if (uniquePeers.length === 0) {
+    const cloudEnabled = Boolean(state.cloudConfig && state.cloudConfig.enabled);
     el.peersListContainer.innerHTML = `
       <div class="mesh-empty-state">
         <div class="mesh-radar-icon">📡</div>
-        <div class="mesh-empty-title">Scanning for Nearby Friends...</div>
+        <div class="mesh-empty-title">${cloudEnabled ? 'Scanning Nearby Mesh & Cloud...' : 'Scanning for Nearby Friends...'}</div>
         <div class="mesh-empty-sub">
           Keep Splitwise P2P open on both phones.<br>
-          Nearby phones on Quick Share or Wi-Fi appear here automatically!
+          ${cloudEnabled
+            ? 'Nearby phones (Wi-Fi / Quick Share) and remote friends connected to Supabase appear here with live status!'
+            : 'Nearby phones on Quick Share or Wi-Fi appear here automatically!'}
         </div>
         <button class="btn btn-secondary btn-sm" onclick="triggerManualSync()" style="margin-top: 12px;">
-          🔄 Scan Subnet Now
+          🔄 Refresh Now
         </button>
       </div>
     `;
@@ -983,32 +1036,45 @@ function renderPeers(peers) {
     .map((p) => {
       const displayName = p.name || 'Nearby Peer';
       const initial = (displayName.replace(/^Android User /i, '')[0] || '📱').toUpperCase();
-      const isConnected = p.connected !== false;
-      const isDual = p.isDual || (p.type && p.type.toLowerCase().includes('dual'));
-      const isWifi = !isDual && ((p.type && p.type.toLowerCase().includes('wi-fi')) || p.host);
+      const flags = getPeerPresenceInfo(p);
 
-      let techBadgeClass = 'nearby';
-      let techLabel = '⚡ Quick Share';
-      if (isDual) {
-        techBadgeClass = 'dual';
-        techLabel = '⚡ Dual Mesh';
-      } else if (isWifi) {
-        techBadgeClass = 'wifi';
-        techLabel = '📶 Wi-Fi';
+      let badgesHtml = '';
+      if (flags.isDual) {
+        badgesHtml += `<span class="peer-tech-badge dual">⚡ Dual Mesh</span>`;
+      } else if (flags.isWifi) {
+        badgesHtml += `<span class="peer-tech-badge wifi">📶 Wi-Fi</span>`;
+      } else if (flags.isNearby) {
+        badgesHtml += `<span class="peer-tech-badge nearby">⚡ Quick Share</span>`;
       }
 
-      const subInfo = p.host ? p.host : (p.deviceId ? `ID: ${p.deviceId.slice(0, 8)}` : 'Mesh Peer');
+      if (flags.isCloud) {
+        badgesHtml += `<span class="peer-tech-badge ${flags.isCloudOnline ? 'cloud-online' : 'cloud-offline'}">${flags.isCloudOnline ? '☁️ Cloud Online' : '☁️ Offline'}</span>`;
+      }
+
+      let avatarClass = '';
+      if (flags.isDual) avatarClass = 'dual';
+      else if (flags.isCloud && flags.isCloudOnline) avatarClass = 'cloud-online';
+      else if (flags.isCloud && !flags.isOnline) avatarClass = 'cloud-offline';
+
+      const subInfo = p.host
+        ? p.host
+        : (flags.isCloud && !flags.isOnline && p.lastSeenAt)
+          ? `Last seen ${formatRelativeTime(p.lastSeenAt)}`
+          : (p.deviceId ? `ID: ${p.deviceId.slice(0, 8)}` : 'Peer');
+
+      const dotClass = flags.isOnline ? '' : 'offline';
+      const dotTitle = flags.isOnline ? 'Online' : 'Offline';
 
       return `
     <div class="mesh-peer-item">
       <div class="peer-avatar-wrapper">
-        <div class="peer-avatar ${isDual ? 'dual' : ''}">${escapeHtml(initial)}</div>
-        <div class="peer-online-dot ${isConnected ? '' : 'syncing'}" title="${isConnected ? 'Connected' : 'Discovered'}"></div>
+        <div class="peer-avatar ${avatarClass}">${escapeHtml(initial)}</div>
+        <div class="peer-online-dot ${dotClass}" title="${dotTitle}"></div>
       </div>
       <div class="peer-info-col">
         <div class="peer-name" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</div>
         <div class="peer-meta">
-          <span class="peer-tech-badge ${techBadgeClass}">${escapeHtml(techLabel)}</span>
+          ${badgesHtml}
           <span style="font-family: monospace; font-size: 0.7rem; color: var(--text-dim);">${escapeHtml(subInfo)}</span>
         </div>
       </div>
@@ -1518,18 +1584,24 @@ function renderBalancesAndSettlements(balances, settlements, members) {
 function renderMembersList(members, groupId) {
   const myDeviceId = state.info && state.info.deviceId;
   const myDevName = state.info && state.info.deviceName;
+  const peers = (state.info && state.info.peers) || [];
   el.membersListContainer.innerHTML = members
     .map(
       (m) => {
         const isMe = myDeviceId && m.device_id === myDeviceId;
         const displayName = isMe && myDevName ? myDevName : m.name;
         const isPlaceholder = !isMe && (!m.device_id || m.device_id.startsWith('dev_') || m.device_id.startsWith('offline_'));
+        const matchedPeer = !isMe && m.device_id ? peers.find((p) => p.deviceId === m.device_id) : null;
+        const peerFlags = getPeerPresenceInfo(matchedPeer);
+        const onlinePill = peerFlags.isOnline
+          ? `<span class="peer-tech-badge cloud-online" style="margin-left: 6px;">🟢 Online</span>`
+          : (peerFlags.isCloud ? `<span class="peer-tech-badge cloud-offline" style="margin-left: 6px;">⚪ Offline</span>` : '');
         return `
     <div class="member-item" style="justify-content: space-between;">
       <div style="display: flex; align-items: center; gap: 12px;">
         <div class="member-avatar">${escapeHtml((displayName || 'M')[0]).toUpperCase()}</div>
         <div>
-          <div class="member-name">${escapeHtml(displayName)} ${isMe ? '<span style="font-size:0.75rem; color:var(--primary); font-weight:700;">(You)</span>' : ''}</div>
+          <div class="member-name">${escapeHtml(displayName)} ${isMe ? '<span style="font-size:0.75rem; color:var(--primary); font-weight:700;">(You)</span>' : ''}${onlinePill}</div>
           <div style="font-size: 0.75rem; color: var(--text-dim); font-family: monospace;">Device: ${(m.device_id || 'local').slice(0, 8)}${isPlaceholder ? ' • offline slot' : ''}</div>
         </div>
       </div>
@@ -2869,18 +2941,27 @@ function renderChatConversationChips(selectedConvId) {
     `;
   });
 
-  // 2. Discovered Nearby Peers
-  validPeers.forEach((p) => {
+  // 2. Discovered Nearby & Cloud Peers (Online first)
+  const sortedPeers = [...validPeers].sort((a, b) => {
+    const aOn = getPeerPresenceInfo(a).isOnline ? 1 : 0;
+    const bOn = getPeerPresenceInfo(b).isOnline ? 1 : 0;
+    return bOn - aOn;
+  });
+
+  sortedPeers.forEach((p) => {
     const pName = p.name || 'Nearby Friend';
     const dmId = getDirectChatId(myDeviceId, p.deviceId);
     const isSelected = dmId === selectedConvId;
+    const flags = getPeerPresenceInfo(p);
+    const dotClass = flags.isOnline ? 'status-dot-tiny' : 'status-dot-tiny offline';
+    const tagIcon = (flags.isCloud && !flags.isNearbyOnline) ? '☁️' : '👤';
     html += `
       <div class="chat-conv-chip ${isSelected ? 'active' : ''}" 
            data-conv-id="${escapeHtml(dmId)}" 
            data-conv-type="DIRECT"
            onclick="selectChatConversation('${escapeHtml(dmId)}', 'DIRECT', '${escapeHtml(pName)}')">
-        <span class="status-dot-tiny"></span>
-        <span>👤</span>
+        <span class="${dotClass}"></span>
+        <span>${tagIcon}</span>
         <span>${escapeHtml(pName)}</span>
       </div>
     `;
@@ -2903,6 +2984,42 @@ function renderChatConversationChips(selectedConvId) {
 }
 window.renderChatConversationChips = renderChatConversationChips;
 
+function updateActiveDirectChatHeaderStatus() {
+  const myDeviceId = (state.info && state.info.deviceId) || '';
+  const peers = (state.info && state.info.peers) || [];
+
+  // Update DM chip status dots live without rebuilding chips
+  document.querySelectorAll('#chat-conversation-chips .chat-conv-chip[data-conv-type="DIRECT"]').forEach((chip) => {
+    const dmId = chip.getAttribute('data-conv-id');
+    const peer = peers.find((p) => p.deviceId && getDirectChatId(myDeviceId, p.deviceId) === dmId);
+    const dot = chip.querySelector('.status-dot-tiny');
+    if (dot && peer) {
+      const flags = getPeerPresenceInfo(peer);
+      dot.className = flags.isOnline ? 'status-dot-tiny' : 'status-dot-tiny offline';
+    }
+  });
+
+  if (state.activeChatConversationType !== 'DIRECT' || !state.activeChatConversationId) return;
+  const statusEl = document.getElementById('main-chat-header-status');
+  if (!statusEl) return;
+
+  const peer = peers.find((p) => p.deviceId && getDirectChatId(myDeviceId, p.deviceId) === state.activeChatConversationId);
+  const flags = getPeerPresenceInfo(peer);
+
+  if (flags.isNearbyOnline && flags.isCloudOnline) {
+    statusEl.innerHTML = `<span class="status-dot-tiny"></span> <span>Online • Nearby Mesh &amp; Cloud</span>`;
+  } else if (flags.isNearbyOnline) {
+    statusEl.innerHTML = `<span class="status-dot-tiny"></span> <span>Online • Nearby P2P Mesh</span>`;
+  } else if (flags.isCloudOnline) {
+    statusEl.innerHTML = `<span class="status-dot-tiny"></span> <span>Online in Cloud (Live)</span>`;
+  } else if (peer && peer.isCloud) {
+    const seen = peer.lastSeenAt ? ` • Last seen ${escapeHtml(formatRelativeTime(peer.lastSeenAt))}` : '';
+    statusEl.innerHTML = `<span class="status-dot-tiny offline"></span> <span>Offline in Cloud${seen}</span>`;
+  } else {
+    statusEl.innerHTML = `<span class="status-dot-tiny offline"></span> <span>Direct P2P Chat (Offline Queued)</span>`;
+  }
+}
+
 function selectChatConversation(convId, convType, title, shouldRerenderChips = true) {
   state.activeChatConversationId = convId;
   state.activeChatConversationType = convType;
@@ -2923,7 +3040,7 @@ function selectChatConversation(convId, convType, title, shouldRerenderChips = t
       const count = g && g.members ? g.members.length : 0;
       statusEl.innerHTML = `<span>👥 Group Chat • ${count} members</span>`;
     } else {
-      statusEl.innerHTML = `<span class="status-dot-tiny"></span> <span>Direct P2P Offline Chat</span>`;
+      updateActiveDirectChatHeaderStatus();
     }
   }
 
@@ -3481,11 +3598,27 @@ function scheduleRealtimePull() {
       if (state.activeGroupId) loadGroupDetail(state.activeGroupId, false);
       if (state.activeChatConversationId) loadMessages(state.activeChatConversationId);
       if (state.activeView === 'view-activity') loadActivityFeed();
+    } else {
+      await loadInfo();
     }
     if (el.mongoLastSyncTime && res && res.lastSyncTime) {
       el.mongoLastSyncTime.textContent = formatRelativeTime(res.lastSyncTime);
     }
   }, 450);
+}
+
+let realtimePresenceTimer = null;
+function schedulePresencePull() {
+  if (realtimePresenceTimer) clearTimeout(realtimePresenceTimer);
+  realtimePresenceTimer = setTimeout(async () => {
+    const prevCount = ((state.info && state.info.peers) || []).length;
+    await fetchApi('/api/addon/supabase/sync', { method: 'POST' });
+    await loadInfo();
+    const newCount = ((state.info && state.info.peers) || []).length;
+    if (state.activeView === 'view-chat' && newCount !== prevCount) {
+      renderChatConversationChips(state.activeChatConversationId);
+    }
+  }, 400);
 }
 
 function stopSupabaseRealtime() {
@@ -3536,6 +3669,7 @@ function initSupabaseRealtime(status) {
               { event: '*', schema: 'public', table: 'messages' },
               { event: '*', schema: 'public', table: 'groups' },
               { event: '*', schema: 'public', table: 'members' },
+              { event: '*', schema: 'public', table: 'cloud_presence' },
             ],
           },
         },
@@ -3554,6 +3688,10 @@ function initSupabaseRealtime(status) {
         const msg = JSON.parse(evt.data);
         if (msg.event === 'postgres_changes' && msg.payload && msg.payload.data) {
           const data = msg.payload.data;
+          if (data.table === 'cloud_presence') {
+            schedulePresencePull();
+            return;
+          }
           const rec = data.record || data.old_record || {};
           const gid = (data.table === 'groups') ? rec.id : rec.group_id;
           const myDevId = state.info && state.info.deviceId;
@@ -3593,6 +3731,16 @@ function initSupabaseRealtime(status) {
   } catch (_) {}
 }
 
+let isEditingCloudConfig = false;
+
+async function disableCloudSyncWithFeedback() {
+  isEditingCloudConfig = false;
+  await fetchApi('/api/addon/supabase', { method: 'DELETE' });
+  showToast('Cloud sync disabled. Switched to 100% Local.');
+  await loadMongoStatus();
+  await loadInfo();
+}
+
 async function loadMongoStatus() {
   const status = await fetchApi('/api/addon/supabase');
   state.cloudConfig = status || null;
@@ -3611,7 +3759,40 @@ async function loadMongoStatus() {
       el.modeBtnLocal.style.color = 'var(--text-muted)';
       el.modeBtnLocal.classList.remove('active');
     }
-    if (el.formMongoAddon) el.formMongoAddon.style.display = 'block';
+
+    if (el.supabaseUrl && status.url) el.supabaseUrl.value = status.url;
+    if (el.supabaseAnonKey && status.anonKey) el.supabaseAnonKey.value = status.anonKey;
+
+    if (isEditingCloudConfig) {
+      if (el.cloudConnectedSummary) el.cloudConnectedSummary.style.display = 'none';
+      if (el.formMongoAddon) el.formMongoAddon.style.display = 'block';
+      if (el.btnCancelEditCloud) el.btnCancelEditCloud.style.display = 'inline-flex';
+    } else {
+      if (el.formMongoAddon) el.formMongoAddon.style.display = 'none';
+      if (el.btnCancelEditCloud) el.btnCancelEditCloud.style.display = 'none';
+      if (el.cloudConnectedSummary) {
+        el.cloudConnectedSummary.style.display = 'block';
+        el.cloudConnectedSummary.classList.toggle('error', Boolean(status.lastError));
+      }
+      if (el.cloudConnectedHeading) {
+        if (status.lastError) {
+          el.cloudConnectedHeading.style.color = 'var(--rose)';
+          el.cloudConnectedHeading.textContent = '⚠️ Cloud Connection Issue';
+        } else if (status.connected === true) {
+          el.cloudConnectedHeading.style.color = 'var(--primary)';
+          el.cloudConnectedHeading.textContent = '🟢 Cloud Connected & Live';
+        } else {
+          el.cloudConnectedHeading.style.color = 'var(--cyan)';
+          el.cloudConnectedHeading.textContent = '⏳ Connecting to Supabase Cloud...';
+        }
+      }
+      if (el.cloudConnectedProject) {
+        const cleanHost = (status.url || '').replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+        const keyTail = status.anonKey && status.anonKey.length > 6 ? ` • Key ••••${status.anonKey.slice(-6)}` : '';
+        el.cloudConnectedProject.textContent = status.lastError ? status.lastError : `${cleanHost}${keyTail}`;
+      }
+    }
+
     if (el.mongoSyncInfo) el.mongoSyncInfo.style.display = 'block';
     if (el.mongoStatusBadge) {
       if (status.lastError) {
@@ -3622,13 +3803,12 @@ async function loadMongoStatus() {
         el.mongoStatusBadge.innerHTML = '<span style="color: var(--cyan); font-weight: 600;">● Enabled (Connecting/Syncing...)</span>';
       }
     }
-    if (el.supabaseUrl && status.url) el.supabaseUrl.value = status.url;
-    if (el.supabaseAnonKey && status.anonKey) el.supabaseAnonKey.value = status.anonKey;
     if (el.mongoLastSyncTime) {
       el.mongoLastSyncTime.textContent = status.lastSyncTime ? formatRelativeTime(status.lastSyncTime) : 'Never';
     }
     initSupabaseRealtime(status);
   } else {
+    isEditingCloudConfig = false;
     if (el.modeBtnLocal) {
       el.modeBtnLocal.style.borderColor = 'var(--primary)';
       el.modeBtnLocal.style.background = 'rgba(16, 185, 129, 0.15)';
@@ -3641,7 +3821,9 @@ async function loadMongoStatus() {
       el.modeBtnMongo.style.color = 'var(--text-muted)';
       el.modeBtnMongo.classList.remove('active');
     }
+    if (el.cloudConnectedSummary) el.cloudConnectedSummary.style.display = 'none';
     if (el.formMongoAddon) el.formMongoAddon.style.display = 'none';
+    if (el.btnCancelEditCloud) el.btnCancelEditCloud.style.display = 'none';
     if (el.mongoSyncInfo) el.mongoSyncInfo.style.display = 'none';
     if (el.mongoStatusBadge) {
       el.mongoStatusBadge.textContent = 'Status: 100% Local Only (Offline Mesh)';
@@ -3662,11 +3844,7 @@ if (el.supabaseUrl) {
   });
 }
 
-safeOn(el.modeBtnLocal, 'click', async () => {
-  await fetchApi('/api/addon/supabase', { method: 'DELETE' });
-  showToast('Switched to 100% Local Mode');
-  await loadMongoStatus();
-});
+safeOn(el.modeBtnLocal, 'click', disableCloudSyncWithFeedback);
 
 safeOn(el.modeBtnMongo, 'click', () => {
   if (el.modeBtnMongo) {
@@ -3679,9 +3857,32 @@ safeOn(el.modeBtnMongo, 'click', () => {
     el.modeBtnLocal.style.background = 'transparent';
     el.modeBtnLocal.style.color = 'var(--text-muted)';
   }
-  if (el.formMongoAddon) el.formMongoAddon.style.display = 'block';
-  if (el.supabaseUrl && !el.supabaseUrl.value) el.supabaseUrl.focus();
+  const alreadyEnabled = Boolean(state.cloudConfig && (state.cloudConfig.enabled === true || state.cloudConfig.mode === 'dual'));
+  if (alreadyEnabled && !isEditingCloudConfig) {
+    if (el.cloudConnectedSummary) el.cloudConnectedSummary.style.display = 'block';
+    if (el.formMongoAddon) el.formMongoAddon.style.display = 'none';
+  } else {
+    if (el.cloudConnectedSummary) el.cloudConnectedSummary.style.display = 'none';
+    if (el.formMongoAddon) el.formMongoAddon.style.display = 'block';
+    if (el.btnCancelEditCloud) el.btnCancelEditCloud.style.display = alreadyEnabled ? 'inline-flex' : 'none';
+    if (el.supabaseUrl && !el.supabaseUrl.value) el.supabaseUrl.focus();
+  }
 });
+
+safeOn(el.btnEditCloud, 'click', () => {
+  isEditingCloudConfig = true;
+  if (el.cloudConnectedSummary) el.cloudConnectedSummary.style.display = 'none';
+  if (el.formMongoAddon) el.formMongoAddon.style.display = 'block';
+  if (el.btnCancelEditCloud) el.btnCancelEditCloud.style.display = 'inline-flex';
+  if (el.supabaseUrl) el.supabaseUrl.focus();
+});
+
+safeOn(el.btnCancelEditCloud, 'click', () => {
+  isEditingCloudConfig = false;
+  loadMongoStatus();
+});
+
+safeOn(el.btnDisableCloudSummary, 'click', disableCloudSyncWithFeedback);
 
 safeOn(el.formMongoAddon, 'submit', async (e) => {
   e.preventDefault();
@@ -3708,6 +3909,7 @@ safeOn(el.formMongoAddon, 'submit', async (e) => {
   });
 
   if (res && (res.success || res.connected)) {
+    isEditingCloudConfig = false;
     showToast('Supabase Cloud Connected & Syncing!');
     await loadMongoStatus();
     setTimeout(refreshData, 1200);
@@ -3717,11 +3919,7 @@ safeOn(el.formMongoAddon, 'submit', async (e) => {
   }
 });
 
-safeOn(el.btnDisableMongo, 'click', async () => {
-  await fetchApi('/api/addon/supabase', { method: 'DELETE' });
-  showToast('Cloud sync disabled. Switched to 100% Local.');
-  await loadMongoStatus();
-});
+safeOn(el.btnDisableMongo, 'click', disableCloudSyncWithFeedback);
 
 safeOn(el.btnCopyCloudConfig, 'click', () => {
   if (state.cloudConfig && state.cloudConfig.url && state.cloudConfig.anonKey) {

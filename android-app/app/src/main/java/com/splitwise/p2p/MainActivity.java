@@ -47,12 +47,15 @@ import java.io.InputStream;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TimeZone;
 import java.util.UUID;
 
 public class MainActivity extends Activity implements P2pSyncService.OnSyncListener, NearbySyncService.OnNearbySyncListener, SupabaseSyncService.OnCloudSyncListener {
@@ -115,7 +118,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         // Start Google Nearby Connections (Quick Share BLE + Wi-Fi Direct Mesh)
         nearbySyncService = new NearbySyncService(this, deviceId, deviceName, hlcClock, dbHelper, this);
         // Optional Supabase Cloud Sync Bridge (inactive unless enabled by user)
-        supabaseSyncService = new SupabaseSyncService(this, deviceId, hlcClock, dbHelper, this);
+        supabaseSyncService = new SupabaseSyncService(this, deviceId, deviceName, hlcClock, dbHelper, this);
         checkAndRequestPermissions();
 
         // 4. Initialize Google Code Scanner for 1-Tap QR joining
@@ -538,6 +541,9 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
             if (nearbySyncService != null) {
                 nearbySyncService.updateDeviceName(deviceName);
             }
+            if (supabaseSyncService != null) {
+                supabaseSyncService.setDeviceName(deviceName);
+            }
             broadcastAllSyncs();
         }
 
@@ -767,11 +773,82 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                 }
             }
 
+            // 3. Cloud Presence Peers (Supabase — remote users with Cloud Sync enabled)
+            if (supabaseSyncService != null && supabaseSyncService.isEnabled()) {
+                JSONArray cloudPeers = dbHelper.listCloudPeers();
+                long nowMs = System.currentTimeMillis();
+                for (int i = 0; i < cloudPeers.length(); i++) {
+                    try {
+                        JSONObject cp = cloudPeers.getJSONObject(i);
+                        String devId = cp.optString("device_id", "").trim();
+                        if (devId.isEmpty() || devId.equals(deviceId)) continue;
+                        String name = cp.optString("name", "Cloud Peer").trim();
+                        if (name.isEmpty()) name = "Cloud Peer";
+                        boolean rawOnline = cp.optBoolean("is_online", false);
+                        String lastSeenAt = cp.optString("last_seen_at", "");
+                        long seenMs = parseIsoMillis(lastSeenAt);
+                        boolean isCloudOnline = rawOnline && seenMs > 0 && (nowMs - seenMs) <= 45000L;
+
+                        String key = "dev:" + devId;
+                        JSONObject existing = peerMap.get(key);
+                        if (existing == null) {
+                            for (JSONObject candidate : peerMap.values()) {
+                                if (candidate.optString("name", "").equalsIgnoreCase(name)) {
+                                    existing = candidate;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (existing != null) {
+                            existing.put("isCloud", true);
+                            existing.put("isCloudOnline", isCloudOnline);
+                            existing.put("lastSeenAt", lastSeenAt);
+                            if (existing.optString("deviceId", "").isEmpty()) {
+                                existing.put("deviceId", devId);
+                            }
+                        } else {
+                            JSONObject obj = new JSONObject();
+                            obj.put("deviceId", devId);
+                            obj.put("name", name);
+                            obj.put("isCloud", true);
+                            obj.put("isCloudOnline", isCloudOnline);
+                            obj.put("lastSeenAt", lastSeenAt);
+                            obj.put("connected", isCloudOnline);
+                            obj.put("type", isCloudOnline ? "Cloud Online" : "Cloud Offline");
+                            peerMap.put(key, obj);
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+
             JSONArray arr = new JSONArray();
             for (JSONObject p : peerMap.values()) {
                 arr.put(p);
             }
             return arr.toString();
+        }
+
+        private long parseIsoMillis(String iso) {
+            if (iso == null || iso.trim().isEmpty()) return 0L;
+            try {
+                String s = iso.trim();
+                int dotIdx = s.indexOf('.');
+                if (dotIdx > 0) {
+                    int tzIdx = s.indexOf('Z', dotIdx);
+                    if (tzIdx < 0) tzIdx = s.indexOf('+', dotIdx);
+                    if (tzIdx < 0) tzIdx = s.indexOf('-', dotIdx);
+                    s = tzIdx > 0 ? (s.substring(0, dotIdx) + s.substring(tzIdx)) : s.substring(0, dotIdx);
+                }
+                if (s.endsWith("Z")) s = s.substring(0, s.length() - 1);
+                if (s.length() > 19) s = s.substring(0, 19);
+                SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US);
+                sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
+                Date d = sdf.parse(s);
+                return d != null ? d.getTime() : 0L;
+            } catch (Exception e) {
+                return 0L;
+            }
         }
 
         @JavascriptInterface

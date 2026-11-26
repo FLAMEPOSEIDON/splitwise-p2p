@@ -135,4 +135,13 @@ db.exec(`
   );
 `);
 
+db.exec(`
+  CREATE TABLE IF NOT EXISTS cloud_peers (
+    device_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    is_online INTEGER NOT NULL DEFAULT 0,
+    last_seen_at TEXT NOT NULL
+  );
+`);
+
 module.exports = { db, DB_PATH };
