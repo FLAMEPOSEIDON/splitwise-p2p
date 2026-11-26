@@ -234,11 +234,10 @@ public class SupabaseSyncService {
     public void pushPresenceAsync(final boolean isOnline) {
         if (!isEnabled() || !isNetworkAvailable()) return;
         final String url = this.supabaseUrl;
-        final String key = this.anonKey;
-        if (url.isEmpty() || key.isEmpty()) return;
+        if (url.isEmpty() || this.anonKey.isEmpty()) return;
         Thread t = new Thread(() -> {
             try {
-                pushPresenceDirect(url, key, isOnline);
+                pushPresenceDirect(url, isOnline);
             } catch (Exception e) {
                 Log.d(TAG, "Presence update skipped: " + e.getMessage());
             }
@@ -247,7 +246,7 @@ public class SupabaseSyncService {
         t.start();
     }
 
-    private void pushPresenceDirect(String baseUrl, String key, boolean isOnline) throws Exception {
+    private void pushPresenceDirect(String baseUrl, boolean isOnline) throws Exception {
         JSONObject row = new JSONObject();
         row.put("device_id", deviceId);
         String name = (deviceName != null && !deviceName.trim().isEmpty()) ? deviceName.trim() : "Android Peer";
@@ -259,16 +258,17 @@ public class SupabaseSyncService {
 
         Map<String, String> headers = new HashMap<>();
         headers.put("Prefer", "resolution=merge-duplicates,return=minimal");
-        httpRequest("POST", baseUrl + "/rest/v1/cloud_presence?on_conflict=device_id", arr.toString(), key, headers);
+        httpRequest("POST", baseUrl + "/rest/v1/cloud_presence?on_conflict=device_id", arr.toString(), headers);
     }
 
     private void syncCloudPresenceInternal() {
         // Best-effort so deployments without cloud_presence table still sync groups/messages normally
         try {
-            pushPresenceDirect(supabaseUrl, anonKey, isForeground);
+            pushPresenceDirect(supabaseUrl, isForeground);
             String pullUrl = supabaseUrl + "/rest/v1/cloud_presence?select=device_id,device_name,is_online,last_seen_at&order=last_seen_at.desc&limit=100";
-            JSONArray remotePresence = getJsonArray(pullUrl);
-            if (remotePresence != null) {
+            String resp = httpRequest("GET", pullUrl, null, null);
+            if (resp != null && !resp.isEmpty()) {
+                JSONArray remotePresence = new JSONArray(resp);
                 db.upsertCloudPeersBatch(remotePresence);
             }
         } catch (Exception e) {
