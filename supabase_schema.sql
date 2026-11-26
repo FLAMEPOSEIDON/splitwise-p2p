@@ -1,0 +1,104 @@
+-- ============================================================================
+-- Splitwise P2P — Free Supabase Cloud Sync Schema
+-- Run this entire script ONCE in your Supabase Dashboard -> SQL Editor -> New Query
+-- ============================================================================
+
+-- 1. Groups table
+CREATE TABLE IF NOT EXISTS public.groups (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_hlc TEXT NOT NULL DEFAULT ''
+);
+
+-- 2. Members table
+CREATE TABLE IF NOT EXISTS public.members (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL REFERENCES public.groups(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  joined_at TEXT NOT NULL,
+  UNIQUE (group_id, device_id)
+);
+
+-- 3. Expenses table (supports single payer, multi-payer JSON, custom splits, soft deletes)
+CREATE TABLE IF NOT EXISTS public.expenses (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL REFERENCES public.groups(id) ON DELETE CASCADE,
+  description TEXT NOT NULL,
+  amount DOUBLE PRECISION NOT NULL,
+  paid_by TEXT NOT NULL,
+  split_between TEXT NOT NULL,
+  category TEXT DEFAULT 'General',
+  date TEXT,
+  created_by_device TEXT NOT NULL,
+  hlc TEXT NOT NULL,
+  deleted INTEGER NOT NULL DEFAULT 0,
+  updated_hlc TEXT NOT NULL
+);
+
+-- 4. Chat Messages table (supports both Group Chat and 1-on-1 Direct Messages)
+CREATE TABLE IF NOT EXISTS public.messages (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  sender_device_id TEXT NOT NULL,
+  sender_name TEXT NOT NULL,
+  text TEXT NOT NULL,
+  timestamp TEXT NOT NULL,
+  hlc TEXT NOT NULL
+);
+
+-- Performance indexes for fast incremental HLC delta sync
+CREATE INDEX IF NOT EXISTS idx_members_group_id ON public.members (group_id);
+CREATE INDEX IF NOT EXISTS idx_expenses_group_hlc ON public.expenses (group_id, updated_hlc);
+CREATE INDEX IF NOT EXISTS idx_messages_group_hlc ON public.messages (group_id, hlc);
+CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON public.messages (group_id, timestamp);
+
+-- Enable Row Level Security with anon access for peer-to-peer group sync
+ALTER TABLE public.groups ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.expenses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.messages ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'groups' AND policyname = 'Allow splitwise_p2p groups access') THEN
+    CREATE POLICY "Allow splitwise_p2p groups access" ON public.groups FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'members' AND policyname = 'Allow splitwise_p2p members access') THEN
+    CREATE POLICY "Allow splitwise_p2p members access" ON public.members FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'expenses' AND policyname = 'Allow splitwise_p2p expenses access') THEN
+    CREATE POLICY "Allow splitwise_p2p expenses access" ON public.expenses FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'messages' AND policyname = 'Allow splitwise_p2p messages access') THEN
+    CREATE POLICY "Allow splitwise_p2p messages access" ON public.messages FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+  END IF;
+END $$;
+
+-- Enable Supabase Realtime so remote group members get live updates
+ALTER TABLE public.groups REPLICA IDENTITY FULL;
+ALTER TABLE public.members REPLICA IDENTITY FULL;
+ALTER TABLE public.expenses REPLICA IDENTITY FULL;
+ALTER TABLE public.messages REPLICA IDENTITY FULL;
+
+DO $$
+BEGIN
+  BEGIN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.groups;
+  EXCEPTION WHEN duplicate_object THEN NULL;
+  END;
+  BEGIN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.members;
+  EXCEPTION WHEN duplicate_object THEN NULL;
+  END;
+  BEGIN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.expenses;
+  EXCEPTION WHEN duplicate_object THEN NULL;
+  END;
+  BEGIN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.messages;
+  EXCEPTION WHEN duplicate_object THEN NULL;
+  END;
+END $$;

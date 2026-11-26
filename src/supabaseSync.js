@@ -1,0 +1,501 @@
+/**
+ * supabaseSync.js — Optional Free Supabase Cloud Bridge for Splitwise P2P (Node.js Backend).
+ *
+ * Uses Node's built-in `node:https` / `node:http` (zero external dependencies).
+ * Mirrors the exact incremental HLC pull-then-push protocol of SupabaseSyncService.java.
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+const http = require('node:http');
+const https = require('node:https');
+const { compareHLC } = require('./hlc');
+const expenses = require('./expenses');
+
+const CONFIG_PATH = path.join(__dirname, '..', 'data', 'supabase_config.json');
+
+const CP_PUSH = '__supabase_push__';
+const CP_PULL = '__supabase_pull__';
+const CP_MSG_PUSH = '__supabase_msg_push__';
+const CP_MSG_PULL = '__supabase_msg_pull__';
+const DM_BUCKET_ID = '__dms__';
+const ZERO_HLC = '000000000000000-0000-0000';
+
+class SupabaseSyncManager {
+  constructor({ deviceId, hlcClock, onDataMerged, onStatusChanged, onLog } = {}) {
+    this.deviceId = deviceId || 'node_local';
+    this.hlcClock = hlcClock;
+    this.onDataMerged = onDataMerged || (() => {});
+    this.onStatusChanged = onStatusChanged || (() => {});
+    this.log = onLog || (() => {});
+
+    this.config = this._loadConfig();
+    this.syncing = false;
+    this.pendingSync = false;
+    this.pollTimer = null;
+
+    if (this.isEnabled()) {
+      this._startPolling();
+      this.scheduleSync();
+    }
+  }
+
+  _loadConfig() {
+    if (fs.existsSync(CONFIG_PATH)) {
+      try {
+        return JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+      } catch {}
+    }
+    return {
+      enabled: false,
+      url: '',
+      anonKey: '',
+      connected: false,
+      lastSyncTime: null,
+      lastError: null,
+    };
+  }
+
+  _saveConfig() {
+    const dir = path.dirname(CONFIG_PATH);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(this.config, null, 2));
+  }
+
+  _normalizeUrl(raw) {
+    let u = (raw || '').trim();
+    while (u.endsWith('/')) u = u.slice(0, -1);
+    if (u.endsWith('/rest/v1')) u = u.slice(0, -'/rest/v1'.length);
+    return u;
+  }
+
+  isEnabled() {
+    return Boolean(this.config.enabled && this.config.url && this.config.anonKey);
+  }
+
+  getStatus() {
+    return {
+      enabled: Boolean(this.config.enabled),
+      mode: this.config.enabled ? 'dual' : 'local',
+      provider: 'supabase',
+      url: this.config.url || '',
+      anonKey: this.config.anonKey || '',
+      configured: Boolean(this.config.url && this.config.anonKey),
+      connected: Boolean(this.config.connected && this.config.enabled),
+      syncing: this.syncing,
+      lastSyncTime: this.config.lastSyncTime || null,
+      lastError: this.config.lastError || null,
+    };
+  }
+
+  async saveConfig({ enabled, url, anonKey }) {
+    if (!enabled) {
+      this.config.enabled = false;
+      this.config.connected = false;
+      this.config.lastError = null;
+      this._saveConfig();
+      this._stopPolling();
+      this.onStatusChanged();
+      return { success: true, message: 'Cloud sync disabled. Running in 100% Local Mode.' };
+    }
+
+    const cleanUrl = this._normalizeUrl(url);
+    const cleanKey = (anonKey || '').trim();
+    if (!cleanUrl || !cleanUrl.startsWith('http') || !cleanKey) {
+      return { success: false, error: 'Valid Supabase Project URL (https://...) and Anon Key are required.' };
+    }
+
+    this.config.enabled = true;
+    this.config.url = cleanUrl;
+    this.config.anonKey = cleanKey;
+    this.config.lastError = null;
+
+    try {
+      await this._httpRequest('GET', `${cleanUrl}/rest/v1/groups?select=id&limit=1`);
+      this.config.connected = true;
+      this.config.lastError = null;
+      this._saveConfig();
+      this._startPolling();
+      this.onStatusChanged();
+      this.scheduleSync();
+      return { success: true, connected: true, message: 'Connected to Supabase Cloud Sync!' };
+    } catch (err) {
+      this.config.connected = false;
+      this.config.lastError = err.message;
+      this._saveConfig();
+      this.onStatusChanged();
+      return { success: false, connected: false, error: err.message };
+    }
+  }
+
+  _startPolling() {
+    this._stopPolling();
+    if (!this.isEnabled()) return;
+    this.pollTimer = setInterval(() => {
+      if (this.isEnabled() && !this.syncing) {
+        this.sync().catch(() => {});
+      }
+    }, 15000);
+  }
+
+  _stopPolling() {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  scheduleSync() {
+    if (!this.isEnabled()) return;
+    if (this.syncing) {
+      this.pendingSync = true;
+      return;
+    }
+    setImmediate(() => {
+      this.sync().catch(() => {});
+    });
+  }
+
+  async sync() {
+    if (!this.isEnabled()) return { success: false, synced: 0, error: 'Supabase Cloud Sync is not enabled' };
+    if (this.syncing) {
+      this.pendingSync = true;
+      return { success: true, synced: 0 };
+    }
+
+    this.syncing = true;
+    let totalMerged = 0;
+
+    try {
+      const baseUrl = this.config.url;
+      const localGroups = expenses.listGroups();
+      const groupIds = localGroups.map((g) => g.id);
+
+      // PHASE 1: PULL REMOTE -> LOCAL FIRST
+      if (groupIds.length > 0) {
+        const inClause = `(${groupIds.join(',')})`;
+
+        // 1a. Groups
+        const remoteGroups = await this._httpRequest('GET', `${baseUrl}/rest/v1/groups?id=in.${encodeURIComponent(inClause)}&select=*`);
+        for (const rg of remoteGroups) {
+          const oldG = expenses.getGroup(rg.id);
+          expenses.updateGroupInfo(rg.id, rg.name, rg.created_by, rg.created_at, rg.updated_hlc || '');
+          if (!oldG || oldG.name !== rg.name) totalMerged++;
+        }
+
+        // 1b. Members
+        const remoteMembers = await this._httpRequest('GET', `${baseUrl}/rest/v1/members?group_id=in.${encodeURIComponent(inClause)}&select=*`);
+        for (const rm of remoteMembers) {
+          expenses.upsertMember(rm.id, rm.group_id, rm.name, rm.device_id, rm.joined_at);
+        }
+
+        // 1c & 1d. Expenses & Messages per group
+        for (const gid of groupIds) {
+          let maxPullHlc = expenses.getSyncCheckpoint(gid, CP_PULL);
+          let moreExp = true;
+          while (moreExp) {
+            const expRows = await this._httpRequest(
+              'GET',
+              `${baseUrl}/rest/v1/expenses?group_id=eq.${encodeURIComponent(gid)}&updated_hlc=gt.${encodeURIComponent(maxPullHlc)}&order=updated_hlc.asc&limit=500&select=*`
+            );
+            if (!Array.isArray(expRows) || expRows.length === 0) break;
+
+            for (const row of expRows) {
+              const u = row.updated_hlc || row.hlc || '';
+              if (compareHLC(u, maxPullHlc) > 0) maxPullHlc = u;
+            }
+            totalMerged += expenses.mergeExpensesBatch(gid, expRows, this.hlcClock);
+            expenses.updateSyncCheckpoint(gid, CP_PULL, maxPullHlc);
+            if (expRows.length < 500) moreExp = false;
+          }
+
+          let maxMsgHlc = expenses.getSyncCheckpoint(gid, CP_MSG_PULL);
+          let moreMsg = true;
+          while (moreMsg) {
+            const msgRows = await this._httpRequest(
+              'GET',
+              `${baseUrl}/rest/v1/messages?group_id=eq.${encodeURIComponent(gid)}&hlc=gt.${encodeURIComponent(maxMsgHlc)}&order=hlc.asc&limit=500&select=*`
+            );
+            if (!Array.isArray(msgRows) || msgRows.length === 0) break;
+
+            for (const m of msgRows) {
+              if (compareHLC(m.hlc || '', maxMsgHlc) > 0) maxMsgHlc = m.hlc;
+            }
+            totalMerged += expenses.mergeMessagesBatch(gid, msgRows, this.hlcClock);
+            expenses.updateSyncCheckpoint(gid, CP_MSG_PULL, maxMsgHlc);
+            if (msgRows.length < 500) moreMsg = false;
+          }
+        }
+      }
+
+      // 1e. Direct Messages
+      let maxDmHlc = expenses.getSyncCheckpoint(DM_BUCKET_ID, CP_MSG_PULL);
+      let moreDms = true;
+      while (moreDms) {
+        const orFilter = `(group_id.like.dm_${this.deviceId}_*,group_id.like.dm_*_${this.deviceId})`;
+        const dmRows = await this._httpRequest(
+          'GET',
+          `${baseUrl}/rest/v1/messages?or=${encodeURIComponent(orFilter)}&hlc=gt.${encodeURIComponent(maxDmHlc)}&order=hlc.asc&limit=500&select=*`
+        );
+        if (!Array.isArray(dmRows) || dmRows.length === 0) break;
+
+        const grouped = {};
+        for (const m of dmRows) {
+          if (compareHLC(m.hlc || '', maxDmHlc) > 0) maxDmHlc = m.hlc;
+          if (m.group_id) {
+            if (!grouped[m.group_id]) grouped[m.group_id] = [];
+            grouped[m.group_id].push(m);
+          }
+        }
+        for (const [cid, list] of Object.entries(grouped)) {
+          totalMerged += expenses.mergeMessagesBatch(cid, list, this.hlcClock);
+        }
+        expenses.updateSyncCheckpoint(DM_BUCKET_ID, CP_MSG_PULL, maxDmHlc);
+        if (dmRows.length < 500) moreDms = false;
+      }
+
+      // PHASE 2: PUSH LOCAL DELTAS -> SUPABASE
+      for (const gid of groupIds) {
+        const pushHlc = expenses.getSyncCheckpoint(gid, CP_PUSH);
+        const gInfo = expenses.getGroup(gid);
+        if (gInfo && (pushHlc === ZERO_HLC || (gInfo.updated_hlc && compareHLC(gInfo.updated_hlc, pushHlc) > 0))) {
+          await this._httpRequest('POST', `${baseUrl}/rest/v1/groups?on_conflict=id`, [{
+            id: gInfo.id,
+            name: gInfo.name,
+            created_by: gInfo.created_by,
+            created_at: gInfo.created_at,
+            updated_hlc: gInfo.updated_hlc || '',
+          }], { Prefer: 'resolution=merge-duplicates,return=minimal' });
+        }
+
+        const localMembers = expenses.listMembers(gid);
+        const selfMembers = localMembers.filter((m) => m.device_id === this.deviceId);
+        const otherMembers = localMembers.filter((m) => m.device_id !== this.deviceId);
+        if (otherMembers.length > 0) {
+          await this._httpRequest('POST', `${baseUrl}/rest/v1/members?on_conflict=id`, otherMembers, { Prefer: 'resolution=ignore-duplicates,return=minimal' });
+        }
+        if (selfMembers.length > 0) {
+          await this._httpRequest('POST', `${baseUrl}/rest/v1/members?on_conflict=group_id,device_id`, selfMembers, { Prefer: 'resolution=merge-duplicates,return=minimal' });
+        }
+
+        const localExps = expenses.listExpenses(gid, { includeDeleted: true });
+        const toPushExp = [];
+        let maxPushedHlc = pushHlc;
+        for (const exp of localExps) {
+          const u = exp.updated_hlc || exp.hlc || '';
+          if (pushHlc === ZERO_HLC || compareHLC(u, pushHlc) > 0) {
+            toPushExp.push({
+              id: exp.id,
+              group_id: gid,
+              description: exp.description,
+              amount: exp.amount,
+              paid_by: typeof exp.paid_by === 'string' ? exp.paid_by : JSON.stringify(exp.paid_by),
+              split_between: typeof exp.split_between === 'string' ? exp.split_between : JSON.stringify(exp.split_between || []),
+              category: exp.category || 'General',
+              date: exp.date || '',
+              created_by_device: exp.created_by_device || this.deviceId,
+              hlc: exp.hlc || u,
+              deleted: exp.deleted ? 1 : 0,
+              updated_hlc: u,
+            });
+            if (compareHLC(u, maxPushedHlc) > 0) maxPushedHlc = u;
+          }
+        }
+        if (toPushExp.length > 0) {
+          await this._pushInBatches(`${baseUrl}/rest/v1/expenses?on_conflict=id`, toPushExp, 'resolution=merge-duplicates,return=minimal');
+          expenses.updateSyncCheckpoint(gid, CP_PUSH, maxPushedHlc);
+        } else if (pushHlc === ZERO_HLC && gInfo && gInfo.updated_hlc) {
+          expenses.updateSyncCheckpoint(gid, CP_PUSH, gInfo.updated_hlc);
+        }
+
+        const msgPushHlc = expenses.getSyncCheckpoint(gid, CP_MSG_PUSH);
+        const localMsgs = expenses.listMessages(gid);
+        const toPushMsgs = [];
+        let maxPushedMsgHlc = msgPushHlc;
+        for (const m of localMsgs) {
+          if (msgPushHlc === ZERO_HLC || compareHLC(m.hlc || '', msgPushHlc) > 0) {
+            toPushMsgs.push(m);
+            if (compareHLC(m.hlc || '', maxPushedMsgHlc) > 0) maxPushedMsgHlc = m.hlc;
+          }
+        }
+        if (toPushMsgs.length > 0) {
+          await this._pushInBatches(`${baseUrl}/rest/v1/messages?on_conflict=id`, toPushMsgs, 'resolution=ignore-duplicates,return=minimal');
+          expenses.updateSyncCheckpoint(gid, CP_MSG_PUSH, maxPushedMsgHlc);
+        }
+      }
+
+      // 2e. Push Direct Messages
+      const dmPushHlc = expenses.getSyncCheckpoint(DM_BUCKET_ID, CP_MSG_PUSH);
+      const dmIds = expenses.listDmConversationIds();
+      const toPushDms = [];
+      let maxPushedDmHlc = dmPushHlc;
+      for (const dmId of dmIds) {
+        const dmMsgs = expenses.listMessages(dmId);
+        for (const m of dmMsgs) {
+          if (dmPushHlc === ZERO_HLC || compareHLC(m.hlc || '', dmPushHlc) > 0) {
+            toPushDms.push(m);
+            if (compareHLC(m.hlc || '', maxPushedDmHlc) > 0) maxPushedDmHlc = m.hlc;
+          }
+        }
+      }
+      if (toPushDms.length > 0) {
+        await this._pushInBatches(`${baseUrl}/rest/v1/messages?on_conflict=id`, toPushDms, 'resolution=ignore-duplicates,return=minimal');
+        expenses.updateSyncCheckpoint(DM_BUCKET_ID, CP_MSG_PUSH, maxPushedDmHlc);
+      }
+
+      this.config.connected = true;
+      this.config.lastError = null;
+      this.config.lastSyncTime = new Date().toISOString();
+      this._saveConfig();
+
+      if (totalMerged > 0) this.onDataMerged(totalMerged);
+      this.onStatusChanged();
+      return { success: true, synced: totalMerged, lastSyncTime: this.config.lastSyncTime };
+    } catch (err) {
+      this.config.connected = false;
+      this.config.lastError = err.message;
+      this._saveConfig();
+      this.onStatusChanged();
+      this.log(`Supabase sync error: ${err.message}`);
+      return { success: false, synced: totalMerged, error: err.message };
+    } finally {
+      this.syncing = false;
+      if (this.pendingSync) {
+        this.pendingSync = false;
+        this.scheduleSync();
+      }
+    }
+  }
+
+  async fetchRemoteGroupPreview(groupId) {
+    if (!this.isEnabled()) return { found: false, error: 'Cloud sync is not enabled' };
+    try {
+      const baseUrl = this.config.url;
+      const gArr = await this._httpRequest('GET', `${baseUrl}/rest/v1/groups?id=eq.${encodeURIComponent(groupId)}&select=*`);
+      if (!Array.isArray(gArr) || gArr.length === 0) {
+        return { found: false, error: 'Group not found in cloud yet (ask creator to enable Cloud Sync first)' };
+      }
+      const mArr = await this._httpRequest('GET', `${baseUrl}/rest/v1/members?group_id=eq.${encodeURIComponent(groupId)}&order=joined_at.asc&select=*`);
+      return { found: true, group: gArr[0], members: Array.isArray(mArr) ? mArr : [] };
+    } catch (err) {
+      return { found: false, error: err.message };
+    }
+  }
+
+  async joinRemoteGroup(groupId, fallbackName, yourName, claimMemberId) {
+    try {
+      if (this.isEnabled()) {
+        const preview = await this.fetchRemoteGroupPreview(groupId);
+        if (preview.found && preview.group) {
+          const g = preview.group;
+          expenses.updateGroupInfo(g.id, g.name || fallbackName, g.created_by, g.created_at, g.updated_hlc || '');
+          for (const rm of (preview.members || [])) {
+            expenses.upsertMember(rm.id, rm.group_id, rm.name, rm.device_id, rm.joined_at);
+          }
+        }
+      }
+      if (claimMemberId) {
+        if (!expenses.getGroup(groupId)) {
+          expenses.joinGroupStub(groupId, this.deviceId, yourName || 'Me');
+        }
+        await this.claimMemberOnCloudAndLocal(groupId, claimMemberId, yourName);
+      } else {
+        const cur = expenses.getGroup(groupId);
+        if (!cur) {
+          expenses.joinGroupStub(groupId, this.deviceId, yourName || 'Me');
+          if (fallbackName) {
+            expenses.updateGroupInfo(groupId, fallbackName, this.deviceId, new Date().toISOString(), '');
+          }
+        } else {
+          expenses.addMember(groupId, yourName || 'Me', this.deviceId);
+        }
+      }
+      if (this.isEnabled()) {
+        await this.sync();
+      }
+      return { success: true };
+    } catch (err) {
+      return { success: false, error: err.message };
+    }
+  }
+
+  async claimMemberOnCloudAndLocal(groupId, targetMemberId, myName) {
+    const res = expenses.claimMemberSlot(this.hlcClock, groupId, targetMemberId, this.deviceId, myName);
+    if (!res.success) return res;
+
+    if (this.isEnabled()) {
+      try {
+        const baseUrl = this.config.url;
+        if (res.removedMemberId) {
+          await this._httpRequest('DELETE', `${baseUrl}/rest/v1/members?id=eq.${encodeURIComponent(res.removedMemberId)}`);
+        }
+        const members = expenses.listMembers(groupId);
+        const claimed = members.find((m) => m.id === targetMemberId);
+        if (claimed) {
+          await this._httpRequest('POST', `${baseUrl}/rest/v1/members?on_conflict=id`, [claimed], { Prefer: 'resolution=merge-duplicates,return=minimal' });
+        }
+        this.scheduleSync();
+      } catch (err) {
+        this.log(`Deferred claim sync: ${err.message}`);
+      }
+    }
+    return res;
+  }
+
+  async _pushInBatches(endpoint, rows, preferHeader) {
+    const batchSize = 150;
+    for (let i = 0; i < rows.length; i += batchSize) {
+      const chunk = rows.slice(i, i + batchSize);
+      await this._httpRequest('POST', endpoint, chunk, { Prefer: preferHeader });
+    }
+  }
+
+  _httpRequest(method, fullUrl, body = null, extraHeaders = {}) {
+    return new Promise((resolve, reject) => {
+      const parsed = new URL(fullUrl);
+      const client = parsed.protocol === 'http:' ? http : https;
+      const payload = body !== null ? JSON.stringify(body) : null;
+
+      const headers = {
+        apikey: this.config.anonKey,
+        Authorization: `Bearer ${this.config.anonKey}`,
+        Accept: 'application/json',
+        ...extraHeaders,
+      };
+      if (payload !== null) {
+        headers['Content-Type'] = 'application/json; charset=utf-8';
+        headers['Content-Length'] = Buffer.byteLength(payload);
+      }
+
+      const req = client.request(parsed, { method, headers, timeout: 15000 }, (res) => {
+        let data = '';
+        res.on('data', (chunk) => { data += chunk; });
+        res.on('end', () => {
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            if (!data.trim()) return resolve([]);
+            try { return resolve(JSON.parse(data)); } catch { return resolve([]); }
+          }
+          let msg = `HTTP ${res.statusCode}`;
+          try {
+            const errObj = JSON.parse(data);
+            if (errObj.message) msg = errObj.message;
+          } catch {}
+          if (res.statusCode === 404 || msg.includes('PGRST205') || msg.includes('does not exist')) {
+            msg = 'Supabase tables missing! Please run supabase_schema.sql in your Supabase SQL Editor.';
+          } else if (res.statusCode === 401 || res.statusCode === 403) {
+            msg = 'Invalid Supabase Anon Key or RLS policy denied access.';
+          }
+          reject(new Error(msg));
+        });
+      });
+      req.on('error', reject);
+      req.on('timeout', () => {
+        req.destroy(new Error('Supabase request timed out'));
+      });
+      if (payload !== null) req.write(payload);
+      req.end();
+    });
+  }
+}
+
+module.exports = { SupabaseSyncManager };

@@ -74,6 +74,10 @@ try {
   db.exec("ALTER TABLE expenses ADD COLUMN date TEXT;");
 } catch (_) {}
 
+try {
+  db.exec("ALTER TABLE groups ADD COLUMN updated_hlc TEXT DEFAULT '';");
+} catch (_) {}
+
 // Tracks the last HLC we've seen FROM each peer device, per group.
 // Lets sync.js ask a peer "give me everything after this point" instead
 // of re-sending the full history every time.

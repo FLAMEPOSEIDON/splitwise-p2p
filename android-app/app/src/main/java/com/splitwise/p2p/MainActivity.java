@@ -55,7 +55,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
-public class MainActivity extends Activity implements P2pSyncService.OnSyncListener, NearbySyncService.OnNearbySyncListener {
+public class MainActivity extends Activity implements P2pSyncService.OnSyncListener, NearbySyncService.OnNearbySyncListener, SupabaseSyncService.OnCloudSyncListener {
     private static final String TAG = "MainActivity";
     private static final String PREFS_NAME = "SplitwiseP2P_Prefs";
     private static final String PREF_DEVICE_ID = "deviceId";
@@ -71,6 +71,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     private DatabaseHelper dbHelper;
     private P2pSyncService syncService;
     private NearbySyncService nearbySyncService;
+    private SupabaseSyncService supabaseSyncService;
 
     private WifiManager.MulticastLock multicastLock;
     private WebView webView;
@@ -113,6 +114,8 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
 
         // Start Google Nearby Connections (Quick Share BLE + Wi-Fi Direct Mesh)
         nearbySyncService = new NearbySyncService(this, deviceId, deviceName, hlcClock, dbHelper, this);
+        // Optional Supabase Cloud Sync Bridge (inactive unless enabled by user)
+        supabaseSyncService = new SupabaseSyncService(this, deviceId, hlcClock, dbHelper, this);
         checkAndRequestPermissions();
 
         // 4. Initialize Google Code Scanner for 1-Tap QR joining
@@ -418,6 +421,26 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     @Override
     public void onDataMerged(int count) {
         notifyWebView("DATA_MERGED");
+        if (count > 0 && supabaseSyncService != null && supabaseSyncService.isEnabled()) {
+            // Bridge offline mesh changes up to Supabase when online
+            supabaseSyncService.scheduleSync();
+        }
+    }
+
+    @Override
+    public void onCloudDataMerged(int count) {
+        notifyWebView("DATA_MERGED");
+    }
+
+    @Override
+    public void onCloudStatusChanged() {
+        notifyWebView("CLOUD_STATUS_CHANGED");
+    }
+
+    private void broadcastAllSyncs() {
+        if (syncService != null) syncService.broadcastSync();
+        if (nearbySyncService != null) nearbySyncService.broadcastSync();
+        if (supabaseSyncService != null && supabaseSyncService.isEnabled()) supabaseSyncService.scheduleSync();
     }
 
     private void notifyWebView(String event) {
@@ -458,7 +481,14 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         }
         if (syncService != null) syncService.broadcastSync();
         if (nearbySyncService != null) nearbySyncService.broadcastSync();
+        if (supabaseSyncService != null) supabaseSyncService.onAppResume();
         notifyWebView("DATA_MERGED");
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (supabaseSyncService != null) supabaseSyncService.onAppPause();
     }
 
     @Override
@@ -466,6 +496,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         super.onDestroy();
         if (syncService != null) syncService.stop();
         if (nearbySyncService != null) nearbySyncService.stop();
+        if (supabaseSyncService != null) supabaseSyncService.shutdown();
         if (multicastLock != null && multicastLock.isHeld()) {
             multicastLock.release();
         }
@@ -503,12 +534,11 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
             dbHelper.updateMemberNameForDevice(deviceId, deviceName);
             if (syncService != null) {
                 syncService.updateDeviceName(deviceName);
-                syncService.broadcastSync();
             }
             if (nearbySyncService != null) {
                 nearbySyncService.updateDeviceName(deviceName);
-                nearbySyncService.broadcastSync();
             }
+            broadcastAllSyncs();
         }
 
         @JavascriptInterface
@@ -519,8 +549,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         @JavascriptInterface
         public String createGroup(String name, String userName) {
             JSONObject g = dbHelper.createGroup(name, deviceId, userName);
-            if (syncService != null) syncService.broadcastSync();
-            if (nearbySyncService != null) nearbySyncService.broadcastSync();
+            broadcastAllSyncs();
             return g.toString();
         }
 
@@ -530,8 +559,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                 JSONArray initialMembers = (initialMembersJson != null && !initialMembersJson.trim().isEmpty())
                         ? new JSONArray(initialMembersJson) : new JSONArray();
                 JSONObject g = dbHelper.createGroupWithMembers(name, deviceId, userName, initialMembers);
-                if (syncService != null) syncService.broadcastSync();
-                if (nearbySyncService != null) nearbySyncService.broadcastSync();
+                broadcastAllSyncs();
                 return g.toString();
             } catch (Exception e) {
                 return createGroup(name, userName);
@@ -545,16 +573,19 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
 
         @JavascriptInterface
         public String joinGroupWithName(String groupId, String groupName, String userName) {
+            if (supabaseSyncService != null && supabaseSyncService.isEnabled()) {
+                JSONObject res = supabaseSyncService.joinRemoteGroup(groupId, groupName, userName, null);
+                broadcastAllSyncs();
+                return res.toString();
+            }
             dbHelper.joinGroup(groupId, groupName, deviceId, userName);
-            if (syncService != null) syncService.broadcastSync();
-            if (nearbySyncService != null) nearbySyncService.broadcastSync();
+            broadcastAllSyncs();
             return "{\"success\": true}";
         }
 
         @JavascriptInterface
         public void syncNow() {
-            if (syncService != null) syncService.broadcastSync();
-            if (nearbySyncService != null) nearbySyncService.broadcastSync();
+            broadcastAllSyncs();
             notifyWebView("DATA_MERGED");
         }
 
@@ -587,12 +618,11 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
 
                 if (syncService != null) {
                     syncService.broadcastGroupRename(packet);
-                    syncService.broadcastSync();
                 }
                 if (nearbySyncService != null) {
                     nearbySyncService.broadcastGroupRename(packet);
-                    nearbySyncService.broadcastSync();
                 }
+                broadcastAllSyncs();
                 notifyWebView("DATA_MERGED");
                 return res.toString();
             } catch (Exception e) {
@@ -608,8 +638,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         @JavascriptInterface
         public void deleteGroup(String groupId) {
             dbHelper.deleteGroup(groupId);
-            if (syncService != null) syncService.broadcastSync();
-            if (nearbySyncService != null) nearbySyncService.broadcastSync();
+            broadcastAllSyncs();
         }
 
         @JavascriptInterface
@@ -639,8 +668,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                 if (amount <= 0 || groupId == null || groupId.trim().isEmpty()) return "{}";
                 JSONArray split = new JSONArray(splitBetweenJson);
                 JSONObject exp = dbHelper.addExpense(hlcClock, groupId, desc, amount, paidBy, split, category, date, deviceId);
-                if (syncService != null) syncService.broadcastSync();
-                if (nearbySyncService != null) nearbySyncService.broadcastSync();
+                broadcastAllSyncs();
                 return exp.toString();
             } catch (Exception e) {
                 return "{}";
@@ -653,8 +681,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                 if (amount <= 0 || expenseId == null || expenseId.trim().isEmpty()) return "{}";
                 JSONArray split = new JSONArray(splitBetweenJson);
                 JSONObject exp = dbHelper.updateExpense(hlcClock, expenseId, desc, amount, paidBy, split, category, date, deviceId);
-                if (syncService != null) syncService.broadcastSync();
-                if (nearbySyncService != null) nearbySyncService.broadcastSync();
+                broadcastAllSyncs();
                 return exp.toString();
             } catch (Exception e) {
                 return "{}";
@@ -664,16 +691,14 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         @JavascriptInterface
         public void deleteExpense(String groupId, String expenseId) {
             dbHelper.deleteExpense(hlcClock, expenseId);
-            if (syncService != null) syncService.broadcastSync();
-            if (nearbySyncService != null) nearbySyncService.broadcastSync();
+            broadcastAllSyncs();
         }
 
         @JavascriptInterface
         public String settleDebt(String groupId, String payerId, String receiverId, double amount) {
             if (amount <= 0) return "{}";
             JSONObject s = dbHelper.settleDebt(hlcClock, groupId, payerId, receiverId, amount, deviceId);
-            if (syncService != null) syncService.broadcastSync();
-            if (nearbySyncService != null) nearbySyncService.broadcastSync();
+            broadcastAllSyncs();
             return s.toString();
         }
 
@@ -760,12 +785,11 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                 JSONObject msg = dbHelper.addMessage(hlcClock, groupId, deviceId, deviceName, text);
                 if (syncService != null) {
                     syncService.broadcastChatMessage(groupId, msg);
-                    syncService.broadcastSync();
                 }
                 if (nearbySyncService != null) {
                     nearbySyncService.broadcastChatMessage(groupId, msg);
-                    nearbySyncService.broadcastSync();
                 }
+                broadcastAllSyncs();
                 return msg.toString();
             } catch (Exception e) {
                 return "{}";
@@ -826,18 +850,22 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         }
 
         private void handleScannedCode(String raw) {
-            runOnUiThread(() -> {
+            new Thread(() -> {
                 try {
                     String groupId = null;
                     String groupName = null;
                     String ip = null;
                     int port = P2pSyncService.SYNC_PORT;
+                    String sbUrl = null;
+                    String sbKey = null;
 
                     if (raw.startsWith("splitwise://join")) {
                         android.net.Uri uri = android.net.Uri.parse(raw);
                         groupId = uri.getQueryParameter("gid");
                         groupName = uri.getQueryParameter("name");
                         ip = uri.getQueryParameter("ip");
+                        sbUrl = uri.getQueryParameter("sbUrl");
+                        sbKey = uri.getQueryParameter("sbKey");
                         String pStr = uri.getQueryParameter("port");
                         if (pStr != null) {
                             try { port = Integer.parseInt(pStr); } catch (Exception ignored) {}
@@ -847,37 +875,45 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                         groupId = obj.optString("gid", obj.optString("groupId", null));
                         groupName = obj.optString("name", obj.optString("groupName", null));
                         ip = obj.optString("ip", obj.optString("host", null));
+                        sbUrl = obj.optString("sbUrl", null);
+                        sbKey = obj.optString("sbKey", null);
                         port = obj.optInt("port", P2pSyncService.SYNC_PORT);
                     } else {
                         groupId = raw.trim();
                     }
 
+                    if (sbUrl != null && !sbUrl.isEmpty() && sbKey != null && !sbKey.isEmpty()
+                            && supabaseSyncService != null && !supabaseSyncService.isEnabled()) {
+                        supabaseSyncService.saveAndTestConfig(true, sbUrl, sbKey);
+                    }
+
                     if (groupId != null && !groupId.isEmpty()) {
-                        dbHelper.joinGroup(groupId, groupName, deviceId, deviceName);
+                        if (supabaseSyncService != null && supabaseSyncService.isEnabled()) {
+                            supabaseSyncService.joinRemoteGroup(groupId, groupName, deviceName, null);
+                        } else {
+                            dbHelper.joinGroup(groupId, groupName, deviceId, deviceName);
+                        }
                         if (ip != null && !ip.isEmpty()) {
                             syncService.connectToPeer(ip, port);
                         }
-                        if (syncService != null) {
-                            syncService.broadcastSync();
-                        }
-                        if (nearbySyncService != null) {
-                            nearbySyncService.broadcastSync();
-                        }
-                        webView.evaluateJavascript("if (window.onGroupJoinedViaQr) window.onGroupJoinedViaQr('" + groupId + "');", null);
-                        Toast.makeText(MainActivity.this, "Group joined & syncing!", Toast.LENGTH_SHORT).show();
+                        broadcastAllSyncs();
+                        final String finalGid = groupId;
+                        runOnUiThread(() -> {
+                            webView.evaluateJavascript("if (window.onGroupJoinedViaQr) window.onGroupJoinedViaQr('" + finalGid + "');", null);
+                            Toast.makeText(MainActivity.this, "Group joined & syncing!", Toast.LENGTH_SHORT).show();
+                        });
                     }
                 } catch (Exception e) {
                     Log.e(TAG, "Error handling scanned QR", e);
                 }
-            });
+            }).start();
         }
 
         // CSV Import & Export
         @JavascriptInterface
         public String importCsv(String csvContent, String groupId, String groupName) {
             JSONObject res = dbHelper.importSplitwiseCsv(hlcClock, csvContent, groupId, groupName, deviceId);
-            if (syncService != null) syncService.broadcastSync();
-            if (nearbySyncService != null) nearbySyncService.broadcastSync();
+            broadcastAllSyncs();
             return res.toString();
         }
 
@@ -911,8 +947,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                 }
 
                 JSONObject res = dbHelper.importSplitwiseCsv(hlcClock, sb.toString(), null, "Flat Expenses", deviceId);
-                if (syncService != null) syncService.broadcastSync();
-                if (nearbySyncService != null) nearbySyncService.broadcastSync();
+                broadcastAllSyncs();
                 return res.toString();
             } catch (Exception e) {
                 return "{\"success\": false, \"error\": \"" + e.getMessage() + "\"}";
@@ -929,9 +964,61 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
             return dbHelper.getActivityFeed(groupId).toString();
         }
 
+        // --- Supabase Online Cloud Sync Bridge ---
+
+        @JavascriptInterface
+        public String getSupabaseConfig() {
+            return supabaseSyncService != null ? supabaseSyncService.getStatus().toString() : "{\"enabled\":false}";
+        }
+
+        @JavascriptInterface
+        public String saveSupabaseConfig(boolean enabled, String url, String anonKey) {
+            return supabaseSyncService != null
+                    ? supabaseSyncService.saveAndTestConfig(enabled, url, anonKey).toString()
+                    : "{\"success\":false,\"error\":\"Cloud service not initialized\"}";
+        }
+
+        @JavascriptInterface
+        public String syncSupabaseNow() {
+            return supabaseSyncService != null
+                    ? supabaseSyncService.syncNowBlocking().toString()
+                    : "{\"success\":false,\"error\":\"Cloud service not initialized\"}";
+        }
+
+        @JavascriptInterface
+        public String previewRemoteGroup(String groupId) {
+            return supabaseSyncService != null
+                    ? supabaseSyncService.fetchRemoteGroupPreview(groupId).toString()
+                    : "{\"found\":false,\"error\":\"Cloud service not initialized\"}";
+        }
+
+        @JavascriptInterface
+        public String joinGroupRemote(String groupId, String groupName, String userName, String claimMemberId) {
+            if (supabaseSyncService != null) {
+                JSONObject res = supabaseSyncService.joinRemoteGroup(groupId, groupName, userName, claimMemberId);
+                broadcastAllSyncs();
+                return res.toString();
+            }
+            dbHelper.joinGroup(groupId, groupName, deviceId, userName);
+            broadcastAllSyncs();
+            return "{\"success\":true}";
+        }
+
+        @JavascriptInterface
+        public String claimMemberSlot(String groupId, String targetMemberId, String myName) {
+            if (supabaseSyncService != null) {
+                JSONObject res = supabaseSyncService.claimMemberOnCloudAndLocal(groupId, targetMemberId, myName);
+                notifyWebView("DATA_MERGED");
+                return res.toString();
+            }
+            JSONObject res = dbHelper.claimMemberSlot(hlcClock, groupId, targetMemberId, deviceId, myName);
+            notifyWebView("DATA_MERGED");
+            return res.toString();
+        }
+
         @JavascriptInterface
         public String getMongoConfig() {
-            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("mongo_config", "{\"enabled\":false}");
+            return getSupabaseConfig();
         }
 
         @JavascriptInterface

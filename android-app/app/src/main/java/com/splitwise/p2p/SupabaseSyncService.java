@@ -1,0 +1,905 @@
+package com.splitwise.p2p;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * SupabaseSyncService — Optional Cloud Bridge for Remote Members.
+ *
+ * Local-first design:
+ *  - Local SQLite + Wi-Fi Mesh + Nearby Quick Share remain primary and unaffected when disabled.
+ *  - When enabled with a Supabase Project URL + Anon Key, performs incremental HLC delta sync
+ *    (pull-then-push) over HTTPS REST API for joined groups and 1-on-1 DMs.
+ *  - Also supports fetching remote group metadata/members before joining and claiming offline
+ *    placeholder member slots.
+ */
+public class SupabaseSyncService {
+    private static final String TAG = "SupabaseSyncService";
+    private static final String PREFS_NAME = "SplitwiseP2P_Prefs";
+    private static final String PREF_SUPABASE_CONFIG = "supabase_config";
+
+    private static final String CP_PUSH = "__supabase_push__";
+    private static final String CP_PULL = "__supabase_pull__";
+    private static final String CP_MSG_PUSH = "__supabase_msg_push__";
+    private static final String CP_MSG_PULL = "__supabase_msg_pull__";
+    private static final String DM_BUCKET_ID = "__dms__";
+    private static final String ZERO_HLC = "000000000000000-0000-0000";
+
+    public interface OnCloudSyncListener {
+        void onCloudDataMerged(int count);
+        void onCloudStatusChanged();
+    }
+
+    private final Context context;
+    private final String deviceId;
+    private final HlcClock hlcClock;
+    private final DatabaseHelper db;
+    private final OnCloudSyncListener listener;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private final ExecutorService syncExecutor = Executors.newSingleThreadExecutor();
+    private ScheduledExecutorService poller;
+    private ConnectivityManager.NetworkCallback networkCallback;
+
+    private final AtomicBoolean isSyncing = new AtomicBoolean(false);
+    private final AtomicBoolean pendingSync = new AtomicBoolean(false);
+    private volatile boolean isForeground = false;
+
+    // Config state
+    private volatile boolean enabled = false;
+    private volatile String supabaseUrl = "";
+    private volatile String anonKey = "";
+    private volatile String lastSyncTime = "";
+    private volatile String lastError = "";
+    private volatile boolean connected = false;
+
+    public SupabaseSyncService(Context context, String deviceId, HlcClock hlcClock, DatabaseHelper db, OnCloudSyncListener listener) {
+        this.context = context.getApplicationContext();
+        this.deviceId = deviceId;
+        this.hlcClock = hlcClock;
+        this.db = db;
+        this.listener = listener;
+        loadConfig();
+        registerNetworkCallback();
+    }
+
+    public synchronized void loadConfig() {
+        try {
+            SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            String raw = prefs.getString(PREF_SUPABASE_CONFIG, null);
+            if (raw != null && !raw.isEmpty()) {
+                JSONObject obj = new JSONObject(raw);
+                this.enabled = obj.optBoolean("enabled", false);
+                this.supabaseUrl = normalizeUrl(obj.optString("url", ""));
+                this.anonKey = obj.optString("anonKey", "").trim();
+                this.lastSyncTime = obj.optString("lastSyncTime", "");
+                this.lastError = obj.optString("lastError", "");
+                this.connected = obj.optBoolean("connected", false);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private synchronized void persistConfig() {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("enabled", enabled);
+            obj.put("url", supabaseUrl);
+            obj.put("anonKey", anonKey);
+            obj.put("lastSyncTime", lastSyncTime);
+            obj.put("lastError", lastError);
+            obj.put("connected", connected);
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(PREF_SUPABASE_CONFIG, obj.toString())
+                    .apply();
+        } catch (Exception ignored) {}
+    }
+
+    public JSONObject getStatus() {
+        JSONObject obj = new JSONObject();
+        try {
+            obj.put("enabled", enabled);
+            obj.put("mode", enabled ? "dual" : "local");
+            obj.put("provider", "supabase");
+            obj.put("url", supabaseUrl);
+            obj.put("anonKey", anonKey);
+            obj.put("configured", !supabaseUrl.isEmpty() && !anonKey.isEmpty());
+            obj.put("connected", connected && enabled);
+            obj.put("syncing", isSyncing.get());
+            obj.put("lastSyncTime", lastSyncTime.isEmpty() ? JSONObject.NULL : lastSyncTime);
+            obj.put("lastError", lastError.isEmpty() ? JSONObject.NULL : lastError);
+        } catch (Exception ignored) {}
+        return obj;
+    }
+
+    public JSONObject saveAndTestConfig(boolean enable, String rawUrl, String rawAnonKey) {
+        JSONObject res = new JSONObject();
+        String normUrl = normalizeUrl(rawUrl);
+        String cleanKey = rawAnonKey != null ? rawAnonKey.trim() : "";
+
+        if (!enable) {
+            this.enabled = false;
+            this.connected = false;
+            this.lastError = "";
+            persistConfig();
+            stopPolling();
+            notifyStatusChanged();
+            try {
+                res.put("success", true);
+                res.put("message", "Cloud sync disabled. Running in 100% Local Mode.");
+            } catch (Exception ignored) {}
+            return res;
+        }
+
+        if (normUrl.isEmpty() || !normUrl.startsWith("http") || cleanKey.isEmpty()) {
+            try {
+                res.put("success", false);
+                res.put("error", "Valid Supabase Project URL (https://...) and Anon Key are required.");
+            } catch (Exception ignored) {}
+            return res;
+        }
+
+        this.enabled = true;
+        this.supabaseUrl = normUrl;
+        this.anonKey = cleanKey;
+        this.lastError = "";
+
+        try {
+            testEndpoint(normUrl, cleanKey);
+            this.connected = true;
+            this.lastError = "";
+            persistConfig();
+            startPolling();
+            notifyStatusChanged();
+
+            // Perform immediate sync in background
+            scheduleSync();
+
+            res.put("success", true);
+            res.put("connected", true);
+            res.put("message", "Connected to Supabase Cloud Sync!");
+        } catch (Exception e) {
+            this.connected = false;
+            this.lastError = e.getMessage() != null ? e.getMessage() : "Connection failed";
+            persistConfig();
+            notifyStatusChanged();
+            try {
+                res.put("success", false);
+                res.put("connected", false);
+                res.put("error", this.lastError);
+            } catch (Exception ignored) {}
+        }
+        return res;
+    }
+
+    public boolean isEnabled() {
+        return enabled && !supabaseUrl.isEmpty() && !anonKey.isEmpty();
+    }
+
+    public void onAppResume() {
+        isForeground = true;
+        if (isEnabled()) {
+            startPolling();
+            scheduleSync();
+        }
+    }
+
+    public void onAppPause() {
+        isForeground = false;
+        stopPolling();
+    }
+
+    public void shutdown() {
+        stopPolling();
+        if (networkCallback != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(networkCallback);
+            } catch (Exception ignored) {}
+        }
+        syncExecutor.shutdownNow();
+    }
+
+    private void registerNetworkCallback() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm == null) return;
+                NetworkRequest req = new NetworkRequest.Builder()
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .build();
+                networkCallback = new ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onAvailable(Network network) {
+                        if (isEnabled() && isForeground) {
+                            scheduleSync();
+                        }
+                    }
+                };
+                cm.registerNetworkCallback(req, networkCallback);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    private synchronized void startPolling() {
+        if (poller != null && !poller.isShutdown()) return;
+        if (!isEnabled() || !isForeground) return;
+        poller = Executors.newSingleThreadScheduledExecutor();
+        poller.scheduleWithFixedDelay(() -> {
+            if (isEnabled() && isForeground && isNetworkAvailable()) {
+                runSyncInternal();
+            }
+        }, 15, 15, TimeUnit.SECONDS);
+    }
+
+    private synchronized void stopPolling() {
+        if (poller != null) {
+            poller.shutdownNow();
+            poller = null;
+        }
+    }
+
+    public void scheduleSync() {
+        if (!isEnabled()) return;
+        if (isSyncing.get()) {
+            pendingSync.set(true);
+            return;
+        }
+        syncExecutor.execute(this::runSyncInternal);
+    }
+
+    public JSONObject syncNowBlocking() {
+        JSONObject out = new JSONObject();
+        if (!isEnabled()) {
+            try {
+                out.put("success", false);
+                out.put("error", "Supabase Cloud Sync is not enabled");
+            } catch (Exception ignored) {}
+            return out;
+        }
+        if (!isNetworkAvailable()) {
+            try {
+                out.put("success", false);
+                out.put("error", "Device is currently offline. Changes remain queued locally.");
+            } catch (Exception ignored) {}
+            return out;
+        }
+        int merged = runSyncInternal();
+        try {
+            out.put("success", lastError == null || lastError.isEmpty());
+            out.put("synced", merged);
+            out.put("lastSyncTime", lastSyncTime);
+            if (lastError != null && !lastError.isEmpty()) out.put("error", lastError);
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    private int runSyncInternal() {
+        if (!isEnabled() || !isNetworkAvailable()) return 0;
+        if (!isSyncing.compareAndSet(false, true)) {
+            pendingSync.set(true);
+            return 0;
+        }
+
+        int totalMerged = 0;
+        try {
+            // 1. Gather local groups
+            JSONArray localGroups = db.listGroups(deviceId);
+            List<String> groupIds = new ArrayList<>();
+            Map<String, JSONObject> localGroupMap = new HashMap<>();
+            for (int i = 0; i < localGroups.length(); i++) {
+                JSONObject g = localGroups.getJSONObject(i);
+                String gid = g.getString("id");
+                groupIds.add(gid);
+                localGroupMap.put(gid, g);
+            }
+
+            // =========================================================================
+            // PHASE 1: PULL REMOTE -> LOCAL FIRST (preserves remote renames & claims!)
+            // =========================================================================
+            if (!groupIds.isEmpty()) {
+                String inClause = buildInFilter(groupIds);
+
+                // 1a. Pull groups metadata
+                String gResp = httpRequest("GET", supabaseUrl + "/rest/v1/groups?id=in." + urlEnc(inClause) + "&select=*", null, null);
+                JSONArray remoteGroups = new JSONArray(gResp);
+                for (int i = 0; i < remoteGroups.length(); i++) {
+                    JSONObject rg = remoteGroups.getJSONObject(i);
+                    String gid = rg.optString("id", "");
+                    String gName = rg.optString("name", "");
+                    String oldName = db.getGroupName(gid);
+                    db.upsertGroupInfo(gid, gName, rg.optString("created_by", ""), rg.optString("created_at", ""), rg.optString("updated_hlc", ""));
+                    if (!gName.isEmpty() && !gName.equals(oldName)) totalMerged++;
+                }
+
+                // 1b. Pull members
+                String mResp = httpRequest("GET", supabaseUrl + "/rest/v1/members?group_id=in." + urlEnc(inClause) + "&select=*", null, null);
+                JSONArray remoteMembers = new JSONArray(mResp);
+                for (int i = 0; i < remoteMembers.length(); i++) {
+                    JSONObject rm = remoteMembers.getJSONObject(i);
+                    db.upsertMember(
+                            rm.optString("id", null),
+                            rm.getString("group_id"),
+                            rm.getString("name"),
+                            rm.getString("device_id"),
+                            rm.optString("joined_at", null)
+                    );
+                }
+
+                // 1c. Pull incremental expenses per group
+                for (String gid : groupIds) {
+                    String pullHlc = db.getLastSeenHlc(gid, CP_PULL);
+                    boolean more = true;
+                    String maxPulledHlc = pullHlc;
+
+                    while (more) {
+                        String expUrl = supabaseUrl + "/rest/v1/expenses?group_id=eq." + urlEnc(gid)
+                                + "&updated_hlc=gt." + urlEnc(maxPulledHlc)
+                                + "&order=updated_hlc.asc&limit=500&select=*";
+                        String expResp = httpRequest("GET", expUrl, null, null);
+                        JSONArray expArr = new JSONArray(expResp);
+                        if (expArr.length() == 0) {
+                            more = false;
+                            break;
+                        }
+
+                        // Normalize fields so DatabaseHelper.mergeExpensesBatch handles them cleanly
+                        for (int i = 0; i < expArr.length(); i++) {
+                            JSONObject e = expArr.getJSONObject(i);
+                            boolean isDel = (e.optInt("deleted", 0) == 1) || e.optBoolean("deleted", false);
+                            e.put("deleted", isDel);
+                            String uHlc = e.optString("updated_hlc", "");
+                            if (HlcClock.compare(uHlc, maxPulledHlc) > 0) {
+                                maxPulledHlc = uHlc;
+                            }
+                        }
+
+                        totalMerged += db.mergeExpensesBatch(hlcClock, gid, expArr);
+                        db.updateCheckpoint(gid, CP_PULL, maxPulledHlc);
+
+                        if (expArr.length() < 500) {
+                            more = false;
+                        }
+                    }
+
+                    // 1d. Pull incremental messages per group
+                    String msgPullHlc = db.getLastSeenHlc(gid, CP_MSG_PULL);
+                    boolean moreMsgs = true;
+                    String maxMsgHlc = msgPullHlc;
+
+                    while (moreMsgs) {
+                        String msgUrl = supabaseUrl + "/rest/v1/messages?group_id=eq." + urlEnc(gid)
+                                + "&hlc=gt." + urlEnc(maxMsgHlc)
+                                + "&order=hlc.asc&limit=500&select=*";
+                        String msgResp = httpRequest("GET", msgUrl, null, null);
+                        JSONArray msgArr = new JSONArray(msgResp);
+                        if (msgArr.length() == 0) {
+                            moreMsgs = false;
+                            break;
+                        }
+                        for (int i = 0; i < msgArr.length(); i++) {
+                            String h = msgArr.getJSONObject(i).optString("hlc", "");
+                            if (HlcClock.compare(h, maxMsgHlc) > 0) maxMsgHlc = h;
+                        }
+                        totalMerged += db.mergeMessagesBatch(hlcClock, gid, msgArr);
+                        db.updateCheckpoint(gid, CP_MSG_PULL, maxMsgHlc);
+
+                        if (msgArr.length() < 500) {
+                            moreMsgs = false;
+                        }
+                    }
+                }
+            }
+
+            // 1e. Pull Direct Messages (DMs involving this deviceId)
+            String dmPullHlc = db.getLastSeenHlc(DM_BUCKET_ID, CP_MSG_PULL);
+            boolean moreDms = true;
+            String maxDmHlc = dmPullHlc;
+            while (moreDms) {
+                String orFilter = "(group_id.like." + "dm_" + deviceId + "_*" + ",group_id.like." + "dm_*_" + deviceId + ")";
+                String dmUrl = supabaseUrl + "/rest/v1/messages?or=" + urlEnc(orFilter)
+                        + "&hlc=gt." + urlEnc(maxDmHlc)
+                        + "&order=hlc.asc&limit=500&select=*";
+                String dmResp = httpRequest("GET", dmUrl, null, null);
+                JSONArray dmArr = new JSONArray(dmResp);
+                if (dmArr.length() == 0) {
+                    moreDms = false;
+                    break;
+                }
+                Map<String, JSONArray> byConv = new HashMap<>();
+                for (int i = 0; i < dmArr.length(); i++) {
+                    JSONObject m = dmArr.getJSONObject(i);
+                    String convId = m.optString("group_id", "");
+                    String h = m.optString("hlc", "");
+                    if (HlcClock.compare(h, maxDmHlc) > 0) maxDmHlc = h;
+                    if (!convId.isEmpty()) {
+                        byConv.computeIfAbsent(convId, k -> new JSONArray()).put(m);
+                    }
+                }
+                for (Map.Entry<String, JSONArray> entry : byConv.entrySet()) {
+                    totalMerged += db.mergeMessagesBatch(hlcClock, entry.getKey(), entry.getValue());
+                }
+                db.updateCheckpoint(DM_BUCKET_ID, CP_MSG_PULL, maxDmHlc);
+                if (dmArr.length() < 500) moreDms = false;
+            }
+
+            // =========================================================================
+            // PHASE 2: PUSH LOCAL DELTAS -> SUPABASE
+            // =========================================================================
+            for (String gid : groupIds) {
+                String pushHlc = db.getLastSeenHlc(gid, CP_PUSH);
+                JSONObject gInfo = db.getGroup(gid);
+
+                // 2a. Upsert group info if new or renamed
+                if (gInfo != null) {
+                    String gUpdatedHlc = gInfo.optString("updated_hlc", "");
+                    if (ZERO_HLC.equals(pushHlc) || (!gUpdatedHlc.isEmpty() && HlcClock.compare(gUpdatedHlc, pushHlc) > 0)) {
+                        JSONArray gBatch = new JSONArray();
+                        JSONObject gRow = new JSONObject();
+                        gRow.put("id", gInfo.getString("id"));
+                        gRow.put("name", gInfo.getString("name"));
+                        gRow.put("created_by", gInfo.optString("created_by", deviceId));
+                        gRow.put("created_at", gInfo.optString("created_at", nowIso()));
+                        gRow.put("updated_hlc", gUpdatedHlc);
+                        gBatch.put(gRow);
+
+                        Map<String, String> h = new HashMap<>();
+                        h.put("Prefer", "resolution=merge-duplicates,return=minimal");
+                        httpRequest("POST", supabaseUrl + "/rest/v1/groups?on_conflict=id", gBatch.toString(), h);
+                    }
+                }
+
+                // 2b. Upsert members safely
+                // Push self with merge-duplicates (so name updates sync), others with ignore-duplicates
+                JSONArray localMembers = db.listMembers(gid);
+                JSONArray selfMembers = new JSONArray();
+                JSONArray otherMembers = new JSONArray();
+                for (int i = 0; i < localMembers.length(); i++) {
+                    JSONObject m = localMembers.getJSONObject(i);
+                    JSONObject mRow = new JSONObject();
+                    mRow.put("id", m.getString("id"));
+                    mRow.put("group_id", m.getString("group_id"));
+                    mRow.put("name", m.getString("name"));
+                    mRow.put("device_id", m.getString("device_id"));
+                    mRow.put("joined_at", m.optString("joined_at", nowIso()));
+                    if (deviceId.equals(m.optString("device_id"))) {
+                        selfMembers.put(mRow);
+                    } else {
+                        otherMembers.put(mRow);
+                    }
+                }
+                if (otherMembers.length() > 0) {
+                    Map<String, String> hIgnore = new HashMap<>();
+                    hIgnore.put("Prefer", "resolution=ignore-duplicates,return=minimal");
+                    httpRequest("POST", supabaseUrl + "/rest/v1/members?on_conflict=id", otherMembers.toString(), hIgnore);
+                }
+                if (selfMembers.length() > 0) {
+                    Map<String, String> hMerge = new HashMap<>();
+                    hMerge.put("Prefer", "resolution=merge-duplicates,return=minimal");
+                    httpRequest("POST", supabaseUrl + "/rest/v1/members?on_conflict=group_id,device_id", selfMembers.toString(), hMerge);
+                }
+
+                // 2c. Push incremental expenses
+                JSONArray allLocalExp = db.listExpenses(gid, true);
+                List<JSONObject> toPushExp = new ArrayList<>();
+                String maxPushedHlc = pushHlc;
+                for (int i = 0; i < allLocalExp.length(); i++) {
+                    JSONObject exp = allLocalExp.getJSONObject(i);
+                    String uHlc = exp.optString("updated_hlc", exp.optString("hlc", ""));
+                    if (ZERO_HLC.equals(pushHlc) || HlcClock.compare(uHlc, pushHlc) > 0) {
+                        JSONObject row = new JSONObject();
+                        row.put("id", exp.getString("id"));
+                        row.put("group_id", gid);
+                        row.put("description", exp.getString("description"));
+                        row.put("amount", exp.getDouble("amount"));
+                        row.put("paid_by", exp.getString("paid_by"));
+                        row.put("split_between", exp.get("split_between").toString());
+                        row.put("category", exp.optString("category", "General"));
+                        row.put("date", exp.optString("date", ""));
+                        row.put("created_by_device", exp.optString("created_by_device", deviceId));
+                        row.put("hlc", exp.optString("hlc", uHlc));
+                        row.put("deleted", exp.optBoolean("deleted", false) ? 1 : 0);
+                        row.put("updated_hlc", uHlc);
+                        toPushExp.add(row);
+                        if (HlcClock.compare(uHlc, maxPushedHlc) > 0) maxPushedHlc = uHlc;
+                    }
+                }
+
+                if (!toPushExp.isEmpty()) {
+                    pushInBatches(supabaseUrl + "/rest/v1/expenses?on_conflict=id", toPushExp, "resolution=merge-duplicates,return=minimal");
+                    db.updateCheckpoint(gid, CP_PUSH, maxPushedHlc);
+                } else if (ZERO_HLC.equals(pushHlc) && gInfo != null) {
+                    String gh = gInfo.optString("updated_hlc", "");
+                    if (!gh.isEmpty()) db.updateCheckpoint(gid, CP_PUSH, gh);
+                }
+
+                // 2d. Push incremental messages
+                String msgPushHlc = db.getLastSeenHlc(gid, CP_MSG_PUSH);
+                JSONArray localMsgs = db.listMessages(gid);
+                List<JSONObject> toPushMsgs = new ArrayList<>();
+                String maxPushedMsgHlc = msgPushHlc;
+                for (int i = 0; i < localMsgs.length(); i++) {
+                    JSONObject m = localMsgs.getJSONObject(i);
+                    String h = m.optString("hlc", "");
+                    if (ZERO_HLC.equals(msgPushHlc) || HlcClock.compare(h, msgPushHlc) > 0) {
+                        toPushMsgs.add(m);
+                        if (HlcClock.compare(h, maxPushedMsgHlc) > 0) maxPushedMsgHlc = h;
+                    }
+                }
+                if (!toPushMsgs.isEmpty()) {
+                    pushInBatches(supabaseUrl + "/rest/v1/messages?on_conflict=id", toPushMsgs, "resolution=ignore-duplicates,return=minimal");
+                    db.updateCheckpoint(gid, CP_MSG_PUSH, maxPushedMsgHlc);
+                }
+            }
+
+            // 2e. Push Direct Messages
+            String dmPushHlc = db.getLastSeenHlc(DM_BUCKET_ID, CP_MSG_PUSH);
+            List<String> dmIds = db.listDmConversationIds();
+            List<JSONObject> toPushDms = new ArrayList<>();
+            String maxPushedDmHlc = dmPushHlc;
+            for (String dmId : dmIds) {
+                JSONArray dmMsgs = db.listMessages(dmId);
+                for (int i = 0; i < dmMsgs.length(); i++) {
+                    JSONObject m = dmMsgs.getJSONObject(i);
+                    String h = m.optString("hlc", "");
+                    if (ZERO_HLC.equals(dmPushHlc) || HlcClock.compare(h, dmPushHlc) > 0) {
+                        toPushDms.add(m);
+                        if (HlcClock.compare(h, maxPushedDmHlc) > 0) maxPushedDmHlc = h;
+                    }
+                }
+            }
+            if (!toPushDms.isEmpty()) {
+                pushInBatches(supabaseUrl + "/rest/v1/messages?on_conflict=id", toPushDms, "resolution=ignore-duplicates,return=minimal");
+                db.updateCheckpoint(DM_BUCKET_ID, CP_MSG_PUSH, maxPushedDmHlc);
+            }
+
+            this.connected = true;
+            this.lastError = "";
+            this.lastSyncTime = nowIso();
+            persistConfig();
+
+            if (totalMerged > 0 && listener != null) {
+                final int count = totalMerged;
+                mainHandler.post(() -> listener.onCloudDataMerged(count));
+            }
+            notifyStatusChanged();
+
+        } catch (Exception e) {
+            Log.e(TAG, "Supabase sync failed: " + e.getMessage());
+            this.lastError = e.getMessage() != null ? e.getMessage() : "Sync error";
+            this.connected = false;
+            persistConfig();
+            notifyStatusChanged();
+        } finally {
+            isSyncing.set(false);
+            if (pendingSync.compareAndSet(true, false) && isEnabled()) {
+                syncExecutor.execute(this::runSyncInternal);
+            }
+        }
+        return totalMerged;
+    }
+
+    /**
+     * Fetches remote group metadata & members from Supabase before joining so users see
+     * the real group name and can claim an existing offline placeholder member slot.
+     */
+    public JSONObject fetchRemoteGroupPreview(String groupId) {
+        JSONObject res = new JSONObject();
+        if (!isEnabled()) {
+            try {
+                res.put("found", false);
+                res.put("error", "Cloud sync is not enabled");
+            } catch (Exception ignored) {}
+            return res;
+        }
+        try {
+            String gResp = httpRequest("GET", supabaseUrl + "/rest/v1/groups?id=eq." + urlEnc(groupId) + "&select=*", null, null);
+            JSONArray gArr = new JSONArray(gResp);
+            if (gArr.length() == 0) {
+                res.put("found", false);
+                res.put("error", "Group not found in cloud yet (ask creator to enable Cloud Sync first)");
+                return res;
+            }
+            JSONObject grp = gArr.getJSONObject(0);
+            String mResp = httpRequest("GET", supabaseUrl + "/rest/v1/members?group_id=eq." + urlEnc(groupId) + "&order=joined_at.asc&select=*", null, null);
+            JSONArray mArr = new JSONArray(mResp);
+
+            res.put("found", true);
+            res.put("group", grp);
+            res.put("members", mArr);
+        } catch (Exception e) {
+            try {
+                res.put("found", false);
+                res.put("error", e.getMessage());
+            } catch (Exception ignored) {}
+        }
+        return res;
+    }
+
+    /**
+     * Joins a group remotely, fetching cloud metadata/members first to avoid "(syncing...)"
+     * and optionally claiming an existing offline placeholder member slot.
+     */
+    public JSONObject joinRemoteGroup(String groupId, String fallbackName, String yourName, String claimMemberId) {
+        JSONObject out = new JSONObject();
+        try {
+            if (isEnabled() && isNetworkAvailable()) {
+                JSONObject preview = fetchRemoteGroupPreview(groupId);
+                if (preview.optBoolean("found", false)) {
+                    JSONObject g = preview.optJSONObject("group");
+                    if (g != null) {
+                        db.upsertGroupInfo(
+                                g.optString("id", groupId),
+                                g.optString("name", fallbackName),
+                                g.optString("created_by", ""),
+                                g.optString("created_at", nowIso()),
+                                g.optString("updated_hlc", "")
+                        );
+                    }
+                    JSONArray mArr = preview.optJSONArray("members");
+                    if (mArr != null) {
+                        for (int i = 0; i < mArr.length(); i++) {
+                            JSONObject rm = mArr.getJSONObject(i);
+                            db.upsertMember(
+                                    rm.optString("id", null),
+                                    rm.optString("group_id", groupId),
+                                    rm.optString("name", "Member"),
+                                    rm.optString("device_id", ""),
+                                    rm.optString("joined_at", nowIso())
+                            );
+                        }
+                    }
+                }
+            }
+
+            if (claimMemberId != null && !claimMemberId.trim().isEmpty()) {
+                // Ensure group exists locally even if remote preview didn't exist yet
+                if (db.getGroup(groupId) == null) {
+                    db.joinGroup(groupId, fallbackName, deviceId, yourName);
+                }
+                claimMemberOnCloudAndLocal(groupId, claimMemberId.trim(), yourName);
+            } else {
+                db.joinGroup(groupId, fallbackName, deviceId, yourName);
+            }
+
+            if (isEnabled() && isNetworkAvailable()) {
+                runSyncInternal();
+            }
+            out.put("success", true);
+        } catch (Exception e) {
+            try {
+                out.put("success", false);
+                out.put("error", e.getMessage());
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    /**
+     * Claims an existing member slot on Supabase (and locally), removing any redundant local stub row.
+     */
+    public JSONObject claimMemberOnCloudAndLocal(String groupId, String targetMemberId, String myName) {
+        JSONObject localRes = db.claimMemberSlot(hlcClock, groupId, targetMemberId, deviceId, myName);
+        if (!localRes.optBoolean("success", false)) {
+            return localRes;
+        }
+        if (isEnabled() && isNetworkAvailable()) {
+            try {
+                String removedId = localRes.optString("removedMemberId", "");
+                if (!removedId.isEmpty()) {
+                    httpRequest("DELETE", supabaseUrl + "/rest/v1/members?id=eq." + urlEnc(removedId), null, null);
+                }
+                JSONArray members = db.listMembers(groupId);
+                JSONObject claimedRow = null;
+                for (int i = 0; i < members.length(); i++) {
+                    JSONObject m = members.getJSONObject(i);
+                    if (targetMemberId.equals(m.optString("id"))) {
+                        claimedRow = m;
+                        break;
+                    }
+                }
+                if (claimedRow != null) {
+                    JSONArray batch = new JSONArray();
+                    batch.put(claimedRow);
+                    Map<String, String> h = new HashMap<>();
+                    h.put("Prefer", "resolution=merge-duplicates,return=minimal");
+                    httpRequest("POST", supabaseUrl + "/rest/v1/members?on_conflict=id", batch.toString(), h);
+                }
+                scheduleSync();
+            } catch (Exception e) {
+                Log.w(TAG, "Cloud claim update deferred: " + e.getMessage());
+            }
+        }
+        return localRes;
+    }
+
+    private void pushInBatches(String endpoint, List<JSONObject> rows, String preferHeader) throws Exception {
+        final int batchSize = 150;
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Prefer", preferHeader);
+        for (int i = 0; i < rows.size(); i += batchSize) {
+            int end = Math.min(i + batchSize, rows.size());
+            JSONArray chunk = new JSONArray();
+            for (int j = i; j < end; j++) {
+                chunk.put(rows.get(j));
+            }
+            httpRequest("POST", endpoint, chunk.toString(), headers);
+        }
+    }
+
+    private void testEndpoint(String baseUrl, String key) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            URL u = new URL(baseUrl + "/rest/v1/groups?select=id&limit=1");
+            conn = (HttpURLConnection) u.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(8000);
+            conn.setRequestProperty("apikey", key);
+            conn.setRequestProperty("Authorization", "Bearer " + key);
+            conn.setRequestProperty("Accept", "application/json");
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 300) {
+                return;
+            }
+            String errBody = readStream(conn.getErrorStream());
+            if (code == 404 || errBody.contains("PGRST205") || errBody.contains("does not exist")) {
+                throw new Exception("Supabase tables missing! Please run supabase_schema.sql in your Supabase SQL Editor.");
+            }
+            if (code == 401 || code == 403) {
+                throw new Exception("Invalid Supabase Anon Key or RLS policy denied access.");
+            }
+            throw new Exception("HTTP " + code + (errBody.isEmpty() ? "" : (": " + extractPgError(errBody))));
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private String httpRequest(String method, String fullUrl, String body, Map<String, String> extraHeaders) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            URL u = new URL(fullUrl);
+            conn = (HttpURLConnection) u.openConnection();
+            if ("PATCH".equalsIgnoreCase(method)) {
+                conn.setRequestMethod("POST");
+                conn.setRequestProperty("X-HTTP-Method-Override", "PATCH");
+            } else {
+                conn.setRequestMethod(method);
+            }
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(15000);
+            conn.setRequestProperty("apikey", anonKey);
+            conn.setRequestProperty("Authorization", "Bearer " + anonKey);
+            conn.setRequestProperty("Accept", "application/json");
+            if (extraHeaders != null) {
+                for (Map.Entry<String, String> entry : extraHeaders.entrySet()) {
+                    conn.setRequestProperty(entry.getKey(), entry.getValue());
+                }
+            }
+            if (body != null) {
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body.getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 300) {
+                return readStream(conn.getInputStream());
+            }
+            String err = readStream(conn.getErrorStream());
+            throw new Exception("HTTP " + code + ": " + extractPgError(err));
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private String extractPgError(String raw) {
+        if (raw == null || raw.isEmpty()) return "Unknown error";
+        try {
+            JSONObject obj = new JSONObject(raw);
+            if (obj.has("message")) return obj.getString("message");
+            if (obj.has("hint")) return obj.getString("hint");
+        } catch (Exception ignored) {}
+        return raw.length() > 160 ? raw.substring(0, 160) : raw;
+    }
+
+    private String readStream(InputStream is) {
+        if (is == null) return "";
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) {
+                sb.append(line);
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private boolean isNetworkAvailable() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                Network nw = cm.getActiveNetwork();
+                if (nw == null) return false;
+                NetworkCapabilities actNw = cm.getNetworkCapabilities(nw);
+                return actNw != null && (
+                        actNw.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        actNw.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                        actNw.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                        actNw.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                );
+            } else {
+                android.net.NetworkInfo info = cm.getActiveNetworkInfo();
+                return info != null && info.isConnected();
+            }
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    private void notifyStatusChanged() {
+        if (listener != null) {
+            mainHandler.post(listener::onCloudStatusChanged);
+        }
+    }
+
+    private String normalizeUrl(String raw) {
+        if (raw == null) return "";
+        String u = raw.trim();
+        while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+        if (u.endsWith("/rest/v1")) u = u.substring(0, u.length() - "/rest/v1".length());
+        return u;
+    }
+
+    private String urlEnc(String s) {
+        try {
+            return URLEncoder.encode(s != null ? s : "", "UTF-8");
+        } catch (Exception e) {
+            return s;
+        }
+    }
+
+    private String buildInFilter(List<String> ids) {
+        StringBuilder sb = new StringBuilder("(");
+        for (int i = 0; i < ids.size(); i++) {
+            if (i > 0) sb.append(",");
+            sb.append(ids.get(i));
+        }
+        sb.append(")");
+        return sb.toString();
+    }
+
+    private String nowIso() {
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+        sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
+        return sdf.format(new Date());
+    }
+}

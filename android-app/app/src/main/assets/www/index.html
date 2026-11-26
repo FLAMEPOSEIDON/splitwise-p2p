@@ -357,8 +357,8 @@
           <span>Mesh Discover</span>
         </button>
         <button class="menu-tab-btn" data-subtab="tab-mongo" onclick="switchMenuSubTab('tab-mongo')">
-          <span style="font-size: 1.05rem;">🍃</span>
-          <span>MongoDB</span>
+          <span style="font-size: 1.05rem;">☁️</span>
+          <span>Cloud Sync</span>
         </button>
         <button class="menu-tab-btn" data-subtab="tab-install" onclick="switchMenuSubTab('tab-install')">
           <span style="font-size: 1.05rem;">🛡️</span>
@@ -413,49 +413,70 @@
         </div>
       </div>
 
-      <!-- SUB-TAB 2: MongoDB Cloud Addon -->
+      <!-- SUB-TAB 2: Online Cloud Sync (Supabase) -->
       <div id="view-mongo" class="menu-subtab-pane" style="display: none;">
         <div class="section-header">
-          <h2 class="section-title">Free MongoDB Cloud Addon</h2>
+          <h2 class="section-title">Online Cloud Sync (Supabase)</h2>
         </div>
 
         <div class="group-header-card">
           <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 12px;">
-            <div style="width: 38px; height: 38px; border-radius: 10px; background: #00ed64; display: flex; align-items: center; justify-content: center; font-size: 1.3rem;">
-              🍃
+            <div style="width: 38px; height: 38px; border-radius: 10px; background: linear-gradient(135deg, #10b981, #06b6d4); display: flex; align-items: center; justify-content: center; font-size: 1.3rem;">
+              ☁️
             </div>
-            <div>
-              <h3 style="font-size: 1.05rem;">Dual Storage Mode</h3>
-              <span id="mongo-status-badge" style="font-size: 0.8rem; color: var(--text-muted);">Status: 100% Local Only (Offline Mesh)</span>
+            <div style="flex: 1; min-width: 0;">
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <h3 style="font-size: 1.05rem; margin: 0;">Hybrid Local + Cloud Mode</h3>
+                <span id="cloud-realtime-badge" style="display: none; font-size: 0.7rem; padding: 2px 7px; border-radius: 12px; background: rgba(16, 185, 129, 0.2); color: var(--primary); font-weight: 700;">⚡ Live</span>
+              </div>
+              <span id="mongo-status-badge" style="font-size: 0.8rem; color: var(--text-muted); display: block; margin-top: 2px;">Status: 100% Local Only (Offline Mesh)</span>
             </div>
           </div>
-          <p style="font-size: 0.85rem; color: var(--text-muted); line-height: 1.5; margin-bottom: 16px;">
-            Data is always saved locally. Optionally plug in your free MongoDB database to sync when you are online across different Wi-Fi networks!
+          <p style="font-size: 0.84rem; color: var(--text-muted); line-height: 1.5; margin-bottom: 14px;">
+            Everything always works offline on Quick Share &amp; Wi-Fi first. Enable Supabase when you want remote friends in other locations to sync expenses &amp; chat automatically!
           </p>
 
           <div style="display: flex; gap: 8px; margin-bottom: 16px;">
-            <button class="btn btn-secondary btn-sm" id="mode-btn-local" style="flex: 1; border-color: var(--primary);">📴 100% Local Only</button>
-            <button class="btn btn-secondary btn-sm" id="mode-btn-mongo" style="flex: 1;">☁️ Local + MongoDB</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="mode-btn-local" style="flex: 1; border-color: var(--primary);">📴 100% Local Only</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="mode-btn-mongo" style="flex: 1;">☁️ Local + Supabase</button>
           </div>
 
           <form id="form-mongo-addon" style="display: none;">
             <div class="form-group">
-              <label class="form-label">MongoDB Connection String</label>
-              <input type="text" class="form-input" id="mongo-uri" placeholder="mongodb+srv://user:pass@cluster.mongodb.net" style="font-family: monospace; font-size: 0.8rem;">
+              <label class="form-label">Supabase Project URL</label>
+              <input type="url" class="form-input" id="supabase-url" placeholder="https://your-project-id.supabase.co" style="font-family: monospace; font-size: 0.8rem;" autocomplete="off">
             </div>
             <div class="form-group">
-              <label class="form-label">Database Name</label>
-              <input type="text" class="form-input" id="mongo-dbname" value="splitwise">
+              <label class="form-label">Supabase Anon (Public) Key</label>
+              <input type="text" class="form-input" id="supabase-anon-key" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6..." style="font-family: monospace; font-size: 0.8rem;" autocomplete="off">
             </div>
-            <div style="display: flex; gap: 8px;">
-              <button type="submit" class="btn btn-primary" id="btn-save-mongo" style="flex: 2;">Save & Connect</button>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+              <button type="submit" class="btn btn-primary" id="btn-save-mongo" style="flex: 2; min-width: 140px;">Save &amp; Connect</button>
               <button type="button" class="btn btn-secondary" id="btn-disable-mongo" style="flex: 1;">Disable</button>
             </div>
           </form>
 
           <div id="mongo-sync-info" style="display: none; margin-top: 14px; font-size: 0.82rem; color: var(--text-muted); border-top: 1px solid var(--border); padding-top: 10px;">
-            Last Cloud Sync: <span id="mongo-last-sync-time" style="color: var(--text);">Never</span>
-            <button class="btn btn-secondary btn-sm" id="btn-sync-mongo-now" style="float: right; padding: 2px 8px; font-size: 0.75rem;">☁️ Sync Now</button>
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+              <span>Last Cloud Sync: <span id="mongo-last-sync-time" style="color: var(--text);">Never</span></span>
+              <div style="display: flex; gap: 6px;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-cloud-config" style="padding: 3px 9px; font-size: 0.75rem;" title="Share Supabase setup with friends">🔗 Share Config</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-sync-mongo-now" style="padding: 3px 9px; font-size: 0.75rem;">☁️ Sync Now</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="guide-step" style="margin-top: 14px;">
+          <div class="step-header">
+            <div class="step-num">?</div>
+            <span>Quick 2-Minute Free Supabase Setup</span>
+          </div>
+          <div class="step-body">
+            1. Create a free project at <strong>supabase.com</strong>.<br>
+            2. Open <strong>SQL Editor</strong> and run the <code>supabase_schema.sql</code> script from the repo.<br>
+            3. Go to <strong>Project Settings → API</strong>, copy the <strong>Project URL</strong> &amp; <strong>anon public key</strong>, and paste above.<br>
+            4. Tap <strong>Share Config</strong> (or <strong>Show QR → Copy Cloud Invite</strong>) to configure friends' phones in 1 tap!
           </div>
         </div>
       </div>
@@ -778,8 +799,19 @@
           <div style="font-size: 0.8rem; color: var(--text-dim); margin: 8px 0;">— OR ENTER MANUALLY —</div>
         </div>
         <div class="form-group">
-          <label class="form-label">Group ID</label>
-          <input type="text" class="form-input" id="join-group-id" placeholder="Paste Group ID from friend" required>
+          <label class="form-label">Group ID or Invite Link</label>
+          <div style="display: flex; gap: 6px;">
+            <input type="text" class="form-input" id="join-group-id" placeholder="Paste Group ID or splitwise://join?..." required style="flex: 1;">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-preview-remote-group" title="Lookup group in Cloud Sync" style="white-space: nowrap;">🔍 Check</button>
+          </div>
+        </div>
+        <div id="join-remote-preview" style="display: none; background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: var(--radius-sm); padding: 12px; margin-bottom: 14px;">
+          <div style="font-weight: 700; font-size: 0.92rem; color: var(--primary);" id="join-preview-group-name">Group Found</div>
+          <div style="font-size: 0.78rem; color: var(--text-muted); margin-top: 2px;" id="join-preview-meta"></div>
+          <div class="form-group" id="join-claim-member-wrap" style="margin-top: 10px; margin-bottom: 0; display: none;">
+            <label class="form-label" style="font-size: 0.78rem;">Claim an existing member (keeps your past balances):</label>
+            <select class="form-select" id="join-claim-member-select" style="font-size: 0.85rem;"></select>
+          </div>
         </div>
         <div class="form-group">
           <label class="form-label">Your Name</label>
@@ -863,7 +895,10 @@
       </p>
       <div id="modal-qr-display" style="max-width: 220px; margin: 0 auto 16px; border-radius: 12px; background: white; padding: 12px;"></div>
       <div style="font-family: monospace; font-size: 0.78rem; color: var(--cyan); margin-bottom: 12px;" id="modal-qr-subtext"></div>
-      <button class="btn btn-secondary btn-block" id="btn-modal-copy-gid">Copy Group ID</button>
+      <div style="display: flex; flex-direction: column; gap: 8px;">
+        <button type="button" class="btn btn-primary btn-block" id="btn-modal-copy-invite-link">🔗 Copy Remote Invite Link</button>
+        <button type="button" class="btn btn-secondary btn-block" id="btn-modal-copy-gid">📋 Copy Group ID Only</button>
+      </div>
     </div>
   </div>
 

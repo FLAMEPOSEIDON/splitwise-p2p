@@ -325,6 +325,82 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         db.update("members", cv, "device_id = ?", new String[]{deviceId});
     }
 
+    public JSONObject claimMemberSlot(HlcClock clock, String groupId, String targetMemberId, String myDeviceId, String myName) {
+        JSONObject result = new JSONObject();
+        if (groupId == null || targetMemberId == null || myDeviceId == null) {
+            try { result.put("success", false); } catch (Exception ignored) {}
+            return result;
+        }
+        SQLiteDatabase db = getWritableDatabase();
+        String trimmedName = (myName != null && !myName.trim().isEmpty()) ? myName.trim() : "Me";
+        String oldSelfId = null;
+
+        db.beginTransaction();
+        try {
+            // Find if myDeviceId already has a different member row in this group
+            try (Cursor c = db.rawQuery("SELECT id FROM members WHERE group_id = ? AND device_id = ?",
+                    new String[]{groupId, myDeviceId})) {
+                if (c.moveToFirst()) {
+                    oldSelfId = c.getString(0);
+                }
+            }
+
+            if (oldSelfId != null && !oldSelfId.equals(targetMemberId)) {
+                // Migrate any expenses pointing to oldSelfId over to targetMemberId before removing oldSelfId
+                try (Cursor eCur = db.rawQuery("SELECT id, paid_by, split_between FROM expenses WHERE group_id = ?", new String[]{groupId})) {
+                    while (eCur.moveToNext()) {
+                        String expId = eCur.getString(0);
+                        String paidBy = eCur.getString(1);
+                        String splitStr = eCur.getString(2);
+                        boolean changed = false;
+
+                        if (paidBy != null && paidBy.equals(oldSelfId)) {
+                            paidBy = targetMemberId;
+                            changed = true;
+                        } else if (paidBy != null && paidBy.contains(oldSelfId)) {
+                            paidBy = paidBy.replace("\"" + oldSelfId + "\"", "\"" + targetMemberId + "\"");
+                            changed = true;
+                        }
+
+                        if (splitStr != null && splitStr.contains(oldSelfId)) {
+                            splitStr = splitStr.replace("\"" + oldSelfId + "\"", "\"" + targetMemberId + "\"");
+                            changed = true;
+                        }
+
+                        if (changed) {
+                            ContentValues eCv = new ContentValues();
+                            eCv.put("paid_by", paidBy);
+                            eCv.put("split_between", splitStr);
+                            if (clock != null) eCv.put("updated_hlc", clock.tick());
+                            db.update("expenses", eCv, "id = ?", new String[]{expId});
+                        }
+                    }
+                }
+                db.delete("members", "id = ?", new String[]{oldSelfId});
+            }
+
+            ContentValues mCv = new ContentValues();
+            mCv.put("device_id", myDeviceId);
+            if (!trimmedName.isEmpty()) mCv.put("name", trimmedName);
+            db.update("members", mCv, "id = ? AND group_id = ?", new String[]{targetMemberId, groupId});
+
+            db.setTransactionSuccessful();
+            result.put("success", true);
+            result.put("claimedMemberId", targetMemberId);
+            if (oldSelfId != null && !oldSelfId.equals(targetMemberId)) {
+                result.put("removedMemberId", oldSelfId);
+            }
+        } catch (Exception e) {
+            try {
+                result.put("success", false);
+                result.put("error", e.getMessage());
+            } catch (Exception ignored) {}
+        } finally {
+            db.endTransaction();
+        }
+        return result;
+    }
+
     public JSONObject getOrCreateMember(String groupId, String name, String deviceId) {
         SQLiteDatabase db = getWritableDatabase();
         Cursor c = db.rawQuery("SELECT * FROM members WHERE group_id = ? AND LOWER(TRIM(name)) = LOWER(TRIM(?))",
@@ -1191,6 +1267,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                         }
                     }
 
+                    boolean isDeleted = (incoming.optInt("deleted", 0) == 1) || incoming.optBoolean("deleted", false);
                     if (!exists) {
                         ContentValues cv = new ContentValues();
                         cv.put("id", expId);
@@ -1203,7 +1280,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                         cv.put("date", incoming.optString("date", todayDate()));
                         cv.put("created_by_device", incoming.getString("created_by_device"));
                         cv.put("hlc", incoming.getString("hlc"));
-                        cv.put("deleted", incoming.optBoolean("deleted", false) ? 1 : 0);
+                        cv.put("deleted", isDeleted ? 1 : 0);
                         cv.put("updated_hlc", incomingHlc);
                         db.insert("expenses", null, cv);
                         merged++;
@@ -1215,7 +1292,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                         cv.put("split_between", incoming.get("split_between").toString());
                         cv.put("category", incoming.optString("category", "General"));
                         cv.put("date", incoming.optString("date", todayDate()));
-                        cv.put("deleted", incoming.optBoolean("deleted", false) ? 1 : 0);
+                        cv.put("deleted", isDeleted ? 1 : 0);
                         cv.put("updated_hlc", incomingHlc);
                         db.update("expenses", cv, "id = ?", new String[]{expId});
                         merged++;
@@ -1509,6 +1586,18 @@ public class DatabaseHelper extends SQLiteOpenHelper {
             }
         } catch (Exception ignored) {}
         return clearedAt;
+    }
+
+    public List<String> listDmConversationIds() {
+        List<String> ids = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        ensureChatAndInviteTables(db);
+        try (Cursor c = db.rawQuery("SELECT DISTINCT group_id FROM messages WHERE group_id LIKE 'dm_%'", null)) {
+            while (c.moveToNext()) {
+                ids.add(c.getString(0));
+            }
+        } catch (Exception ignored) {}
+        return ids;
     }
 
     public JSONArray listMessages(String groupId) {

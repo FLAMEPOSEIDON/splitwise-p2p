@@ -33,6 +33,10 @@ const state = {
   payerMode: 'SINGLE', // 'SINGLE' or 'MULTI'
   activeActivityGroupFilter: 'ALL',
   latestUpdateData: null,
+  cloudConfig: null,
+  supabaseRealtimeWs: null,
+  supabaseRealtimeHeartbeat: null,
+  supabaseRealtimeKey: null,
 };
 
 const CATEGORY_ICONS = {
@@ -91,18 +95,20 @@ const el = {
   btnEditProfileMenu: document.getElementById('btn-edit-profile-menu'),
   btnSyncNowMenu: document.getElementById('btn-sync-now-menu'),
 
-  // MongoDB Addon Elements
+  // Cloud Sync (Supabase) Addon Elements
   mongoStatusBadge: document.getElementById('mongo-status-badge'),
+  cloudRealtimeBadge: document.getElementById('cloud-realtime-badge'),
   modeBtnLocal: document.getElementById('mode-btn-local'),
   modeBtnMongo: document.getElementById('mode-btn-mongo'),
   formMongoAddon: document.getElementById('form-mongo-addon'),
-  mongoUri: document.getElementById('mongo-uri'),
-  mongoDbName: document.getElementById('mongo-dbname'),
+  supabaseUrl: document.getElementById('supabase-url'),
+  supabaseAnonKey: document.getElementById('supabase-anon-key'),
   btnSaveMongo: document.getElementById('btn-save-mongo'),
   btnDisableMongo: document.getElementById('btn-disable-mongo'),
   mongoSyncInfo: document.getElementById('mongo-sync-info'),
   mongoLastSyncTime: document.getElementById('mongo-last-sync-time'),
   btnSyncMongoNow: document.getElementById('btn-sync-mongo-now'),
+  btnCopyCloudConfig: document.getElementById('btn-copy-cloud-config'),
 
   // Activity Feed
   activityListContainer: document.getElementById('activity-list-container'),
@@ -222,6 +228,12 @@ const el = {
   joinGroupId: document.getElementById('join-group-id'),
   joinYourName: document.getElementById('join-your-name'),
   btnScanQrJoin: document.getElementById('btn-scan-qr-join'),
+  btnPreviewRemoteGroup: document.getElementById('btn-preview-remote-group'),
+  joinRemotePreview: document.getElementById('join-remote-preview'),
+  joinPreviewGroupName: document.getElementById('join-preview-group-name'),
+  joinPreviewMeta: document.getElementById('join-preview-meta'),
+  joinClaimMemberWrap: document.getElementById('join-claim-member-wrap'),
+  joinClaimMemberSelect: document.getElementById('join-claim-member-select'),
 
   modalImportCsv: document.getElementById('modal-import-csv'),
   btnQuickImportDownloads: document.getElementById('btn-quick-import-downloads'),
@@ -232,6 +244,7 @@ const el = {
   modalGroupQr: document.getElementById('modal-group-qr'),
   modalQrDisplay: document.getElementById('modal-qr-display'),
   modalQrSubtext: document.getElementById('modal-qr-subtext'),
+  btnModalCopyInviteLink: document.getElementById('btn-modal-copy-invite-link'),
   btnModalCopyGid: document.getElementById('btn-modal-copy-gid'),
 
   modalManualPeer: document.getElementById('modal-manual-peer'),
@@ -568,6 +581,8 @@ if (isNativeApp) {
       if (state.activeView === 'view-activity') {
         loadActivityFeed();
       }
+    } else if (eventType === 'CLOUD_STATUS_CHANGED') {
+      loadMongoStatus();
     } else if (eventType && eventType.includes('PEER')) {
       loadInfo();
       if (state.activeView === 'view-chat') {
@@ -578,6 +593,7 @@ if (isNativeApp) {
 
   window.onGroupJoinedViaQr = async function(groupId) {
     showToast('Group joined via QR! Syncing...');
+    await loadMongoStatus();
     await refreshData();
     openGroupDetail(groupId);
   };
@@ -611,10 +627,21 @@ async function fetchApi(endpoint, options = {}) {
       }
       if (endpoint === '/api/groups/join' && options.method === 'POST') {
         const body = JSON.parse(options.body || '{}');
+        if (typeof window.AndroidBridge.joinGroupRemote === 'function') {
+          return JSON.parse(window.AndroidBridge.joinGroupRemote(body.groupId, body.groupName || '', body.yourName || 'Me', body.claimMemberId || ''));
+        }
         if (typeof window.AndroidBridge.joinGroupWithName === 'function') {
           return JSON.parse(window.AndroidBridge.joinGroupWithName(body.groupId, body.groupName || '', body.yourName || 'Me'));
         }
         return JSON.parse(window.AndroidBridge.joinGroup(body.groupId, body.yourName || 'Me'));
+      }
+      const matchClaimMember = endpoint.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/claim-member$/);
+      if (matchClaimMember && options.method === 'POST') {
+        const body = JSON.parse(options.body || '{}');
+        if (typeof window.AndroidBridge.claimMemberSlot === 'function') {
+          return JSON.parse(window.AndroidBridge.claimMemberSlot(matchClaimMember[1], body.memberId || '', body.name || ''));
+        }
+        return { success: false, error: 'Unsupported in this APK version' };
       }
       const matchMessages = endpoint.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/messages$/);
       if (matchMessages && (!options.method || options.method === 'GET')) {
@@ -738,61 +765,38 @@ async function fetchApi(endpoint, options = {}) {
         window.AndroidBridge.connectPeer(body.host, body.port);
         return { success: true, message: `Connecting to ${body.host}:${body.port}` };
       }
-      if (endpoint === '/api/addon/mongo' && (!options.method || options.method === 'GET')) {
-        let conf = { enabled: false, mode: 'local', dbName: 'splitwise', uri: '' };
-        try {
-          if (typeof window.AndroidBridge.getMongoConfig === 'function') {
-            conf = JSON.parse(window.AndroidBridge.getMongoConfig() || '{}');
-          } else {
-            conf = JSON.parse(localStorage.getItem('splitwise_mongo_config') || '{}');
-          }
-        } catch (_) {}
-        return {
-          enabled: Boolean(conf.enabled),
-          mode: conf.enabled ? 'dual' : 'local',
-          uri: conf.uri || '',
-          dbName: conf.dbName || 'splitwise',
-          connected: Boolean(conf.enabled && conf.uri),
-          lastSyncTime: conf.lastSyncTime || null,
-        };
+      if ((endpoint === '/api/addon/supabase' || endpoint === '/api/addon/mongo') && (!options.method || options.method === 'GET')) {
+        if (typeof window.AndroidBridge.getSupabaseConfig === 'function') {
+          return JSON.parse(window.AndroidBridge.getSupabaseConfig() || '{}');
+        }
+        return { enabled: false, mode: 'local', provider: 'supabase', url: '', anonKey: '', connected: false };
       }
-      if (endpoint === '/api/addon/mongo' && options.method === 'POST') {
+      if ((endpoint === '/api/addon/supabase' || endpoint === '/api/addon/mongo') && options.method === 'POST') {
         const body = JSON.parse(options.body || '{}');
-        body.lastSyncTime = new Date().toISOString();
-        const json = JSON.stringify(body);
-        if (typeof window.AndroidBridge.saveMongoConfig === 'function') {
-          window.AndroidBridge.saveMongoConfig(json);
+        if (typeof window.AndroidBridge.saveSupabaseConfig === 'function') {
+          return JSON.parse(window.AndroidBridge.saveSupabaseConfig(Boolean(body.enabled), body.url || '', body.anonKey || '') || '{}');
         }
-        localStorage.setItem('splitwise_mongo_config', json);
-        return { success: true, message: 'MongoDB configuration saved and enabled!' };
+        return { success: false, error: 'Please update the APK to enable Supabase Cloud Sync' };
       }
-      if (endpoint === '/api/addon/mongo' && options.method === 'DELETE') {
-        let conf = { enabled: false, mode: 'local', dbName: 'splitwise', uri: '' };
-        try {
-          if (typeof window.AndroidBridge.getMongoConfig === 'function') {
-            conf = JSON.parse(window.AndroidBridge.getMongoConfig() || '{}');
-          }
-        } catch (_) {}
-        conf.enabled = false;
-        const json = JSON.stringify(conf);
-        if (typeof window.AndroidBridge.saveMongoConfig === 'function') {
-          window.AndroidBridge.saveMongoConfig(json);
+      if ((endpoint === '/api/addon/supabase' || endpoint === '/api/addon/mongo') && options.method === 'DELETE') {
+        if (typeof window.AndroidBridge.saveSupabaseConfig === 'function') {
+          return JSON.parse(window.AndroidBridge.saveSupabaseConfig(false, '', '') || '{}');
         }
-        localStorage.setItem('splitwise_mongo_config', json);
-        return { success: true, message: 'MongoDB addon disabled. 100% Local Mode active.' };
+        return { success: true, message: 'Cloud sync disabled.' };
       }
-      if (endpoint === '/api/addon/mongo/sync' && options.method === 'POST') {
-        let conf = {};
-        try {
-          if (typeof window.AndroidBridge.getMongoConfig === 'function') {
-            conf = JSON.parse(window.AndroidBridge.getMongoConfig() || '{}');
-          }
-        } catch (_) {}
-        conf.lastSyncTime = new Date().toISOString();
-        if (typeof window.AndroidBridge.saveMongoConfig === 'function') {
-          window.AndroidBridge.saveMongoConfig(JSON.stringify(conf));
+      if ((endpoint === '/api/addon/supabase/sync' || endpoint === '/api/addon/mongo/sync') && options.method === 'POST') {
+        if (typeof window.AndroidBridge.syncSupabaseNow === 'function') {
+          return JSON.parse(window.AndroidBridge.syncSupabaseNow() || '{}');
         }
-        return { success: true, message: 'Synced with MongoDB Cloud' };
+        return { success: false, error: 'Cloud sync bridge missing' };
+      }
+      if (endpoint.startsWith('/api/addon/supabase/preview')) {
+        const urlParams = new URLSearchParams(endpoint.includes('?') ? endpoint.split('?')[1] : '');
+        const gid = urlParams.get('groupId') || '';
+        if (typeof window.AndroidBridge.previewRemoteGroup === 'function') {
+          return JSON.parse(window.AndroidBridge.previewRemoteGroup(gid) || '{"found":false}');
+        }
+        return { found: false, error: 'Preview not available' };
       }
     } catch (e) {
       console.error('Android bridge error:', e);
@@ -809,12 +813,17 @@ async function fetchApi(endpoint, options = {}) {
         ...(options.headers || {}),
       },
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const contentType = res.headers.get('content-type');
-    if (contentType && contentType.includes('text/csv')) {
+    const contentType = res.headers.get('content-type') || '';
+    if (contentType.includes('text/csv')) {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return await res.text();
     }
-    return await res.json();
+    const jsonData = contentType.includes('application/json') ? await res.json() : null;
+    if (!res.ok) {
+      if (jsonData && (jsonData.error || jsonData.message)) return jsonData;
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return jsonData;
   } catch (err) {
     return null;
   }
@@ -842,8 +851,14 @@ function connectWebSocket() {
     };
     state.ws.onmessage = (event) => {
       try {
+        const parsed = event && event.data ? JSON.parse(event.data) : {};
+        if (parsed.type === 'CLOUD_STATUS_CHANGED') {
+          loadMongoStatus();
+          return;
+        }
         refreshData();
         if (state.activeGroupId) loadGroupDetail(state.activeGroupId, false);
+        if (state.activeChatConversationId) loadMessages(state.activeChatConversationId);
         if (state.activeView === 'view-activity') loadActivityFeed();
       } catch (_) {}
     };
@@ -1508,13 +1523,17 @@ function renderMembersList(members, groupId) {
       (m) => {
         const isMe = myDeviceId && m.device_id === myDeviceId;
         const displayName = isMe && myDevName ? myDevName : m.name;
+        const isPlaceholder = !isMe && (!m.device_id || m.device_id.startsWith('dev_') || m.device_id.startsWith('offline_'));
         return `
-    <div class="member-item">
-      <div class="member-avatar">${escapeHtml((displayName || 'M')[0]).toUpperCase()}</div>
-      <div>
-        <div class="member-name">${escapeHtml(displayName)} ${isMe ? '<span style="font-size:0.75rem; color:var(--primary); font-weight:700;">(You)</span>' : ''}</div>
-        <div style="font-size: 0.75rem; color: var(--text-dim); font-family: monospace;">Device: ${m.device_id.slice(0, 8)}</div>
+    <div class="member-item" style="justify-content: space-between;">
+      <div style="display: flex; align-items: center; gap: 12px;">
+        <div class="member-avatar">${escapeHtml((displayName || 'M')[0]).toUpperCase()}</div>
+        <div>
+          <div class="member-name">${escapeHtml(displayName)} ${isMe ? '<span style="font-size:0.75rem; color:var(--primary); font-weight:700;">(You)</span>' : ''}</div>
+          <div style="font-size: 0.75rem; color: var(--text-dim); font-family: monospace;">Device: ${(m.device_id || 'local').slice(0, 8)}${isPlaceholder ? ' • offline slot' : ''}</div>
+        </div>
       </div>
+      ${isPlaceholder ? `<button type="button" class="btn btn-secondary btn-sm" onclick="claimExistingMember('${groupId}', '${m.id}', '${escapeHtml(m.name)}')" style="font-size: 0.72rem; padding: 4px 8px;">🔗 This is me</button>` : ''}
     </div>
   `;
       }
@@ -1557,6 +1576,25 @@ function renderMembersList(members, groupId) {
   }
 }
 
+window.claimExistingMember = async function(groupId, memberId, memberName) {
+  const confirmed = confirm(`Link your device to "${memberName}"?\n\nAll past expenses and balances recorded under "${memberName}" will belong to you!`);
+  if (!confirmed) return;
+
+  const myName = (state.info && state.info.deviceName) || memberName;
+  const res = await fetchApi(`/api/groups/${groupId}/claim-member`, {
+    method: 'POST',
+    body: JSON.stringify({ memberId, name: myName }),
+  });
+
+  if (res && res.success) {
+    showToast(`Linked as "${myName}"!`);
+    await loadGroupDetail(groupId, false);
+    await refreshData();
+  } else {
+    showToast((res && res.error) || 'Could not claim member slot');
+  }
+};
+
 window.sendInviteToPeer = async function(groupId, targetDeviceId, peerName) {
   const group = state.currentGroupData && state.currentGroupData.group;
   const groupName = group ? group.name : 'Group';
@@ -1567,6 +1605,15 @@ window.sendInviteToPeer = async function(groupId, targetDeviceId, peerName) {
   });
   showToast(`Invitation sent to ${peerName}!`);
 };
+
+function buildRemoteInviteLink(group) {
+  if (!group) return '';
+  let link = `splitwise://join?gid=${group.id}&name=${encodeURIComponent(group.name)}`;
+  if (state.cloudConfig && state.cloudConfig.enabled && state.cloudConfig.url && state.cloudConfig.anonKey) {
+    link += `&sbUrl=${encodeURIComponent(state.cloudConfig.url)}&sbKey=${encodeURIComponent(state.cloudConfig.anonKey)}`;
+  }
+  return link;
+}
 
 function renderGroupQrCode(group) {
   const primaryIp = state.info && state.info.localIPs ? state.info.localIPs[0] : window.location.hostname;
@@ -1579,7 +1626,8 @@ function renderGroupQrCode(group) {
     if (el.modalQrDisplay) el.modalQrDisplay.innerHTML = svg;
   }
   if (el.modalQrSubtext) {
-    el.modalQrSubtext.textContent = `IP: ${primaryIp}:${port} • ID: ${group.id.slice(0, 8)}`;
+    const cloudTag = (state.cloudConfig && state.cloudConfig.enabled) ? ' • ☁️ Cloud Ready' : '';
+    el.modalQrSubtext.textContent = `IP: ${primaryIp}:${port} • ID: ${group.id.slice(0, 8)}${cloudTag}`;
   }
 }
 
@@ -2374,6 +2422,18 @@ safeOn(el.btnShowGroupQr, 'click', () => {
   }
 });
 
+safeOn(el.btnModalCopyInviteLink, 'click', () => {
+  const grp = (state.currentGroupData && state.currentGroupData.group)
+    || (state.groups || []).find((g) => g.id === state.activeGroupId);
+  if (grp) {
+    const link = buildRemoteInviteLink(grp);
+    navigator.clipboard.writeText(link);
+    showToast(state.cloudConfig && state.cloudConfig.enabled
+      ? 'Cloud Invite Link copied (share via WhatsApp/Telegram)!'
+      : 'Invite Link copied!');
+  }
+});
+
 safeOn(el.btnModalCopyGid, 'click', () => {
   if (state.activeGroupId) {
     navigator.clipboard.writeText(state.activeGroupId);
@@ -2545,21 +2605,133 @@ safeOn(el.formCreateGroup, 'submit', async (e) => {
   }
 });
 
+function parseInviteInput(rawText) {
+  const txt = (rawText || '').trim();
+  const out = { groupId: txt, groupName: '', sbUrl: '', sbKey: '' };
+  if (txt.startsWith('splitwise://')) {
+    try {
+      const qIdx = txt.indexOf('?');
+      if (qIdx !== -1) {
+        const params = new URLSearchParams(txt.slice(qIdx + 1));
+        if (params.get('gid')) out.groupId = params.get('gid').trim();
+        if (params.get('name')) out.groupName = params.get('name').trim();
+        if (params.get('sbUrl')) out.sbUrl = params.get('sbUrl').trim();
+        if (params.get('sbKey')) out.sbKey = params.get('sbKey').trim();
+      }
+    } catch (_) {}
+  }
+  return out;
+}
+
+async function previewJoinGroupInCloud() {
+  const raw = el.joinGroupId ? el.joinGroupId.value.trim() : '';
+  if (!raw) return;
+
+  const parsed = parseInviteInput(raw);
+  if (el.joinGroupId && parsed.groupId !== raw) {
+    el.joinGroupId.value = parsed.groupId;
+  }
+
+  // If link carried Supabase credentials and cloud isn't configured yet, configure automatically
+  if (parsed.sbUrl && parsed.sbKey && (!state.cloudConfig || !state.cloudConfig.enabled)) {
+    showToast('Configuring Supabase Cloud Sync from invite link...');
+    await fetchApi('/api/addon/supabase', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: true, url: parsed.sbUrl, anonKey: parsed.sbKey }),
+    });
+    await loadMongoStatus();
+  }
+
+  if (!parsed.groupId) return;
+
+  if (el.joinPreviewGroupName) el.joinPreviewGroupName.textContent = 'Checking cloud...';
+  if (el.joinPreviewMeta) el.joinPreviewMeta.textContent = '';
+  if (el.joinClaimMemberWrap) el.joinClaimMemberWrap.style.display = 'none';
+  if (el.joinRemotePreview) el.joinRemotePreview.style.display = 'block';
+
+  const preview = await fetchApi(`/api/addon/supabase/preview?groupId=${encodeURIComponent(parsed.groupId)}`);
+  if (preview && preview.found && preview.group) {
+    if (el.joinPreviewGroupName) el.joinPreviewGroupName.textContent = `✅ ${preview.group.name}`;
+    const members = preview.members || [];
+    if (el.joinPreviewMeta) {
+      el.joinPreviewMeta.textContent = `${members.length} member(s) already in this group`;
+    }
+    if (el.joinClaimMemberWrap && el.joinClaimMemberSelect) {
+      const myDevId = state.info && state.info.deviceId;
+      const claimable = members.filter((m) => !myDevId || m.device_id !== myDevId);
+      if (claimable.length > 0) {
+        el.joinClaimMemberSelect.innerHTML =
+          '<option value="">➕ Join as a new member</option>' +
+          claimable.map((m) => {
+            const isOfflineSlot = !m.device_id || m.device_id.startsWith('dev_') || m.device_id.startsWith('offline_');
+            return `<option value="${escapeHtml(m.id)}">🔗 I am ${escapeHtml(m.name)}${isOfflineSlot ? ' (offline slot)' : ''}</option>`;
+          }).join('');
+        el.joinClaimMemberWrap.style.display = 'block';
+      } else {
+        el.joinClaimMemberWrap.style.display = 'none';
+      }
+    }
+  } else {
+    if (el.joinPreviewGroupName) {
+      el.joinPreviewGroupName.textContent = parsed.groupName ? `Group: ${parsed.groupName}` : 'Local / Mesh Join';
+    }
+    if (el.joinPreviewMeta) {
+      el.joinPreviewMeta.textContent = (preview && preview.error)
+        ? preview.error
+        : 'Will sync when connected to nearby mesh or Supabase.';
+    }
+    if (el.joinClaimMemberWrap) el.joinClaimMemberWrap.style.display = 'none';
+  }
+}
+
+safeOn(el.btnPreviewRemoteGroup, 'click', previewJoinGroupInCloud);
+if (el.joinGroupId) {
+  el.joinGroupId.addEventListener('change', () => {
+    const val = el.joinGroupId.value.trim();
+    if (val.startsWith('splitwise://') || (val.length >= 32 && state.cloudConfig && state.cloudConfig.enabled)) {
+      previewJoinGroupInCloud();
+    }
+  });
+}
+
 safeOn(el.formJoinGroup, 'submit', async (e) => {
   e.preventDefault();
-  const groupId = el.joinGroupId.value.trim();
+  const parsed = parseInviteInput(el.joinGroupId.value);
+  const groupId = parsed.groupId;
   const yourName = el.joinYourName.value.trim();
+  const claimMemberId = (el.joinClaimMemberWrap && el.joinClaimMemberWrap.style.display !== 'none' && el.joinClaimMemberSelect)
+    ? el.joinClaimMemberSelect.value
+    : '';
+
+  if (parsed.sbUrl && parsed.sbKey && (!state.cloudConfig || !state.cloudConfig.enabled)) {
+    await fetchApi('/api/addon/supabase', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: true, url: parsed.sbUrl, anonKey: parsed.sbKey }),
+    });
+    await loadMongoStatus();
+  }
 
   closeModal('modal-join-group');
+  if (el.joinRemotePreview) el.joinRemotePreview.style.display = 'none';
+  if (el.joinClaimMemberSelect) el.joinClaimMemberSelect.innerHTML = '';
+
+  showToast('Joining & syncing group...');
   const res = await fetchApi('/api/groups/join', {
     method: 'POST',
-    body: JSON.stringify({ groupId, yourName }),
+    body: JSON.stringify({
+      groupId,
+      groupName: parsed.groupName || '',
+      yourName,
+      claimMemberId,
+    }),
   });
 
   if (res && res.success) {
-    showToast('Joined group! Syncing data...');
+    showToast('Joined group & synced!');
     await refreshData();
     openGroupDetail(groupId);
+  } else {
+    showToast((res && res.error) || 'Failed to join group');
   }
 });
 
@@ -3296,11 +3468,134 @@ function performAppUpdate() {
 }
 
 // -------------------------------------------------------------
-// 16. Free MongoDB Cloud Addon Logic
+// 16. Online Cloud Sync (Supabase + Live Realtime)
 // -------------------------------------------------------------
 
+let realtimePullTimer = null;
+function scheduleRealtimePull() {
+  if (realtimePullTimer) clearTimeout(realtimePullTimer);
+  realtimePullTimer = setTimeout(async () => {
+    const res = await fetchApi('/api/addon/supabase/sync', { method: 'POST' });
+    if (res && res.synced > 0) {
+      await refreshData();
+      if (state.activeGroupId) loadGroupDetail(state.activeGroupId, false);
+      if (state.activeChatConversationId) loadMessages(state.activeChatConversationId);
+      if (state.activeView === 'view-activity') loadActivityFeed();
+    }
+    if (el.mongoLastSyncTime && res && res.lastSyncTime) {
+      el.mongoLastSyncTime.textContent = formatRelativeTime(res.lastSyncTime);
+    }
+  }, 450);
+}
+
+function stopSupabaseRealtime() {
+  if (state.supabaseRealtimeHeartbeat) {
+    clearInterval(state.supabaseRealtimeHeartbeat);
+    state.supabaseRealtimeHeartbeat = null;
+  }
+  if (state.supabaseRealtimeWs) {
+    try { state.supabaseRealtimeWs.close(); } catch (_) {}
+    state.supabaseRealtimeWs = null;
+  }
+  state.supabaseRealtimeKey = null;
+  if (el.cloudRealtimeBadge) el.cloudRealtimeBadge.style.display = 'none';
+}
+
+function initSupabaseRealtime(status) {
+  if (!status || !status.enabled || !status.url || !status.anonKey) {
+    stopSupabaseRealtime();
+    return;
+  }
+
+  const keySig = `${status.url}|${status.anonKey}`;
+  if (state.supabaseRealtimeKey === keySig && state.supabaseRealtimeWs &&
+      (state.supabaseRealtimeWs.readyState === WebSocket.OPEN || state.supabaseRealtimeWs.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+
+  stopSupabaseRealtime();
+  state.supabaseRealtimeKey = keySig;
+
+  try {
+    const wsBase = status.url.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+    const wsUrl = `${wsBase}/realtime/v1/websocket?apikey=${encodeURIComponent(status.anonKey)}&vsn=1.0.0`;
+    const ws = new WebSocket(wsUrl);
+    state.supabaseRealtimeWs = ws;
+
+    ws.onopen = () => {
+      if (state.supabaseRealtimeWs !== ws) return;
+      ws.send(JSON.stringify({
+        topic: 'realtime:splitwise_sync',
+        event: 'phx_join',
+        payload: {
+          config: {
+            broadcast: { self: false },
+            presence: { key: '' },
+            postgres_changes: [
+              { event: '*', schema: 'public', table: 'expenses' },
+              { event: '*', schema: 'public', table: 'messages' },
+              { event: '*', schema: 'public', table: 'groups' },
+              { event: '*', schema: 'public', table: 'members' },
+            ],
+          },
+        },
+        ref: '1',
+      }));
+      if (el.cloudRealtimeBadge) el.cloudRealtimeBadge.style.display = 'inline-block';
+      state.supabaseRealtimeHeartbeat = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: 'hb' }));
+        }
+      }, 25000);
+    };
+
+    ws.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg.event === 'postgres_changes' && msg.payload && msg.payload.data) {
+          const data = msg.payload.data;
+          const rec = data.record || data.old_record || {};
+          const gid = (data.table === 'groups') ? rec.id : rec.group_id;
+          const myDevId = state.info && state.info.deviceId;
+          const isRelevantGroup = gid && (
+            (state.groups || []).some((g) => g.id === gid) ||
+            (myDevId && gid.startsWith('dm_') && gid.includes(myDevId))
+          );
+          if (isRelevantGroup) {
+            scheduleRealtimePull();
+          }
+        }
+      } catch (_) {}
+    };
+
+    ws.onclose = () => {
+      if (el.cloudRealtimeBadge) el.cloudRealtimeBadge.style.display = 'none';
+      if (state.supabaseRealtimeHeartbeat) {
+        clearInterval(state.supabaseRealtimeHeartbeat);
+        state.supabaseRealtimeHeartbeat = null;
+      }
+      if (state.supabaseRealtimeWs === ws) {
+        state.supabaseRealtimeWs = null;
+        state.supabaseRealtimeKey = null;
+        if (state.cloudConfig && state.cloudConfig.enabled) {
+          setTimeout(() => {
+            if (state.cloudConfig && state.cloudConfig.enabled) {
+              initSupabaseRealtime(state.cloudConfig);
+            }
+          }, 6000);
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      try { ws.close(); } catch (_) {}
+    };
+  } catch (_) {}
+}
+
 async function loadMongoStatus() {
-  const status = await fetchApi('/api/addon/mongo');
+  const status = await fetchApi('/api/addon/supabase');
+  state.cloudConfig = status || null;
   const isEnabled = status && (status.enabled === true || status.mode === 'dual');
 
   if (isEnabled) {
@@ -3319,16 +3614,20 @@ async function loadMongoStatus() {
     if (el.formMongoAddon) el.formMongoAddon.style.display = 'block';
     if (el.mongoSyncInfo) el.mongoSyncInfo.style.display = 'block';
     if (el.mongoStatusBadge) {
-      const isConnected = status.connected === true;
-      el.mongoStatusBadge.innerHTML = isConnected
-        ? '<span style="color: var(--primary); font-weight: 600;">● Active & Connected (Cloud Synced)</span>'
-        : '<span style="color: var(--cyan); font-weight: 600;">● Enabled (Connecting/Syncing...)</span>';
+      if (status.lastError) {
+        el.mongoStatusBadge.innerHTML = `<span style="color: var(--rose); font-weight: 600;">⚠️ ${escapeHtml(status.lastError)}</span>`;
+      } else if (status.connected === true) {
+        el.mongoStatusBadge.innerHTML = '<span style="color: var(--primary); font-weight: 600;">● Connected to Supabase (Cloud Synced)</span>';
+      } else {
+        el.mongoStatusBadge.innerHTML = '<span style="color: var(--cyan); font-weight: 600;">● Enabled (Connecting/Syncing...)</span>';
+      }
     }
-    if (el.mongoUri && status.uri) el.mongoUri.value = status.uri;
-    if (el.mongoDbName && status.dbName) el.mongoDbName.value = status.dbName;
+    if (el.supabaseUrl && status.url) el.supabaseUrl.value = status.url;
+    if (el.supabaseAnonKey && status.anonKey) el.supabaseAnonKey.value = status.anonKey;
     if (el.mongoLastSyncTime) {
-      el.mongoLastSyncTime.textContent = status.lastSyncTime ? formatRelativeTime(status.lastSyncTime) : 'Just now';
+      el.mongoLastSyncTime.textContent = status.lastSyncTime ? formatRelativeTime(status.lastSyncTime) : 'Never';
     }
+    initSupabaseRealtime(status);
   } else {
     if (el.modeBtnLocal) {
       el.modeBtnLocal.style.borderColor = 'var(--primary)';
@@ -3347,11 +3646,24 @@ async function loadMongoStatus() {
     if (el.mongoStatusBadge) {
       el.mongoStatusBadge.textContent = 'Status: 100% Local Only (Offline Mesh)';
     }
+    stopSupabaseRealtime();
   }
 }
 
+if (el.supabaseUrl) {
+  el.supabaseUrl.addEventListener('change', () => {
+    const val = el.supabaseUrl.value.trim();
+    if (val.startsWith('splitwise://')) {
+      const parsed = parseInviteInput(val);
+      if (parsed.sbUrl) el.supabaseUrl.value = parsed.sbUrl;
+      if (parsed.sbKey && el.supabaseAnonKey) el.supabaseAnonKey.value = parsed.sbKey;
+      showToast('Cloud config pasted! Tap Save & Connect.');
+    }
+  });
+}
+
 safeOn(el.modeBtnLocal, 'click', async () => {
-  await fetchApi('/api/addon/mongo', { method: 'DELETE' });
+  await fetchApi('/api/addon/supabase', { method: 'DELETE' });
   showToast('Switched to 100% Local Mode');
   await loadMongoStatus();
 });
@@ -3368,48 +3680,72 @@ safeOn(el.modeBtnMongo, 'click', () => {
     el.modeBtnLocal.style.color = 'var(--text-muted)';
   }
   if (el.formMongoAddon) el.formMongoAddon.style.display = 'block';
-  if (el.mongoUri) el.mongoUri.focus();
+  if (el.supabaseUrl && !el.supabaseUrl.value) el.supabaseUrl.focus();
 });
 
 safeOn(el.formMongoAddon, 'submit', async (e) => {
   e.preventDefault();
-  const uri = el.mongoUri ? el.mongoUri.value.trim() : '';
-  const dbName = (el.mongoDbName ? el.mongoDbName.value.trim() : '') || 'splitwise';
+  let url = el.supabaseUrl ? el.supabaseUrl.value.trim() : '';
+  let anonKey = el.supabaseAnonKey ? el.supabaseAnonKey.value.trim() : '';
 
-  if (!uri) {
-    alert('Please enter your MongoDB connection string (e.g. mongodb+srv://user:pass@cluster.mongodb.net)');
+  if (url.startsWith('splitwise://')) {
+    const parsed = parseInviteInput(url);
+    if (parsed.sbUrl) url = parsed.sbUrl;
+    if (parsed.sbKey && !anonKey) anonKey = parsed.sbKey;
+    if (el.supabaseUrl) el.supabaseUrl.value = url;
+    if (el.supabaseAnonKey) el.supabaseAnonKey.value = anonKey;
+  }
+
+  if (!url || !anonKey) {
+    alert('Please enter both your Supabase Project URL (https://...) and Anon Key.');
     return;
   }
 
-  showToast('Connecting to MongoDB...');
-  const res = await fetchApi('/api/addon/mongo', {
+  showToast('Testing Supabase connection...');
+  const res = await fetchApi('/api/addon/supabase', {
     method: 'POST',
-    body: JSON.stringify({ uri, dbName, enabled: true }),
+    body: JSON.stringify({ url, anonKey, enabled: true }),
   });
 
   if (res && (res.success || res.connected)) {
-    showToast('MongoDB Cloud Connected & Saved!');
+    showToast('Supabase Cloud Connected & Syncing!');
     await loadMongoStatus();
+    setTimeout(refreshData, 1200);
   } else {
-    alert('MongoDB connection: ' + ((res && (res.message || res.error)) || 'Failed to connect. Verify your URI and network.'));
+    alert('Supabase connection failed:\n' + ((res && (res.error || res.message)) || 'Check URL, Anon Key, and ensure supabase_schema.sql was executed.'));
     await loadMongoStatus();
   }
 });
 
 safeOn(el.btnDisableMongo, 'click', async () => {
-  await fetchApi('/api/addon/mongo', { method: 'DELETE' });
-  showToast('MongoDB disabled. Switched to 100% Local.');
+  await fetchApi('/api/addon/supabase', { method: 'DELETE' });
+  showToast('Cloud sync disabled. Switched to 100% Local.');
   await loadMongoStatus();
 });
 
-safeOn(el.btnSyncMongoNow, 'click', async () => {
-  showToast('☁️ Syncing with MongoDB Cloud...');
-  const res = await fetchApi('/api/addon/mongo/sync', { method: 'POST' });
-  if (res && res.success !== false) {
-    showToast('Cloud sync complete!');
-    await loadMongoStatus();
+safeOn(el.btnCopyCloudConfig, 'click', () => {
+  if (state.cloudConfig && state.cloudConfig.url && state.cloudConfig.anonKey) {
+    const shareLink = `splitwise://cloud?sbUrl=${encodeURIComponent(state.cloudConfig.url)}&sbKey=${encodeURIComponent(state.cloudConfig.anonKey)}`;
+    navigator.clipboard.writeText(shareLink);
+    showToast('Cloud Config link copied! Friends can paste it in URL or Join Group.');
   } else {
-    showToast((res && res.error) || 'Cloud sync completed');
+    showToast('Connect Supabase first before sharing config');
+  }
+});
+
+safeOn(el.btnSyncMongoNow, 'click', async () => {
+  showToast('☁️ Syncing with Supabase Cloud...');
+  const res = await fetchApi('/api/addon/supabase/sync', { method: 'POST' });
+  if (res && res.success !== false) {
+    const count = res.synced || 0;
+    showToast(count > 0 ? `Synced ${count} cloud update(s)!` : 'Cloud is up to date!');
+    await loadMongoStatus();
+    await refreshData();
+    if (state.activeGroupId) loadGroupDetail(state.activeGroupId, false);
+    if (state.activeChatConversationId) loadMessages(state.activeChatConversationId);
+  } else {
+    showToast((res && res.error) || 'Cloud sync failed');
+    await loadMongoStatus();
   }
 });
 

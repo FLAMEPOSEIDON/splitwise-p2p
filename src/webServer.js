@@ -21,6 +21,7 @@ const WebSocket = require('ws');
 const { ensureCertificates, getLocalIPs } = require('./cert');
 const { toSvg } = require('./qrcode');
 const { MongoSyncManager } = require('./mongoSync');
+const { SupabaseSyncManager } = require('./supabaseSync');
 const expenses = require('./expenses');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -41,10 +42,19 @@ class WebServer {
     this.wss = null;
     this.browserClients = new Set();
 
-    // Initialize MongoDB Cloud Addon
+    // Initialize MongoDB Cloud Addon (legacy fallback)
     this.mongoSync = new MongoSyncManager({
       hlcClock: this.hlcClock,
       onLog: (msg) => console.log(`[mongo] ${msg}`),
+    });
+
+    // Initialize Supabase Online Cloud Sync Bridge
+    this.supabaseSync = new SupabaseSyncManager({
+      deviceId: this.deviceId,
+      hlcClock: this.hlcClock,
+      onDataMerged: () => this._broadcastBrowserEvent('DATA_MERGED', {}),
+      onStatusChanged: () => this._broadcastBrowserEvent('CLOUD_STATUS_CHANGED', this.supabaseSync ? this.supabaseSync.getStatus() : {}),
+      onLog: (msg) => console.log(`[supabase] ${msg}`),
     });
   }
 
@@ -81,18 +91,25 @@ class WebServer {
    * Broadcast an update event to all connected web browsers
    * (e.g. when an expense is added or synced).
    */
-  broadcastUpdate(eventType, data = {}) {
-    // Notify MongoDB Cloud Addon if enabled
-    if (this.mongoSync) {
-      this.mongoSync.notifyLocalChange(eventType, data).catch(() => {});
-    }
-
+  _broadcastBrowserEvent(eventType, data = {}) {
     const payload = JSON.stringify({ type: eventType, data });
     for (const client of this.browserClients) {
       if (client.readyState === WebSocket.OPEN) {
         client.send(payload);
       }
     }
+  }
+
+  broadcastUpdate(eventType, data = {}) {
+    // Notify Cloud Sync Addons if enabled
+    if (this.mongoSync) {
+      this.mongoSync.notifyLocalChange(eventType, data).catch(() => {});
+    }
+    if (this.supabaseSync && this.supabaseSync.isEnabled()) {
+      this.supabaseSync.scheduleSync();
+    }
+
+    this._broadcastBrowserEvent(eventType, data);
   }
 
   _handleBrowserSocket(ws) {
@@ -277,17 +294,43 @@ class WebServer {
       return;
     }
 
-    // POST /api/groups/join (Join group by ID)
+    // POST /api/groups/join (Join group by ID or remote link)
     if (pathname === '/api/groups/join' && req.method === 'POST') {
-      parseBody((err, body) => {
+      parseBody(async (err, body) => {
         if (err || !body.groupId) {
           sendJson(400, { error: 'Group ID is required' });
           return;
         }
+        const gid = body.groupId.trim();
         const memberName = body.yourName || this.deviceName;
-        expenses.joinGroupStub(body.groupId.trim(), this.deviceId, memberName);
-        this.broadcastUpdate('GROUP_JOINED', { groupId: body.groupId.trim() });
-        sendJson(200, { success: true, groupId: body.groupId.trim() });
+        if (this.supabaseSync && this.supabaseSync.isEnabled()) {
+          await this.supabaseSync.joinRemoteGroup(gid, body.groupName || '', memberName, body.claimMemberId || null);
+        } else {
+          expenses.joinGroupStub(gid, this.deviceId, memberName);
+          if (body.claimMemberId) {
+            expenses.claimMemberSlot(this.hlcClock, gid, body.claimMemberId, this.deviceId, memberName);
+          }
+        }
+        this.broadcastUpdate('GROUP_JOINED', { groupId: gid });
+        sendJson(200, { success: true, groupId: gid });
+      });
+      return;
+    }
+
+    // POST /api/groups/:id/claim-member (Link device to an offline placeholder member slot)
+    const claimMemberMatch = pathname.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/claim-member$/);
+    if (claimMemberMatch && req.method === 'POST') {
+      const groupId = claimMemberMatch[1];
+      parseBody(async (err, body) => {
+        if (err || !body.memberId) {
+          sendJson(400, { error: 'memberId is required' });
+          return;
+        }
+        const res = this.supabaseSync
+          ? await this.supabaseSync.claimMemberOnCloudAndLocal(groupId, body.memberId, body.name || this.deviceName)
+          : expenses.claimMemberSlot(this.hlcClock, groupId, body.memberId, this.deviceId, body.name || this.deviceName);
+        this.broadcastUpdate('DATA_MERGED', { groupId });
+        sendJson(res.success ? 200 : 400, res);
       });
       return;
     }
@@ -324,7 +367,7 @@ class WebServer {
           sendJson(400, { error: 'Group name is required' });
           return;
         }
-        const updated = expenses.renameGroup(groupId, body.name.trim());
+        const updated = expenses.renameGroup(groupId, body.name.trim(), this.hlcClock);
         this.broadcastUpdate('GROUP_RENAMED', { groupId, name: body.name.trim() });
         sendJson(200, { success: true, group: updated });
       });
@@ -603,6 +646,63 @@ class WebServer {
         sendJson(200, result);
       }).catch((err) => {
         sendJson(500, { error: err.message });
+      });
+      return;
+    }
+
+    // --- Supabase Online Cloud Sync Endpoints ---
+
+    // GET /api/addon/supabase
+    if (pathname === '/api/addon/supabase' && req.method === 'GET') {
+      sendJson(200, this.supabaseSync.getStatus());
+      return;
+    }
+
+    // POST /api/addon/supabase (Save and test config)
+    if (pathname === '/api/addon/supabase' && req.method === 'POST') {
+      parseBody(async (err, body) => {
+        if (err) {
+          sendJson(400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const result = await this.supabaseSync.saveConfig(body);
+        this._broadcastBrowserEvent('CLOUD_STATUS_CHANGED', this.supabaseSync.getStatus());
+        sendJson(result.success ? 200 : 400, result);
+      });
+      return;
+    }
+
+    // DELETE /api/addon/supabase (Disable cloud sync)
+    if (pathname === '/api/addon/supabase' && req.method === 'DELETE') {
+      this.supabaseSync.saveConfig({ enabled: false }).then((result) => {
+        this._broadcastBrowserEvent('CLOUD_STATUS_CHANGED', this.supabaseSync.getStatus());
+        sendJson(200, result);
+      });
+      return;
+    }
+
+    // POST /api/addon/supabase/sync (Manual cloud delta sync)
+    if (pathname === '/api/addon/supabase/sync' && req.method === 'POST') {
+      this.supabaseSync.sync().then((result) => {
+        this._broadcastBrowserEvent('DATA_MERGED', result);
+        sendJson(200, result);
+      }).catch((err) => {
+        sendJson(500, { success: false, error: err.message });
+      });
+      return;
+    }
+
+    // GET /api/addon/supabase/preview?groupId=...
+    if (pathname === '/api/addon/supabase/preview' && req.method === 'GET') {
+      const gid = (query.groupId || '').trim();
+      if (!gid) {
+        sendJson(400, { found: false, error: 'groupId required' });
+        return;
+      }
+      this.supabaseSync.fetchRemoteGroupPreview(gid).then((result) => {
+        sendJson(200, result);
+      }).catch((err) => {
+        sendJson(500, { found: false, error: err.message });
       });
       return;
     }

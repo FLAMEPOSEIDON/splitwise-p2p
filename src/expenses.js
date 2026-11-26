@@ -14,6 +14,7 @@
 
 const { randomUUID } = require('node:crypto');
 const { db } = require('./db');
+const { compareHLC } = require('./hlc');
 
 /**
  * Create a new group. Returns the group object.
@@ -21,10 +22,11 @@ const { db } = require('./db');
 function createGroup(name, deviceId, memberName, initialMembers = []) {
   const groupId = randomUUID();
   const now = new Date().toISOString();
+  const hlc = `${Date.now()}-0000-${deviceId || 'local'}`;
 
   db.prepare(
-    `INSERT INTO groups (id, name, created_by, created_at) VALUES (?, ?, ?, ?)`
-  ).run(groupId, name, deviceId, now);
+    `INSERT INTO groups (id, name, created_by, created_at, updated_hlc) VALUES (?, ?, ?, ?, ?)`
+  ).run(groupId, name, deviceId, now, hlc);
 
   addMember(groupId, memberName, deviceId);
 
@@ -36,7 +38,7 @@ function createGroup(name, deviceId, memberName, initialMembers = []) {
     }
   }
 
-  return { id: groupId, name, created_by: deviceId, created_at: now };
+  return { id: groupId, name, created_by: deviceId, created_at: now, updated_hlc: hlc };
 }
 
 /**
@@ -54,6 +56,56 @@ function addMember(groupId, name, deviceId) {
   } catch (err) {
     if (!String(err.message).includes('UNIQUE')) throw err;
   }
+}
+
+function upsertMember(id, groupId, name, deviceId, joinedAt) {
+  const trimmedName = (name && String(name).trim()) ? String(name).trim() : 'Unknown';
+  const devId = deviceId || `dev_${randomUUID().slice(0, 8)}`;
+  const jAt = joinedAt || new Date().toISOString();
+  const existing = db.prepare(`SELECT id FROM members WHERE group_id = ? AND device_id = ?`).get(groupId, devId);
+  if (existing) {
+    db.prepare(`UPDATE members SET name = ? WHERE id = ?`).run(trimmedName, existing.id);
+    return;
+  }
+  db.prepare(
+    `INSERT OR REPLACE INTO members (id, group_id, name, device_id, joined_at) VALUES (?, ?, ?, ?, ?)`
+  ).run(id || randomUUID(), groupId, trimmedName, devId, jAt);
+}
+
+function claimMemberSlot(hlcClock, groupId, targetMemberId, myDeviceId, myName) {
+  if (!groupId || !targetMemberId || !myDeviceId) return { success: false, error: 'Missing fields' };
+  const trimmedName = (myName && String(myName).trim()) ? String(myName).trim() : 'Me';
+  const existingSelf = db.prepare(`SELECT id FROM members WHERE group_id = ? AND device_id = ?`).get(groupId, myDeviceId);
+  let removedMemberId = null;
+
+  if (existingSelf && existingSelf.id !== targetMemberId) {
+    removedMemberId = existingSelf.id;
+    const exps = db.prepare(`SELECT id, paid_by, split_between FROM expenses WHERE group_id = ?`).all(groupId);
+    for (const exp of exps) {
+      let paidBy = exp.paid_by;
+      let splitStr = exp.split_between;
+      let changed = false;
+      if (paidBy === removedMemberId) {
+        paidBy = targetMemberId;
+        changed = true;
+      } else if (paidBy && paidBy.includes(removedMemberId)) {
+        paidBy = paidBy.split(`"${removedMemberId}"`).join(`"${targetMemberId}"`);
+        changed = true;
+      }
+      if (splitStr && splitStr.includes(removedMemberId)) {
+        splitStr = splitStr.split(`"${removedMemberId}"`).join(`"${targetMemberId}"`);
+        changed = true;
+      }
+      if (changed) {
+        const nextHlc = hlcClock ? hlcClock.tick() : `${Date.now()}-0000-${myDeviceId}`;
+        db.prepare(`UPDATE expenses SET paid_by = ?, split_between = ?, updated_hlc = ? WHERE id = ?`).run(paidBy, splitStr, nextHlc, exp.id);
+      }
+    }
+    db.prepare(`DELETE FROM members WHERE id = ?`).run(removedMemberId);
+  }
+
+  db.prepare(`UPDATE members SET device_id = ?, name = ? WHERE id = ? AND group_id = ?`).run(myDeviceId, trimmedName, targetMemberId, groupId);
+  return { success: true, claimedMemberId: targetMemberId, removedMemberId };
 }
 
 /**
@@ -85,16 +137,40 @@ function joinGroupStub(groupId, deviceId, yourName) {
   if (!existing) {
     const now = new Date().toISOString();
     db.prepare(
-      `INSERT INTO groups (id, name, created_by, created_at) VALUES (?, ?, ?, ?)`
-    ).run(groupId, '(syncing...)', deviceId, now);
+      `INSERT INTO groups (id, name, created_by, created_at, updated_hlc) VALUES (?, ?, ?, ?, ?)`
+    ).run(groupId, '(syncing...)', deviceId, now, '');
   }
   addMember(groupId, yourName, deviceId);
 }
 
-function updateGroupInfo(groupId, name, createdBy, createdAt) {
+function updateGroupInfo(groupId, name, createdBy, createdAt, updatedHlc = '') {
+  const cur = getGroup(groupId);
+  const incomingValid = name && name.trim() && name.trim().toLowerCase() !== '(syncing...)';
+  const curValid = cur && cur.name && cur.name.trim() && cur.name.trim().toLowerCase() !== '(syncing...)';
+
+  let finalName = '(syncing...)';
+  let finalHlc = updatedHlc || (cur && cur.updated_hlc) || '';
+  if (incomingValid && !curValid) {
+    finalName = name.trim();
+  } else if (!incomingValid && curValid) {
+    finalName = cur.name.trim();
+  } else if (incomingValid && curValid) {
+    if (updatedHlc && cur.updated_hlc) {
+      finalName = compareHLC(updatedHlc, cur.updated_hlc) > 0 ? name.trim() : cur.name.trim();
+    } else {
+      finalName = name.trim();
+    }
+  }
+
   db.prepare(
-    `UPDATE groups SET name = ?, created_by = ?, created_at = ? WHERE id = ?`
-  ).run(name, createdBy, createdAt, groupId);
+    `INSERT OR REPLACE INTO groups (id, name, created_by, created_at, updated_hlc) VALUES (?, ?, ?, ?, ?)`
+  ).run(
+    groupId,
+    finalName,
+    createdBy || (cur && cur.created_by) || '',
+    createdAt || (cur && cur.created_at) || new Date().toISOString(),
+    finalHlc
+  );
 }
 
 function deleteGroup(groupId) {
@@ -114,11 +190,12 @@ function getGroup(groupId) {
   return db.prepare(`SELECT * FROM groups WHERE id = ?`).get(groupId);
 }
 
-function renameGroup(groupId, newName) {
+function renameGroup(groupId, newName, hlcClock = null) {
   if (!groupId || !newName || !newName.trim()) return null;
   const trimmed = newName.trim();
   const oldName = getGroupName(groupId);
-  db.prepare(`UPDATE groups SET name = ? WHERE id = ?`).run(trimmed, groupId);
+  const nextHlc = hlcClock ? hlcClock.tick() : `${Date.now()}-0000-local`;
+  db.prepare(`UPDATE groups SET name = ?, updated_hlc = ? WHERE id = ?`).run(trimmed, nextHlc, groupId);
   logActivity(groupId, 'GROUP_RENAMED', '✏️', 'Group renamed', `Renamed from "${oldName}" to "${trimmed}"`, null, 0, new Date().toISOString(), new Date().toISOString().split('T')[0]);
   return getGroup(groupId);
 }
@@ -907,6 +984,111 @@ function dismissInvite(groupId) {
   db.prepare(`DELETE FROM group_invites WHERE group_id = ?`).run(groupId);
 }
 
+function listDmConversationIds() {
+  try {
+    return db.prepare(`SELECT DISTINCT group_id FROM messages WHERE group_id LIKE 'dm_%'`).all().map((r) => r.group_id);
+  } catch (_) {
+    return [];
+  }
+}
+
+function getSyncCheckpoint(groupId, peerKey) {
+  try {
+    const row = db.prepare(`SELECT last_seen_hlc FROM sync_state WHERE group_id = ? AND peer_device_id = ?`).get(groupId, peerKey);
+    return (row && row.last_seen_hlc) ? row.last_seen_hlc : '000000000000000-0000-0000';
+  } catch (_) {
+    return '000000000000000-0000-0000';
+  }
+}
+
+function updateSyncCheckpoint(groupId, peerKey, hlc) {
+  db.prepare(
+    `INSERT INTO sync_state (group_id, peer_device_id, last_seen_hlc)
+     VALUES (?, ?, ?)
+     ON CONFLICT(group_id, peer_device_id) DO UPDATE SET last_seen_hlc = excluded.last_seen_hlc`
+  ).run(groupId, peerKey, hlc);
+}
+
+function mergeExpensesBatch(groupId, incomingList, hlcClock) {
+  if (!Array.isArray(incomingList) || incomingList.length === 0) return 0;
+  let merged = 0;
+  for (const re of incomingList) {
+    try {
+      const expId = re.id || re._id;
+      const incomingHlc = re.updated_hlc || re.hlc || '';
+      if (hlcClock && incomingHlc) hlcClock.update(incomingHlc);
+
+      const splitStr = typeof re.split_between === 'string'
+        ? re.split_between
+        : JSON.stringify(re.split_between || []);
+      const isDeleted = re.deleted === 1 || re.deleted === true ? 1 : 0;
+
+      const existing = db.prepare(`SELECT updated_hlc FROM expenses WHERE id = ?`).get(expId);
+      if (!existing) {
+        db.prepare(
+          `INSERT INTO expenses (id, group_id, description, amount, paid_by, split_between, category, date, created_by_device, hlc, deleted, updated_hlc)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          expId,
+          groupId,
+          re.description || '',
+          Number(re.amount) || 0,
+          typeof re.paid_by === 'string' ? re.paid_by : JSON.stringify(re.paid_by),
+          splitStr,
+          re.category || 'General',
+          re.date || new Date().toISOString().split('T')[0],
+          re.created_by_device || '',
+          re.hlc || incomingHlc,
+          isDeleted,
+          incomingHlc
+        );
+        merged++;
+      } else if (incomingHlc && compareHLC(incomingHlc, existing.updated_hlc) > 0) {
+        db.prepare(
+          `UPDATE expenses SET description = ?, amount = ?, paid_by = ?, split_between = ?, category = ?, date = ?, deleted = ?, updated_hlc = ?
+           WHERE id = ?`
+        ).run(
+          re.description || '',
+          Number(re.amount) || 0,
+          typeof re.paid_by === 'string' ? re.paid_by : JSON.stringify(re.paid_by),
+          splitStr,
+          re.category || 'General',
+          re.date || new Date().toISOString().split('T')[0],
+          isDeleted,
+          incomingHlc,
+          expId
+        );
+        merged++;
+      }
+    } catch (_) {}
+  }
+  return merged;
+}
+
+function mergeMessagesBatch(groupId, messagesArr, hlcClock) {
+  if (!Array.isArray(messagesArr) || messagesArr.length === 0) return 0;
+  const clearRow = db.prepare(`SELECT cleared_at FROM chat_clear_state WHERE group_id = ?`).get(groupId);
+  const clearedAt = clearRow ? clearRow.cleared_at : null;
+  let merged = 0;
+  for (const m of messagesArr) {
+    try {
+      const ts = m.timestamp || new Date().toISOString();
+      if (hlcClock && m.hlc) hlcClock.update(m.hlc);
+      if (clearedAt && ts <= clearedAt) continue;
+
+      const exists = db.prepare(`SELECT id FROM messages WHERE id = ?`).get(m.id);
+      if (!exists) {
+        db.prepare(
+          `INSERT INTO messages (id, group_id, sender_device_id, sender_name, text, timestamp, hlc)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).run(m.id, groupId, m.sender_device_id, m.sender_name, m.text, ts, m.hlc);
+        merged++;
+      }
+    } catch (_) {}
+  }
+  return merged;
+}
+
 module.exports = {
   createGroup,
   renameGroup,
@@ -914,6 +1096,8 @@ module.exports = {
   joinGroupStub,
   updateGroupInfo,
   addMember,
+  upsertMember,
+  claimMemberSlot,
   getOrCreateMember,
   getGroup,
   listGroups,
@@ -930,7 +1114,12 @@ module.exports = {
   getActivityFeed,
   addMessage,
   listMessages,
+  listDmConversationIds,
   clearChatLocally,
+  getSyncCheckpoint,
+  updateSyncCheckpoint,
+  mergeExpensesBatch,
+  mergeMessagesBatch,
   addPendingInvite,
   listPendingInvites,
   dismissInvite,
