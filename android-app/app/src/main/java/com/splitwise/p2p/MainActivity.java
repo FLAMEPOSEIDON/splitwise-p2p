@@ -34,6 +34,11 @@ import com.google.mlkit.vision.codescanner.GmsBarcodeScanner;
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions;
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning;
 import com.google.mlkit.vision.barcode.common.Barcode;
+import com.google.zxing.BarcodeFormat;
+import com.google.zxing.EncodeHintType;
+import com.google.zxing.common.BitMatrix;
+import com.google.zxing.qrcode.QRCodeWriter;
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -51,6 +56,7 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -926,6 +932,59 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
             });
         }
 
+        @JavascriptInterface
+        public String generateQrSvg(String text) {
+            if (text == null || text.isEmpty()) return "";
+            try {
+                Map<EncodeHintType, Object> hints = new HashMap<>();
+                hints.put(EncodeHintType.CHARACTER_SET, "UTF-8");
+                hints.put(EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M);
+                hints.put(EncodeHintType.MARGIN, 2);
+
+                BitMatrix matrix = new QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 0, 0, hints);
+                int w = matrix.getWidth();
+                int h = matrix.getHeight();
+                int cell = 8;
+                int totalW = w * cell;
+                int totalH = h * cell;
+
+                StringBuilder sb = new StringBuilder();
+                sb.append("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ")
+                        .append(totalW).append(" ").append(totalH)
+                        .append("\" width=\"100%\" height=\"100%\">");
+                sb.append("<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\" rx=\"12\"/>");
+                for (int y = 0; y < h; y++) {
+                    for (int x = 0; x < w; x++) {
+                        if (matrix.get(x, y)) {
+                            sb.append("<rect x=\"").append(x * cell)
+                                    .append("\" y=\"").append(y * cell)
+                                    .append("\" width=\"").append(cell)
+                                    .append("\" height=\"").append(cell)
+                                    .append("\" fill=\"#0f172a\"/>");
+                        }
+                    }
+                }
+                sb.append("</svg>");
+                return sb.toString();
+            } catch (Exception e) {
+                Log.w(TAG, "ZXing QR SVG error: " + e.getMessage());
+                return "";
+            }
+        }
+
+        private String expandSupabaseUrlParam(String rawU) {
+            if (rawU == null) return "";
+            String u = rawU.trim();
+            if (u.isEmpty()) return "";
+            if (!u.startsWith("http://") && !u.startsWith("https://") && !u.contains(".")) {
+                return "https://" + u + ".supabase.co";
+            }
+            if (!u.startsWith("http://") && !u.startsWith("https://")) {
+                return "https://" + u;
+            }
+            return u;
+        }
+
         private void handleScannedCode(String raw) {
             new Thread(() -> {
                 try {
@@ -935,14 +994,19 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                     int port = P2pSyncService.SYNC_PORT;
                     String sbUrl = null;
                     String sbKey = null;
+                    boolean isExplicitCloudQr = false;
 
-                    if (raw.startsWith("splitwise://join")) {
+                    if (raw.startsWith("splitwise://join") || raw.startsWith("splitwise://cloud") || raw.startsWith("splitwise://c?") || raw.startsWith("splitwise://c/")) {
                         android.net.Uri uri = android.net.Uri.parse(raw);
+                        isExplicitCloudQr = raw.startsWith("splitwise://cloud") || raw.startsWith("splitwise://c?") || raw.startsWith("splitwise://c/");
                         groupId = uri.getQueryParameter("gid");
                         groupName = uri.getQueryParameter("name");
                         ip = uri.getQueryParameter("ip");
                         sbUrl = uri.getQueryParameter("sbUrl");
+                        if (sbUrl == null || sbUrl.isEmpty()) sbUrl = uri.getQueryParameter("u");
+                        sbUrl = expandSupabaseUrlParam(sbUrl);
                         sbKey = uri.getQueryParameter("sbKey");
+                        if (sbKey == null || sbKey.isEmpty()) sbKey = uri.getQueryParameter("k");
                         String pStr = uri.getQueryParameter("port");
                         if (pStr != null) {
                             try { port = Integer.parseInt(pStr); } catch (Exception ignored) {}
@@ -952,16 +1016,23 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                         groupId = obj.optString("gid", obj.optString("groupId", null));
                         groupName = obj.optString("name", obj.optString("groupName", null));
                         ip = obj.optString("ip", obj.optString("host", null));
-                        sbUrl = obj.optString("sbUrl", null);
-                        sbKey = obj.optString("sbKey", null);
+                        sbUrl = expandSupabaseUrlParam(obj.optString("sbUrl", obj.optString("u", "")));
+                        sbKey = obj.optString("sbKey", obj.optString("k", ""));
                         port = obj.optInt("port", P2pSyncService.SYNC_PORT);
                     } else {
                         groupId = raw.trim();
                     }
 
+                    boolean cloudConfiguredJustNow = false;
+                    boolean cloudSuccess = false;
+                    String cloudErr = "";
                     if (sbUrl != null && !sbUrl.isEmpty() && sbKey != null && !sbKey.isEmpty()
-                            && supabaseSyncService != null && !supabaseSyncService.isEnabled()) {
-                        supabaseSyncService.saveAndTestConfig(true, sbUrl, sbKey);
+                            && supabaseSyncService != null
+                            && (isExplicitCloudQr || !supabaseSyncService.isEnabled())) {
+                        JSONObject cfgRes = supabaseSyncService.saveAndTestConfig(true, sbUrl, sbKey);
+                        cloudConfiguredJustNow = true;
+                        cloudSuccess = cfgRes.optBoolean("success", false) || cfgRes.optBoolean("connected", false);
+                        cloudErr = cfgRes.optString("error", "");
                     }
 
                     if (groupId != null && !groupId.isEmpty()) {
@@ -976,8 +1047,18 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                         broadcastAllSyncs();
                         final String finalGid = groupId;
                         runOnUiThread(() -> {
-                            webView.evaluateJavascript("if (window.onGroupJoinedViaQr) window.onGroupJoinedViaQr('" + finalGid + "');", null);
+                            webView.evaluateJavascript("if (window.onGroupJoinedViaQr) window.onGroupJoinedViaQr(" + JSONObject.quote(finalGid) + ");", null);
                             Toast.makeText(MainActivity.this, "Group joined & syncing!", Toast.LENGTH_SHORT).show();
+                        });
+                    } else if (cloudConfiguredJustNow) {
+                        if (cloudSuccess) broadcastAllSyncs();
+                        final boolean finalSuccess = cloudSuccess;
+                        final String finalErr = cloudErr;
+                        runOnUiThread(() -> {
+                            webView.evaluateJavascript("if (window.onCloudConfigJoinedViaQr) window.onCloudConfigJoinedViaQr(" + finalSuccess + ", " + JSONObject.quote(finalErr) + ");", null);
+                            Toast.makeText(MainActivity.this,
+                                    finalSuccess ? "☁️ Cloud Sync connected via QR!" : ("Cloud QR error: " + finalErr),
+                                    Toast.LENGTH_LONG).show();
                         });
                     }
                 } catch (Exception e) {

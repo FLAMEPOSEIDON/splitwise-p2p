@@ -448,6 +448,7 @@
                 <div style="font-size: 0.76rem; color: var(--text-muted); font-family: monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px;" id="cloud-connected-project"></div>
               </div>
               <div style="display: flex; gap: 6px; flex-shrink: 0;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-show-cloud-qr" style="color: var(--primary); border-color: rgba(16, 185, 129, 0.35);">📱 QR</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-edit-cloud">✏️ Edit</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-disable-cloud-summary" style="color: var(--rose); border-color: rgba(244, 63, 94, 0.35);">Disable</button>
               </div>
@@ -455,13 +456,19 @@
           </div>
 
           <form id="form-mongo-addon" style="display: none;">
+            <div style="text-align: center; margin-bottom: 12px;">
+              <button type="button" class="btn btn-secondary btn-block" id="btn-scan-cloud-qr" style="border-color: var(--primary); color: var(--primary);">
+                📷 Scan Friend's Cloud QR Code
+              </button>
+              <div style="font-size: 0.78rem; color: var(--text-dim); margin: 8px 0 4px;">— OR ENTER MANUALLY —</div>
+            </div>
             <div class="form-group">
               <label class="form-label">Supabase Project URL</label>
-              <input type="url" class="form-input" id="supabase-url" placeholder="https://your-project-id.supabase.co" style="font-family: monospace; font-size: 0.8rem;" autocomplete="off">
+              <input type="url" class="form-input" id="supabase-url" placeholder="e.g. https://xxxxx.supabase.co" style="font-family: monospace; font-size: 0.8rem;" autocomplete="off">
             </div>
             <div class="form-group">
               <label class="form-label">Supabase Anon (Public) Key</label>
-              <input type="text" class="form-input" id="supabase-anon-key" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6..." style="font-family: monospace; font-size: 0.8rem;" autocomplete="off">
+              <input type="text" class="form-input" id="supabase-anon-key" placeholder="Paste anon / sb_publishable key" style="font-family: monospace; font-size: 0.8rem;" autocomplete="off">
             </div>
             <div style="display: flex; gap: 8px; flex-wrap: wrap;">
               <button type="submit" class="btn btn-primary" id="btn-save-mongo" style="flex: 2; min-width: 140px;">Save &amp; Connect</button>
@@ -913,6 +920,25 @@
       <div style="display: flex; flex-direction: column; gap: 8px;">
         <button type="button" class="btn btn-primary btn-block" id="btn-modal-copy-invite-link">🔗 Copy Remote Invite Link</button>
         <button type="button" class="btn btn-secondary btn-block" id="btn-modal-copy-gid">📋 Copy Group ID Only</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Show Supabase Cloud Config QR Code -->
+  <div class="modal-overlay" id="modal-cloud-qr">
+    <div class="modal-content" style="text-align: center;">
+      <div class="modal-header">
+        <h3 class="modal-title">Share Cloud Sync QR</h3>
+        <button class="btn-close" data-close="modal-cloud-qr">&times;</button>
+      </div>
+      <p style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 14px;">
+        Ask a friend to open <strong>Online Cloud Sync → Scan Cloud QR</strong> (or <strong>Join Group → Scan QR</strong>) to connect to your Supabase automatically!
+      </p>
+      <div id="modal-cloud-qr-display" style="max-width: 240px; margin: 0 auto 14px; border-radius: 12px; background: white; padding: 12px;"></div>
+      <div style="font-family: monospace; font-size: 0.78rem; color: var(--cyan); margin-bottom: 14px;" id="modal-cloud-qr-subtext"></div>
+      <div style="display: flex; flex-direction: column; gap: 8px;">
+        <button type="button" class="btn btn-primary btn-block" id="btn-modal-copy-cloud-link">🔗 Copy Cloud Config Link</button>
+        <button type="button" class="btn btn-secondary btn-block" data-close="modal-cloud-qr">Done</button>
       </div>
     </div>
   </div>

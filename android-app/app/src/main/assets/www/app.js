@@ -104,8 +104,10 @@ const el = {
   cloudConnectedHeading: document.getElementById('cloud-connected-heading'),
   cloudConnectedProject: document.getElementById('cloud-connected-project'),
   btnEditCloud: document.getElementById('btn-edit-cloud'),
+  btnShowCloudQr: document.getElementById('btn-show-cloud-qr'),
   btnDisableCloudSummary: document.getElementById('btn-disable-cloud-summary'),
   formMongoAddon: document.getElementById('form-mongo-addon'),
+  btnScanCloudQr: document.getElementById('btn-scan-cloud-qr'),
   supabaseUrl: document.getElementById('supabase-url'),
   supabaseAnonKey: document.getElementById('supabase-anon-key'),
   btnSaveMongo: document.getElementById('btn-save-mongo'),
@@ -115,6 +117,9 @@ const el = {
   mongoLastSyncTime: document.getElementById('mongo-last-sync-time'),
   btnSyncMongoNow: document.getElementById('btn-sync-mongo-now'),
   btnCopyCloudConfig: document.getElementById('btn-copy-cloud-config'),
+  modalCloudQrDisplay: document.getElementById('modal-cloud-qr-display'),
+  modalCloudQrSubtext: document.getElementById('modal-cloud-qr-subtext'),
+  btnModalCopyCloudLink: document.getElementById('btn-modal-copy-cloud-link'),
 
   // Activity Feed
   activityListContainer: document.getElementById('activity-list-container'),
@@ -603,6 +608,20 @@ if (isNativeApp) {
     await loadMongoStatus();
     await refreshData();
     openGroupDetail(groupId);
+  };
+
+  window.onCloudConfigJoinedViaQr = async function(success, errMsg) {
+    if (success) {
+      isEditingCloudConfig = false;
+      closeModal('modal-cloud-qr');
+      closeModal('modal-join-group');
+      showToast('☁️ Cloud Sync connected via QR!');
+      await loadMongoStatus();
+      await refreshData();
+    } else {
+      alert('Could not connect Cloud Sync from QR:\n' + (errMsg || 'Check URL, Anon Key, and ensure supabase_schema.sql was executed.'));
+      await loadMongoStatus();
+    }
   };
 }
 
@@ -1687,18 +1706,60 @@ function buildRemoteInviteLink(group) {
   return link;
 }
 
+function generateQrSvgMarkup(text) {
+  if (isNativeApp && window.AndroidBridge && typeof window.AndroidBridge.generateQrSvg === 'function') {
+    const svg = window.AndroidBridge.generateQrSvg(text);
+    if (svg && svg.startsWith('<svg')) return svg;
+  }
+  return window.toSvg ? window.toSvg(text) : '';
+}
+
+function getCompactCloudParams(url, anonKey) {
+  if (!url || !anonKey) return '';
+  const m = String(url).trim().match(/^https:\/\/([a-z0-9-]+)\.supabase\.co\/?$/i);
+  const uVal = m ? m[1] : String(url).trim();
+  return `u=${encodeURIComponent(uVal)}&k=${encodeURIComponent(String(anonKey).trim())}`;
+}
+
+function buildCloudShareLink(url, anonKey) {
+  const qs = getCompactCloudParams(url, anonKey);
+  return qs ? `splitwise://c?${qs}` : '';
+}
+
+function openCloudConfigQrModal() {
+  if (!state.cloudConfig || !state.cloudConfig.url || !state.cloudConfig.anonKey) {
+    showToast('Connect Supabase first before sharing QR');
+    return;
+  }
+  const link = buildCloudShareLink(state.cloudConfig.url, state.cloudConfig.anonKey);
+  const svg = generateQrSvgMarkup(link);
+  if (el.modalCloudQrDisplay) el.modalCloudQrDisplay.innerHTML = svg;
+  if (el.modalCloudQrSubtext) {
+    const cleanHost = state.cloudConfig.url.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    el.modalCloudQrSubtext.textContent = `☁️ ${cleanHost}`;
+  }
+  openModal('modal-cloud-qr');
+}
+
 function renderGroupQrCode(group) {
   const primaryIp = state.info && state.info.localIPs ? state.info.localIPs[0] : window.location.hostname;
   const port = state.info && state.info.httpsPort ? state.info.httpsPort : 47811;
-  const qrData = `splitwise://join?gid=${group.id}&name=${encodeURIComponent(group.name)}&ip=${primaryIp}&port=${port}`;
+  let qrData = `splitwise://join?gid=${group.id}&name=${encodeURIComponent(group.name)}&ip=${primaryIp}&port=${port}`;
+  if (state.cloudConfig && state.cloudConfig.enabled && state.cloudConfig.url && state.cloudConfig.anonKey) {
+    const cloudQs = getCompactCloudParams(state.cloudConfig.url, state.cloudConfig.anonKey);
+    const hasNativeQr = isNativeApp && window.AndroidBridge && typeof window.AndroidBridge.generateQrSvg === 'function';
+    if (cloudQs && (hasNativeQr || (qrData.length + 1 + cloudQs.length) <= 134)) {
+      qrData += `&${cloudQs}`;
+    }
+  }
 
-  if (window.toSvg) {
-    const svg = window.toSvg(qrData);
+  const svg = generateQrSvgMarkup(qrData);
+  if (svg) {
     if (el.groupQrContainer) el.groupQrContainer.innerHTML = svg;
     if (el.modalQrDisplay) el.modalQrDisplay.innerHTML = svg;
   }
   if (el.modalQrSubtext) {
-    const cloudTag = (state.cloudConfig && state.cloudConfig.enabled) ? ' • ☁️ Cloud Ready' : '';
+    const cloudTag = (state.cloudConfig && state.cloudConfig.enabled) ? ' • ☁️ Cloud Included' : '';
     el.modalQrSubtext.textContent = `IP: ${primaryIp}:${port} • ID: ${group.id.slice(0, 8)}${cloudTag}`;
   }
 }
@@ -2677,18 +2738,33 @@ safeOn(el.formCreateGroup, 'submit', async (e) => {
   }
 });
 
+function expandSupabaseUrlParam(rawU) {
+  const u = (rawU || '').trim();
+  if (!u) return '';
+  if (!/^https?:\/\//i.test(u) && !u.includes('.')) {
+    return `https://${u}.supabase.co`;
+  }
+  if (!/^https?:\/\//i.test(u)) {
+    return `https://${u}`;
+  }
+  return u;
+}
+
 function parseInviteInput(rawText) {
   const txt = (rawText || '').trim();
   const out = { groupId: txt, groupName: '', sbUrl: '', sbKey: '' };
   if (txt.startsWith('splitwise://')) {
+    out.groupId = '';
     try {
       const qIdx = txt.indexOf('?');
       if (qIdx !== -1) {
         const params = new URLSearchParams(txt.slice(qIdx + 1));
         if (params.get('gid')) out.groupId = params.get('gid').trim();
         if (params.get('name')) out.groupName = params.get('name').trim();
-        if (params.get('sbUrl')) out.sbUrl = params.get('sbUrl').trim();
-        if (params.get('sbKey')) out.sbKey = params.get('sbKey').trim();
+        const rawUrl = params.get('sbUrl') || params.get('u') || '';
+        const rawKey = params.get('sbKey') || params.get('k') || '';
+        if (rawUrl) out.sbUrl = expandSupabaseUrlParam(rawUrl);
+        if (rawKey) out.sbKey = rawKey.trim();
       }
     } catch (_) {}
   }
@@ -2841,7 +2917,7 @@ function switchDetailTab(targetTab) {
   updateFabVisibility();
 
   if (targetTab === 'chat' && state.activeGroupId) {
-    loadMessages(state.activeGroupId);
+    loadMessages(state.activeGroupId, true);
   }
 }
 window.switchDetailTab = switchDetailTab;
@@ -3067,7 +3143,7 @@ function selectChatConversation(convId, convType, title, shouldRerenderChips = t
     }
   });
 
-  loadMessages(convId);
+  loadMessages(convId, true);
 }
 window.selectChatConversation = selectChatConversation;
 
@@ -3080,20 +3156,35 @@ function startDirectChatWithPeer(peerDeviceId, peerName) {
 window.startDirectChatWithPeer = startDirectChatWithPeer;
 
 // Chat Messages Logic
-async function loadMessages(conversationId) {
+async function loadMessages(conversationId, forceScroll = false) {
   const targetId = conversationId || state.activeChatConversationId || state.activeGroupId;
   if (!targetId) return;
 
   const messages = await fetchApi(`/api/groups/${targetId}/messages`);
-  renderMessages(messages || [], 'main-chat-messages');
-  renderMessages(messages || [], 'chat-messages-container');
+  renderMessages(messages || [], 'main-chat-messages', forceScroll, targetId);
+  renderMessages(messages || [], 'chat-messages-container', forceScroll, targetId);
 }
 
-function renderMessages(messages, containerId = 'main-chat-messages') {
+function renderMessages(messages, containerId = 'main-chat-messages', forceScroll = false, convId = '') {
   const container = document.getElementById(containerId);
   if (!container) return;
 
-  if (!messages || messages.length === 0) {
+  const list = messages || [];
+  const lastId = list.length > 0 ? (list[list.length - 1].id || list.length) : 'empty';
+  const sig = `${convId}|${list.length}|${lastId}`;
+
+  // Skip DOM replacement & keep user's exact scroll position if nothing changed
+  if (!forceScroll && container.dataset.chatSig === sig) {
+    return;
+  }
+
+  const prevDistFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
+  const prevScrollTop = container.scrollTop;
+  const shouldScrollToBottom = forceScroll || prevDistFromBottom <= 80;
+
+  container.dataset.chatSig = sig;
+
+  if (list.length === 0) {
     const isDirect = state.activeChatConversationType === 'DIRECT';
     const peerName = state.activeChatPeerName || 'friend';
     container.innerHTML = `
@@ -3108,7 +3199,7 @@ function renderMessages(messages, containerId = 'main-chat-messages') {
 
   const myDeviceId = state.info && state.info.deviceId;
 
-  container.innerHTML = messages.map((m) => {
+  container.innerHTML = list.map((m) => {
     const isMine = myDeviceId && m.sender_device_id === myDeviceId;
     const timeStr = m.timestamp ? new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
 
@@ -3121,7 +3212,11 @@ function renderMessages(messages, containerId = 'main-chat-messages') {
     `;
   }).join('');
 
-  container.scrollTop = container.scrollHeight;
+  if (shouldScrollToBottom) {
+    container.scrollTop = container.scrollHeight;
+  } else {
+    container.scrollTop = prevScrollTop;
+  }
 }
 
 // Local Clear Chat Handler
@@ -3161,7 +3256,7 @@ safeOn(document.getElementById('form-main-chat-send'), 'submit', async (e) => {
     method: 'POST',
     body: JSON.stringify({ text }),
   });
-  await loadMessages(state.activeChatConversationId);
+  await loadMessages(state.activeChatConversationId, true);
 });
 
 // Group Detail Chat Tab Send
@@ -3177,7 +3272,7 @@ safeOn(document.getElementById('form-chat-send'), 'submit', async (e) => {
     method: 'POST',
     body: JSON.stringify({ text }),
   });
-  await loadMessages(state.activeGroupId);
+  await loadMessages(state.activeGroupId, true);
 });
 
 // Pending Invites Logic
@@ -3736,6 +3831,8 @@ let isEditingCloudConfig = false;
 async function disableCloudSyncWithFeedback() {
   isEditingCloudConfig = false;
   await fetchApi('/api/addon/supabase', { method: 'DELETE' });
+  if (el.supabaseUrl) el.supabaseUrl.value = '';
+  if (el.supabaseAnonKey) el.supabaseAnonKey.value = '';
   showToast('Cloud sync disabled. Switched to 100% Local.');
   await loadMongoStatus();
   await loadInfo();
@@ -3760,8 +3857,10 @@ async function loadMongoStatus() {
       el.modeBtnLocal.classList.remove('active');
     }
 
-    if (el.supabaseUrl && status.url) el.supabaseUrl.value = status.url;
-    if (el.supabaseAnonKey && status.anonKey) el.supabaseAnonKey.value = status.anonKey;
+    if (!isEditingCloudConfig) {
+      if (el.supabaseUrl && status.url) el.supabaseUrl.value = status.url;
+      if (el.supabaseAnonKey && status.anonKey) el.supabaseAnonKey.value = status.anonKey;
+    }
 
     if (isEditingCloudConfig) {
       if (el.cloudConnectedSummary) el.cloudConnectedSummary.style.display = 'none';
@@ -3921,13 +4020,31 @@ safeOn(el.formMongoAddon, 'submit', async (e) => {
 
 safeOn(el.btnDisableMongo, 'click', disableCloudSyncWithFeedback);
 
+safeOn(el.btnShowCloudQr, 'click', openCloudConfigQrModal);
+
+safeOn(el.btnScanCloudQr, 'click', () => {
+  if (isNativeApp && window.AndroidBridge && typeof window.AndroidBridge.scanQrCode === 'function') {
+    window.AndroidBridge.scanQrCode();
+  } else {
+    showToast('Camera QR scanner requires the Android app. You can paste a splitwise:// config link directly in the URL box!');
+  }
+});
+
 safeOn(el.btnCopyCloudConfig, 'click', () => {
   if (state.cloudConfig && state.cloudConfig.url && state.cloudConfig.anonKey) {
-    const shareLink = `splitwise://cloud?sbUrl=${encodeURIComponent(state.cloudConfig.url)}&sbKey=${encodeURIComponent(state.cloudConfig.anonKey)}`;
+    const shareLink = buildCloudShareLink(state.cloudConfig.url, state.cloudConfig.anonKey);
     navigator.clipboard.writeText(shareLink);
     showToast('Cloud Config link copied! Friends can paste it in URL or Join Group.');
   } else {
     showToast('Connect Supabase first before sharing config');
+  }
+});
+
+safeOn(el.btnModalCopyCloudLink, 'click', () => {
+  if (state.cloudConfig && state.cloudConfig.url && state.cloudConfig.anonKey) {
+    const shareLink = buildCloudShareLink(state.cloudConfig.url, state.cloudConfig.anonKey);
+    navigator.clipboard.writeText(shareLink);
+    showToast('Cloud Config link copied!');
   }
 });
 

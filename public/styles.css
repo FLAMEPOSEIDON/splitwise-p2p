@@ -776,6 +776,11 @@ body {
   border-color: var(--primary);
 }
 
+.form-input::placeholder {
+  color: rgba(148, 163, 184, 0.42);
+  font-style: italic;
+}
+
 .checkbox-group {
   display: flex;
   flex-direction: column;
