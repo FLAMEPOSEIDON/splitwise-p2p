@@ -2,6 +2,9 @@ package com.splitwise.p2p;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
@@ -13,6 +16,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.util.Log;
+import android.view.HapticFeedbackConstants;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
@@ -25,6 +29,7 @@ import android.webkit.WebViewClient;
 import android.widget.Toast;
 import android.provider.Settings;
 
+import androidx.core.app.NotificationCompat;
 import androidx.core.content.FileProvider;
 
 import java.net.HttpURLConnection;
@@ -72,9 +77,12 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     private static final String PREF_NAME_CONFIGURED = "nameConfigured";
     private static final int PERMISSION_REQ_CODE = 1001;
     private static final int FILECHOOSER_RESULTCODE = 2001;
+    private static final int BRIDGE_VERSION = 2;
+    private static final String NOTIF_CHANNEL_ID = "settlemint_updates";
 
     private String deviceId;
     private String deviceName;
+    private volatile boolean isAppInForeground = false;
 
     private HlcClock hlcClock;
     private DatabaseHelper dbHelper;
@@ -333,6 +341,9 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
             if (checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) != PackageManager.PERMISSION_GRANTED) {
                 perms.add(Manifest.permission.NEARBY_WIFI_DEVICES);
             }
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                perms.add(Manifest.permission.POST_NOTIFICATIONS);
+            }
         }
 
         // Location is needed for BLE discovery on Android <= 11
@@ -430,6 +441,9 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     @Override
     public void onDataMerged(int count) {
         notifyWebView("DATA_MERGED");
+        if (count > 0 && !isAppInForeground) {
+            showBackgroundSyncNotification("SettleMint Synced", count + " new update(s) received from nearby peer");
+        }
         if (count > 0 && supabaseSyncService != null && supabaseSyncService.isEnabled()) {
             // Bridge offline mesh changes up to Supabase when online
             supabaseSyncService.scheduleSync();
@@ -439,6 +453,42 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     @Override
     public void onCloudDataMerged(int count) {
         notifyWebView("DATA_MERGED");
+        if (count > 0 && !isAppInForeground) {
+            showBackgroundSyncNotification("SettleMint Cloud Update", count + " new update(s) synced");
+        }
+    }
+
+    private void showBackgroundSyncNotification(String title, String body) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                NotificationChannel ch = new NotificationChannel(
+                        NOTIF_CHANNEL_ID,
+                        "SettleMint Updates",
+                        NotificationManager.IMPORTANCE_DEFAULT
+                );
+                nm.createNotificationChannel(ch);
+            }
+            Intent tapIntent = new Intent(this, MainActivity.class);
+            tapIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT
+                    | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+            PendingIntent pi = PendingIntent.getActivity(this, 1, tapIntent, piFlags);
+
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(this, NOTIF_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_launcher)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setAutoCancel(true)
+                    .setContentIntent(pi)
+                    .setPriority(NotificationCompat.PRIORITY_DEFAULT);
+            nm.notify(2001, builder.build());
+        } catch (Exception ignored) {}
     }
 
     @Override
@@ -485,9 +535,20 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     @Override
     protected void onResume() {
         super.onResume();
+        isAppInForeground = true;
         if (multicastLock != null && !multicastLock.isHeld()) {
             try { multicastLock.acquire(); } catch (Exception ignored) {}
         }
+        new Thread(() -> {
+            try {
+                dbHelper.purgeExpiredMessages();
+                int generated = dbHelper.processDueRecurringExpenses(hlcClock, deviceId);
+                if (generated > 0) {
+                    broadcastAllSyncs();
+                    notifyWebView("DATA_MERGED");
+                }
+            } catch (Exception ignored) {}
+        }, "resume-maintenance").start();
         if (syncService != null) syncService.broadcastSync();
         if (nearbySyncService != null) nearbySyncService.broadcastSync();
         if (supabaseSyncService != null) supabaseSyncService.onAppResume();
@@ -497,6 +558,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     @Override
     protected void onPause() {
         super.onPause();
+        isAppInForeground = false;
         if (supabaseSyncService != null) supabaseSyncService.onAppPause();
     }
 
@@ -1185,6 +1247,100 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                     .edit()
                     .putString("mongo_config", json)
                     .apply();
+        }
+
+        @JavascriptInterface
+        public int getBridgeVersion() {
+            return BRIDGE_VERSION;
+        }
+
+        @JavascriptInterface
+        public void triggerHaptic() {
+            runOnUiThread(() -> {
+                if (webView != null) {
+                    webView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public int getChatRetention(String groupId) {
+            return dbHelper.getChatRetentionSeconds(groupId);
+        }
+
+        @JavascriptInterface
+        public String setChatRetention(String groupId, int ttlSeconds) {
+            int purged = dbHelper.setChatRetentionSeconds(groupId, ttlSeconds);
+            if (supabaseSyncService != null && supabaseSyncService.isEnabled() && ttlSeconds > 0) {
+                supabaseSyncService.purgeConversationCloudAsync(groupId, ttlSeconds);
+            }
+            notifyWebView("DATA_MERGED");
+            try {
+                JSONObject res = new JSONObject();
+                res.put("success", true);
+                res.put("ttlSeconds", Math.max(0, ttlSeconds));
+                res.put("purged", purged);
+                return res.toString();
+            } catch (Exception e) {
+                return "{\"success\":true}";
+            }
+        }
+
+        @JavascriptInterface
+        public void clearChatEverywhere(String groupId) {
+            dbHelper.clearChatLocally(groupId);
+            if (supabaseSyncService != null && supabaseSyncService.isEnabled()) {
+                supabaseSyncService.clearChatEverywhereAsync(groupId);
+            }
+            notifyWebView("DATA_MERGED");
+        }
+
+        @JavascriptInterface
+        public String getChatSummaries() {
+            return dbHelper.getChatSummaries().toString();
+        }
+
+        @JavascriptInterface
+        public String setGroupArchived(String groupId, boolean archived) {
+            dbHelper.setGroupArchived(groupId, archived);
+            notifyWebView("DATA_MERGED");
+            return "{\"success\":true,\"archived\":" + archived + "}";
+        }
+
+        @JavascriptInterface
+        public String addRecurringExpense(String groupId, String desc, double amount, String paidBy, String splitJson, String category, String frequency, String firstDueDate) {
+            try {
+                JSONArray splitArr = new JSONArray(splitJson);
+                JSONObject rec = dbHelper.addRecurringExpense(groupId, desc, amount, paidBy, splitArr, category, frequency, firstDueDate);
+                return rec.toString();
+            } catch (Exception e) {
+                return "{\"error\":\"" + e.getMessage() + "\"}";
+            }
+        }
+
+        @JavascriptInterface
+        public String listRecurringExpenses(String groupId) {
+            return dbHelper.listRecurringExpenses(groupId).toString();
+        }
+
+        @JavascriptInterface
+        public void deleteRecurringExpense(String recId) {
+            dbHelper.deleteRecurringExpense(recId);
+        }
+
+        @JavascriptInterface
+        public String exportFullBackup() {
+            return dbHelper.exportFullBackupJson(deviceId).toString();
+        }
+
+        @JavascriptInterface
+        public String importFullBackup(String rawJson) {
+            JSONObject res = dbHelper.importFullBackupJson(hlcClock, rawJson);
+            if (res.optBoolean("success", false)) {
+                broadcastAllSyncs();
+                notifyWebView("DATA_MERGED");
+            }
+            return res.toString();
         }
 
         @JavascriptInterface

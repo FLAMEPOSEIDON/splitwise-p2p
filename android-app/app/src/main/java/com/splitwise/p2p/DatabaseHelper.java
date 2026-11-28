@@ -96,6 +96,24 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                     "name TEXT NOT NULL, " +
                     "is_online INTEGER NOT NULL DEFAULT 0, " +
                     "last_seen_at TEXT NOT NULL);");
+            db.execSQL("CREATE TABLE IF NOT EXISTS chat_retention (" +
+                    "group_id TEXT PRIMARY KEY, " +
+                    "ttl_seconds INTEGER NOT NULL DEFAULT 0, " +
+                    "updated_at TEXT NOT NULL);");
+            db.execSQL("CREATE TABLE IF NOT EXISTS group_archives (" +
+                    "group_id TEXT PRIMARY KEY, " +
+                    "archived_at TEXT NOT NULL);");
+            db.execSQL("CREATE TABLE IF NOT EXISTS recurring_expenses (" +
+                    "id TEXT PRIMARY KEY, " +
+                    "group_id TEXT NOT NULL, " +
+                    "description TEXT NOT NULL, " +
+                    "amount REAL NOT NULL, " +
+                    "paid_by TEXT NOT NULL, " +
+                    "split_between TEXT NOT NULL, " +
+                    "category TEXT NOT NULL, " +
+                    "frequency TEXT NOT NULL, " +
+                    "next_due_date TEXT NOT NULL, " +
+                    "created_at TEXT NOT NULL);");
         } catch (Exception ignored) {}
     }
 
@@ -581,13 +599,43 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         db.delete("activity_log", "group_id = ?", new String[]{groupId});
         try { db.delete("messages", "group_id = ?", new String[]{groupId}); } catch (Exception ignored) {}
         try { db.delete("group_invites", "group_id = ?", new String[]{groupId}); } catch (Exception ignored) {}
+        try { db.delete("chat_clear_state", "group_id = ?", new String[]{groupId}); } catch (Exception ignored) {}
+        try { db.delete("chat_retention", "group_id = ?", new String[]{groupId}); } catch (Exception ignored) {}
+        try { db.delete("group_archives", "group_id = ?", new String[]{groupId}); } catch (Exception ignored) {}
+        try { db.delete("recurring_expenses", "group_id = ?", new String[]{groupId}); } catch (Exception ignored) {}
         db.delete("groups", "id = ?", new String[]{groupId});
         logActivity("", "GROUP_DELETED", "🗑️", "Group deleted", "\"" + groupName + "\" and all its data were deleted", null, 0, nowIso(), todayDate());
+    }
+
+    public Set<String> getArchivedGroupIds(SQLiteDatabase db) {
+        ensureChatAndInviteTables(db);
+        Set<String> archived = new HashSet<>();
+        try (Cursor c = db.rawQuery("SELECT group_id FROM group_archives", null)) {
+            while (c.moveToNext()) {
+                archived.add(c.getString(0));
+            }
+        } catch (Exception ignored) {}
+        return archived;
+    }
+
+    public void setGroupArchived(String groupId, boolean archived) {
+        if (groupId == null || groupId.trim().isEmpty()) return;
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        if (archived) {
+            ContentValues cv = new ContentValues();
+            cv.put("group_id", groupId);
+            cv.put("archived_at", nowIso());
+            db.insertWithOnConflict("group_archives", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        } else {
+            db.delete("group_archives", "group_id = ?", new String[]{groupId});
+        }
     }
 
     public JSONArray listGroups(String myDeviceId) {
         SQLiteDatabase db = getReadableDatabase();
         ensureGroupColumns(db);
+        Set<String> archivedIds = getArchivedGroupIds(db);
         JSONArray arr = new JSONArray();
         Cursor c = db.rawQuery("SELECT * FROM groups ORDER BY created_at DESC", null);
         try {
@@ -598,6 +646,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                 g.put("name", c.getString(c.getColumnIndexOrThrow("name")));
                 g.put("created_by", c.getString(c.getColumnIndexOrThrow("created_by")));
                 g.put("created_at", c.getString(c.getColumnIndexOrThrow("created_at")));
+                g.put("archived", archivedIds.contains(gid));
                 int idxHlc = c.getColumnIndex("updated_hlc");
                 if (idxHlc >= 0) {
                     g.put("updated_hlc", c.getString(idxHlc));
@@ -1605,9 +1654,114 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         return ids;
     }
 
-    public JSONArray listMessages(String groupId) {
+    public String isoMinusSeconds(int ttlSeconds) {
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+        sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
+        return sdf.format(new Date(System.currentTimeMillis() - (ttlSeconds * 1000L)));
+    }
+
+    public int getChatRetentionSeconds(String groupId) {
+        if (groupId == null || groupId.isEmpty()) return 0;
         SQLiteDatabase db = getReadableDatabase();
         ensureChatAndInviteTables(db);
+        try (Cursor c = db.rawQuery("SELECT ttl_seconds FROM chat_retention WHERE group_id = ?", new String[]{groupId})) {
+            if (c.moveToFirst()) {
+                return Math.max(0, c.getInt(0));
+            }
+        } catch (Exception ignored) {}
+        return 0;
+    }
+
+    public Map<String, Integer> getAllChatRetentions() {
+        Map<String, Integer> map = new LinkedHashMap<>();
+        SQLiteDatabase db = getReadableDatabase();
+        ensureChatAndInviteTables(db);
+        try (Cursor c = db.rawQuery("SELECT group_id, ttl_seconds FROM chat_retention WHERE ttl_seconds > 0", null)) {
+            while (c.moveToNext()) {
+                String gid = c.getString(0);
+                int ttl = c.getInt(1);
+                if (gid != null && !gid.isEmpty() && ttl > 0) {
+                    map.put(gid, ttl);
+                }
+            }
+        } catch (Exception ignored) {}
+        return map;
+    }
+
+    public int setChatRetentionSeconds(String groupId, int ttlSeconds) {
+        if (groupId == null || groupId.isEmpty()) return 0;
+        int cleanTtl = Math.max(0, ttlSeconds);
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        if (cleanTtl == 0) {
+            db.delete("chat_retention", "group_id = ?", new String[]{groupId});
+            return 0;
+        }
+        ContentValues cv = new ContentValues();
+        cv.put("group_id", groupId);
+        cv.put("ttl_seconds", cleanTtl);
+        cv.put("updated_at", nowIso());
+        db.insertWithOnConflict("chat_retention", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        String cutoff = isoMinusSeconds(cleanTtl);
+        return db.delete("messages", "group_id = ? AND timestamp < ?", new String[]{groupId, cutoff});
+    }
+
+    public int purgeExpiredMessages() {
+        Map<String, Integer> retentions = getAllChatRetentions();
+        if (retentions.isEmpty()) return 0;
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        int deleted = 0;
+        for (Map.Entry<String, Integer> entry : retentions.entrySet()) {
+            String cutoff = isoMinusSeconds(entry.getValue());
+            deleted += db.delete("messages", "group_id = ? AND timestamp < ?", new String[]{entry.getKey(), cutoff});
+        }
+        return deleted;
+    }
+
+    public JSONObject getChatSummaries() {
+        JSONObject out = new JSONObject();
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        purgeExpiredMessages();
+
+        Map<String, String> clearedMap = new HashMap<>();
+        try (Cursor cc = db.rawQuery("SELECT group_id, cleared_at FROM chat_clear_state", null)) {
+            while (cc.moveToNext()) {
+                clearedMap.put(cc.getString(0), cc.getString(1));
+            }
+        } catch (Exception ignored) {}
+
+        try (Cursor c = db.rawQuery("SELECT group_id, timestamp, sender_device_id FROM messages ORDER BY timestamp ASC", null)) {
+            while (c.moveToNext()) {
+                String gid = c.getString(0);
+                String ts = c.getString(1);
+                String sender = c.getString(2);
+                String clearedAt = clearedMap.get(gid);
+                if (clearedAt != null && ts.compareTo(clearedAt) <= 0) continue;
+
+                JSONObject summary = out.optJSONObject(gid);
+                if (summary == null) {
+                    summary = new JSONObject();
+                    summary.put("count", 0);
+                    out.put(gid, summary);
+                }
+                summary.put("count", summary.getInt("count") + 1);
+                summary.put("lastTimestamp", ts);
+                summary.put("lastSenderId", sender);
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    public JSONArray listMessages(String groupId) {
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        int ttl = getChatRetentionSeconds(groupId);
+        if (ttl > 0) {
+            String cutoff = isoMinusSeconds(ttl);
+            db.delete("messages", "group_id = ? AND timestamp < ?", new String[]{groupId, cutoff});
+        }
         JSONArray arr = new JSONArray();
         String clearedAt = getChatClearedAt(db, groupId);
         String sql = (clearedAt != null)
@@ -1639,6 +1793,8 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         SQLiteDatabase db = getWritableDatabase();
         ensureChatAndInviteTables(db);
         String clearedAt = getChatClearedAt(db, groupId);
+        int ttl = getChatRetentionSeconds(groupId);
+        String retentionCutoff = (ttl > 0) ? isoMinusSeconds(ttl) : null;
         int merged = 0;
         db.beginTransaction();
         try {
@@ -1652,6 +1808,9 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                     clock.update(hlc);
 
                     if (clearedAt != null && ts.compareTo(clearedAt) <= 0) {
+                        continue;
+                    }
+                    if (retentionCutoff != null && ts.compareTo(retentionCutoff) < 0) {
                         continue;
                     }
 
@@ -1777,5 +1936,290 @@ public class DatabaseHelper extends SQLiteOpenHelper {
             c.close();
         }
         return arr;
+    }
+
+    // --- Recurring Bills ---
+
+    public JSONObject addRecurringExpense(String groupId, String desc, double amount, String paidBy, JSONArray splitBetween, String category, String frequency, String firstDueDate) {
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        String id = "rec_" + UUID.randomUUID().toString();
+        String freq = "WEEKLY".equalsIgnoreCase(frequency) ? "WEEKLY" : "MONTHLY";
+        String due = (firstDueDate != null && !firstDueDate.trim().isEmpty()) ? firstDueDate.trim() : todayDate();
+        String cat = (category != null && !category.trim().isEmpty()) ? category.trim() : "General";
+
+        ContentValues cv = new ContentValues();
+        cv.put("id", id);
+        cv.put("group_id", groupId);
+        cv.put("description", desc);
+        cv.put("amount", amount);
+        cv.put("paid_by", paidBy);
+        cv.put("split_between", splitBetween.toString());
+        cv.put("category", cat);
+        cv.put("frequency", freq);
+        cv.put("next_due_date", computeNextDueDate(due, freq));
+        cv.put("created_at", nowIso());
+        db.insertWithOnConflict("recurring_expenses", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+
+        JSONObject obj = new JSONObject();
+        try {
+            obj.put("id", id);
+            obj.put("group_id", groupId);
+            obj.put("description", desc);
+            obj.put("amount", amount);
+            obj.put("frequency", freq);
+            obj.put("next_due_date", cv.getAsString("next_due_date"));
+        } catch (Exception ignored) {}
+        return obj;
+    }
+
+    public JSONArray listRecurringExpenses(String groupId) {
+        SQLiteDatabase db = getReadableDatabase();
+        ensureChatAndInviteTables(db);
+        JSONArray arr = new JSONArray();
+        try (Cursor c = db.rawQuery("SELECT * FROM recurring_expenses WHERE group_id = ? ORDER BY next_due_date ASC", new String[]{groupId})) {
+            while (c.moveToNext()) {
+                JSONObject obj = new JSONObject();
+                obj.put("id", c.getString(c.getColumnIndexOrThrow("id")));
+                obj.put("group_id", c.getString(c.getColumnIndexOrThrow("group_id")));
+                obj.put("description", c.getString(c.getColumnIndexOrThrow("description")));
+                obj.put("amount", c.getDouble(c.getColumnIndexOrThrow("amount")));
+                obj.put("paid_by", c.getString(c.getColumnIndexOrThrow("paid_by")));
+                obj.put("split_between", new JSONArray(c.getString(c.getColumnIndexOrThrow("split_between"))));
+                obj.put("category", c.getString(c.getColumnIndexOrThrow("category")));
+                obj.put("frequency", c.getString(c.getColumnIndexOrThrow("frequency")));
+                obj.put("next_due_date", c.getString(c.getColumnIndexOrThrow("next_due_date")));
+                arr.put(obj);
+            }
+        } catch (Exception ignored) {}
+        return arr;
+    }
+
+    public void deleteRecurringExpense(String recId) {
+        if (recId == null || recId.trim().isEmpty()) return;
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        db.delete("recurring_expenses", "id = ?", new String[]{recId});
+    }
+
+    public int processDueRecurringExpenses(HlcClock clock, String myDeviceId) {
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        String today = todayDate();
+        int generated = 0;
+        try (Cursor c = db.rawQuery("SELECT * FROM recurring_expenses WHERE next_due_date <= ?", new String[]{today})) {
+            while (c.moveToNext()) {
+                try {
+                    String recId = c.getString(c.getColumnIndexOrThrow("id"));
+                    String gid = c.getString(c.getColumnIndexOrThrow("group_id"));
+                    String desc = c.getString(c.getColumnIndexOrThrow("description"));
+                    double amt = c.getDouble(c.getColumnIndexOrThrow("amount"));
+                    String paidBy = c.getString(c.getColumnIndexOrThrow("paid_by"));
+                    JSONArray split = new JSONArray(c.getString(c.getColumnIndexOrThrow("split_between")));
+                    String cat = c.getString(c.getColumnIndexOrThrow("category"));
+                    String freq = c.getString(c.getColumnIndexOrThrow("frequency"));
+                    String dueDate = c.getString(c.getColumnIndexOrThrow("next_due_date"));
+
+                    addExpense(clock, gid, desc, amt, paidBy, split, cat, dueDate, myDeviceId);
+                    generated++;
+
+                    String nextDue = computeNextDueDate(dueDate, freq);
+                    // Catch up if device was offline for multiple periods, capped to avoid infinite loops
+                    int guard = 0;
+                    while (nextDue.compareTo(today) <= 0 && guard < 12) {
+                        nextDue = computeNextDueDate(nextDue, freq);
+                        guard++;
+                    }
+                    ContentValues cv = new ContentValues();
+                    cv.put("next_due_date", nextDue);
+                    db.update("recurring_expenses", cv, "id = ?", new String[]{recId});
+                } catch (Exception ignored) {}
+            }
+        } catch (Exception ignored) {}
+        return generated;
+    }
+
+    private String computeNextDueDate(String ymd, String freq) {
+        try {
+            SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+            Date parsed = sdf.parse(ymd);
+            Calendar cal = Calendar.getInstance();
+            cal.setTime(parsed != null ? parsed : new Date());
+            if ("WEEKLY".equalsIgnoreCase(freq)) {
+                cal.add(Calendar.DAY_OF_MONTH, 7);
+            } else {
+                cal.add(Calendar.MONTH, 1);
+            }
+            return sdf.format(cal.getTime());
+        } catch (Exception e) {
+            return todayDate();
+        }
+    }
+
+    // --- Full Local Backup & Restore JSON ---
+
+    public JSONObject exportFullBackupJson(String myDeviceId) {
+        SQLiteDatabase db = getReadableDatabase();
+        ensureChatAndInviteTables(db);
+        JSONObject backup = new JSONObject();
+        try {
+            backup.put("app", "SettleMint");
+            backup.put("version", 2);
+            backup.put("exported_at", nowIso());
+            backup.put("device_id", myDeviceId);
+
+            JSONArray groupsArr = new JSONArray();
+            try (Cursor gc = db.rawQuery("SELECT id, name, created_by, created_at, updated_hlc FROM groups", null)) {
+                while (gc.moveToNext()) {
+                    JSONObject g = new JSONObject();
+                    g.put("id", gc.getString(0));
+                    g.put("name", gc.getString(1));
+                    g.put("created_by", gc.getString(2));
+                    g.put("created_at", gc.getString(3));
+                    g.put("updated_hlc", gc.isNull(4) ? "" : gc.getString(4));
+                    groupsArr.put(g);
+                }
+            }
+            backup.put("groups", groupsArr);
+
+            JSONArray membersArr = new JSONArray();
+            try (Cursor mc = db.rawQuery("SELECT id, group_id, name, device_id, joined_at FROM members", null)) {
+                while (mc.moveToNext()) {
+                    JSONObject m = new JSONObject();
+                    m.put("id", mc.getString(0));
+                    m.put("group_id", mc.getString(1));
+                    m.put("name", mc.getString(2));
+                    m.put("device_id", mc.getString(3));
+                    m.put("joined_at", mc.getString(4));
+                    membersArr.put(m);
+                }
+            }
+            backup.put("members", membersArr);
+
+            JSONArray expensesArr = new JSONArray();
+            try (Cursor ec = db.rawQuery("SELECT id, group_id, description, amount, paid_by, split_between, category, date, created_by_device, hlc, deleted, updated_hlc FROM expenses", null)) {
+                while (ec.moveToNext()) {
+                    JSONObject e = new JSONObject();
+                    e.put("id", ec.getString(0));
+                    e.put("group_id", ec.getString(1));
+                    e.put("description", ec.getString(2));
+                    e.put("amount", ec.getDouble(3));
+                    e.put("paid_by", ec.getString(4));
+                    e.put("split_between", ec.getString(5));
+                    e.put("category", ec.getString(6));
+                    e.put("date", ec.getString(7));
+                    e.put("created_by_device", ec.getString(8));
+                    e.put("hlc", ec.getString(9));
+                    e.put("deleted", ec.getInt(10) == 1);
+                    e.put("updated_hlc", ec.isNull(11) ? ec.getString(9) : ec.getString(11));
+                    expensesArr.put(e);
+                }
+            }
+            backup.put("expenses", expensesArr);
+
+            JSONArray msgsArr = new JSONArray();
+            try (Cursor msgc = db.rawQuery("SELECT id, group_id, sender_device_id, sender_name, text, timestamp, hlc FROM messages", null)) {
+                while (msgc.moveToNext()) {
+                    JSONObject m = new JSONObject();
+                    m.put("id", msgc.getString(0));
+                    m.put("group_id", msgc.getString(1));
+                    m.put("sender_device_id", msgc.getString(2));
+                    m.put("sender_name", msgc.getString(3));
+                    m.put("text", msgc.getString(4));
+                    m.put("timestamp", msgc.getString(5));
+                    m.put("hlc", msgc.getString(6));
+                    msgsArr.put(m);
+                }
+            }
+            backup.put("messages", msgsArr);
+
+            JSONObject retentionObj = new JSONObject();
+            for (Map.Entry<String, Integer> entry : getAllChatRetentions().entrySet()) {
+                retentionObj.put(entry.getKey(), entry.getValue());
+            }
+            backup.put("chat_retention", retentionObj);
+
+            JSONArray archivedArr = new JSONArray();
+            for (String agid : getArchivedGroupIds(db)) {
+                archivedArr.put(agid);
+            }
+            backup.put("archived_groups", archivedArr);
+        } catch (Exception ignored) {}
+        return backup;
+    }
+
+    public JSONObject importFullBackupJson(HlcClock clock, String rawJson) {
+        JSONObject res = new JSONObject();
+        int groupsImported = 0;
+        int expensesMerged = 0;
+        int messagesMerged = 0;
+        try {
+            JSONObject backup = new JSONObject(rawJson);
+            JSONArray groupsArr = backup.optJSONArray("groups");
+            if (groupsArr != null) {
+                for (int i = 0; i < groupsArr.length(); i++) {
+                    JSONObject g = groupsArr.getJSONObject(i);
+                    upsertGroupInfo(g.getString("id"), g.getString("name"), g.optString("created_by", ""), g.optString("created_at", nowIso()), g.optString("updated_hlc", ""));
+                    groupsImported++;
+                }
+            }
+            JSONArray membersArr = backup.optJSONArray("members");
+            if (membersArr != null) {
+                for (int i = 0; i < membersArr.length(); i++) {
+                    JSONObject m = membersArr.getJSONObject(i);
+                    upsertMember(m.getString("id"), m.getString("group_id"), m.getString("name"), m.getString("device_id"), m.optString("joined_at", nowIso()));
+                }
+            }
+            JSONArray expensesArr = backup.optJSONArray("expenses");
+            if (expensesArr != null) {
+                Map<String, JSONArray> byG = new HashMap<>();
+                for (int i = 0; i < expensesArr.length(); i++) {
+                    JSONObject e = expensesArr.getJSONObject(i);
+                    String gid = e.getString("group_id");
+                    if (!byG.containsKey(gid)) byG.put(gid, new JSONArray());
+                    byG.get(gid).put(e);
+                }
+                for (Map.Entry<String, JSONArray> en : byG.entrySet()) {
+                    expensesMerged += mergeExpensesBatch(clock, en.getKey(), en.getValue());
+                }
+            }
+            JSONObject retObj = backup.optJSONObject("chat_retention");
+            if (retObj != null) {
+                Iterator<String> keys = retObj.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    setChatRetentionSeconds(k, retObj.optInt(k, 0));
+                }
+            }
+            JSONArray msgsArr = backup.optJSONArray("messages");
+            if (msgsArr != null) {
+                Map<String, JSONArray> byG = new HashMap<>();
+                for (int i = 0; i < msgsArr.length(); i++) {
+                    JSONObject m = msgsArr.getJSONObject(i);
+                    String gid = m.getString("group_id");
+                    if (!byG.containsKey(gid)) byG.put(gid, new JSONArray());
+                    byG.get(gid).put(m);
+                }
+                for (Map.Entry<String, JSONArray> en : byG.entrySet()) {
+                    messagesMerged += mergeMessagesBatch(clock, en.getKey(), en.getValue());
+                }
+            }
+            JSONArray archArr = backup.optJSONArray("archived_groups");
+            if (archArr != null) {
+                for (int i = 0; i < archArr.length(); i++) {
+                    setGroupArchived(archArr.optString(i, ""), true);
+                }
+            }
+            res.put("success", true);
+            res.put("groups", groupsImported);
+            res.put("expenses", expensesMerged);
+            res.put("messages", messagesMerged);
+        } catch (Exception e) {
+            try {
+                res.put("success", false);
+                res.put("error", e.getMessage() != null ? e.getMessage() : "Invalid backup JSON");
+            } catch (Exception ignored) {}
+        }
+        return res;
     }
 }

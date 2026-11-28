@@ -94,6 +94,11 @@
         </div>
       </div>
 
+      <div class="home-filter-row" id="home-archive-tabs" style="display: none;">
+        <button type="button" class="filter-chip active" id="btn-filter-groups-active" onclick="setHomeGroupFilter('ACTIVE')">Active</button>
+        <button type="button" class="filter-chip" id="btn-filter-groups-archived" onclick="setHomeGroupFilter('ARCHIVED')">📦 Archived (<span id="archived-group-count">0</span>)</button>
+      </div>
+
       <!-- Groups List Container -->
       <div class="group-list" id="group-list-container">
         <div class="empty-state">
@@ -141,14 +146,17 @@
           </div>
         </div>
         <div class="chat-header-actions">
+          <button class="btn btn-secondary btn-sm chat-timer-btn" id="btn-chat-auto-delete" onclick="openChatRetentionModal()" style="display: none;" title="Disappearing Messages Timer">
+            ⏱️ <span id="main-chat-timer-label">Off</span>
+          </button>
           <button class="btn btn-secondary btn-sm" id="btn-chat-view-group-ledger" style="display: none;" title="Open Group Ledger">
             📊 Ledger
           </button>
-          <button class="btn btn-secondary btn-sm" id="btn-chat-clear-messages" onclick="handleClearCurrentChat()" title="Clear Chat for this device only" style="display: none; color: var(--danger); border-color: rgba(239, 68, 68, 0.4);">
+          <button class="btn btn-secondary btn-sm" id="btn-chat-clear-messages" onclick="handleClearCurrentChat()" title="Clear Chat" style="display: none; color: var(--danger); border-color: rgba(239, 68, 68, 0.4);">
             🗑️ Clear
           </button>
-          <button class="btn btn-secondary btn-sm" id="btn-chat-scan-nearby" onclick="switchView('view-network')" title="Scan Nearby Friends">
-            📡 Scan
+          <button class="btn btn-secondary btn-sm" id="btn-chat-scan-nearby" onclick="switchView('view-network')" title="Live Peers">
+            📡 Peers
           </button>
         </div>
       </div>
@@ -184,6 +192,7 @@
             💬 Select a conversation above to start chatting! Messages sync peer-to-peer offline.
           </div>
         </div>
+        <button type="button" class="btn-chat-scroll-bottom" id="btn-main-chat-latest" onclick="scrollChatToBottom('main-chat-messages')">↓ Latest</button>
         <form class="chat-input-bar" id="form-main-chat-send">
           <input type="text" class="chat-input" id="input-main-chat-text" placeholder="Type a message..." required autocomplete="off">
           <button type="submit" class="btn-chat-send" id="btn-main-chat-send" title="Send message">
@@ -275,6 +284,9 @@
 
         <h3 style="font-size: 1rem; margin: 20px 0 12px; color: var(--text-muted);">Individual Balances (₹)</h3>
         <div id="balances-list-container"></div>
+
+        <div id="category-breakdown-container"></div>
+        <div id="recurring-expenses-container" style="margin-top: 18px;"></div>
       </div>
 
       <!-- Tab Content: Members & QR -->
@@ -298,7 +310,7 @@
             <span style="font-size: 0.75rem; color: var(--primary);">Instant Invite</span>
           </div>
           <p style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 12px;">
-            Send an instant group invite to discovered nearby phones with Splitwise P2P.
+            Send an instant group invite to discovered nearby phones with SettleMint.
           </p>
           <div id="group-nearby-invite-list"></div>
         </div>
@@ -306,7 +318,10 @@
 
       <!-- Tab Content: Chat -->
       <div id="tab-content-chat" style="display: none;">
-        <div class="chat-tab-header-actions" style="display: flex; justify-content: flex-end; padding: 4px 8px; margin-bottom: 6px;">
+        <div class="chat-tab-header-actions" style="display: flex; justify-content: flex-end; gap: 8px; padding: 4px 8px; margin-bottom: 6px;">
+          <button class="btn btn-secondary btn-sm chat-timer-btn" id="btn-group-chat-auto-delete" onclick="openChatRetentionModal()" style="font-size: 0.75rem; padding: 3px 10px;">
+            ⏱️ <span id="group-chat-timer-label">Off</span>
+          </button>
           <button class="btn btn-secondary btn-sm" onclick="handleClearCurrentChat()" style="font-size: 0.75rem; color: var(--danger); border-color: rgba(239, 68, 68, 0.35); padding: 3px 10px;">
             🗑️ Clear Chat
           </button>
@@ -317,6 +332,7 @@
               💬 Start chatting with members of this group! Messages sync peer-to-peer offline.
             </div>
           </div>
+          <button type="button" class="btn-chat-scroll-bottom" id="btn-group-chat-latest" onclick="scrollChatToBottom('chat-messages-container')">↓ Latest</button>
           <form class="chat-input-bar" id="form-chat-send">
             <input type="text" class="chat-input" id="input-chat-text" placeholder="Type a message to group..." required autocomplete="off">
             <button type="submit" class="btn-chat-send" id="btn-chat-send" title="Send message">
@@ -577,6 +593,19 @@
             </button>
           </div>
         </div>
+
+        <!-- Local JSON Backup & Restore Card -->
+        <div class="group-header-card" style="margin-top: 14px;">
+          <h3 style="font-size: 1rem; margin-bottom: 6px;">💾 Backup &amp; Restore</h3>
+          <p style="font-size: 0.82rem; color: var(--text-muted); line-height: 1.45; margin-bottom: 12px;">
+            Export all groups, balances, chats, and settings into one <code>.json</code> file or restore cleanly on another phone.
+          </p>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-export-full-backup" style="flex: 1;">📤 Export Backup</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-import-full-backup" style="flex: 1;" onclick="document.getElementById('backup-file-input').click()">📥 Restore JSON</button>
+            <input type="file" id="backup-file-input" accept=".json,application/json" style="display: none;">
+          </div>
+        </div>
       </div>
     </div>
 
@@ -712,8 +741,10 @@
         <div class="form-group" id="group-split-method">
           <label class="form-label">Split Method</label>
           <div class="split-mode-toggle">
-            <div class="split-mode-btn active" id="btn-split-equal">Split Equally</div>
-            <div class="split-mode-btn" id="btn-split-custom">Exact Shares (₹)</div>
+            <div class="split-mode-btn active" id="btn-split-equal">Equal</div>
+            <div class="split-mode-btn" id="btn-split-custom">Exact (₹)</div>
+            <div class="split-mode-btn" id="btn-split-percent">Percent (%)</div>
+            <div class="split-mode-btn" id="btn-split-shares">Shares (x)</div>
           </div>
           <div class="checkbox-group" id="exp-split-checkboxes"></div>
           <div id="exp-custom-split-container" style="display: none; margin-top: 8px;">
@@ -732,11 +763,20 @@
               </div>
             </div>
             <div class="split-math-actions">
-              <button type="button" class="btn-xs" id="btn-auto-split-remaining">⚡ Split remaining evenly</button>
+              <button type="button" class="btn-xs" id="btn-auto-split-remaining">⚡ Balance remaining</button>
               <button type="button" class="btn-xs" id="btn-reset-equal-shares">🔄 Reset equal</button>
             </div>
             <div id="exp-custom-split-inputs"></div>
           </div>
+        </div>
+
+        <div class="form-group" id="exp-recurring-wrap" style="margin-bottom: 14px;">
+          <label class="form-label">Repeat Schedule (Optional)</label>
+          <select class="form-select" id="exp-recurring-frequency">
+            <option value="">One-time (No repeat)</option>
+            <option value="WEEKLY">🔁 Repeat Weekly</option>
+            <option value="MONTHLY">📅 Repeat Monthly</option>
+          </select>
         </div>
 
         <button type="submit" class="btn btn-primary btn-block" id="btn-submit-expense">Save Expense</button>
@@ -1064,6 +1104,14 @@
           </div>
         </button>
 
+        <button type="button" class="sheet-action-item" id="btn-sheet-archive">
+          <span class="sheet-action-icon">📦</span>
+          <div class="sheet-action-text">
+            <div class="sheet-action-label" id="btn-sheet-archive-label">Archive Group</div>
+            <div class="sheet-action-sub">Hide from active list without losing history</div>
+          </div>
+        </button>
+
         <button type="button" class="sheet-action-item danger" id="btn-sheet-delete">
           <span class="sheet-action-icon">🗑️</span>
           <div class="sheet-action-text">
@@ -1135,6 +1183,32 @@
         <button type="button" class="btn btn-secondary btn-block" id="btn-info-modal-copy-id">📋 Copy ID</button>
         <button type="button" class="btn btn-secondary btn-block" id="btn-info-modal-rename" onclick="openRenameGroupModal(currentActionGroupId || state.activeGroupId)" style="color: var(--primary);">✏️ Rename</button>
         <button type="button" class="btn btn-primary btn-block" data-close="modal-group-info">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Chat Auto-Delete Timer & Clear Options -->
+  <div class="modal-overlay" id="modal-chat-retention">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3 class="modal-title">⏱️ Auto-Delete Chat History</h3>
+        <button class="btn-close" data-close="modal-chat-retention">&times;</button>
+      </div>
+      <p style="font-size: 0.84rem; color: var(--text-muted); line-height: 1.5; margin-bottom: 14px;">
+        Automatically purge messages older than your chosen timer on <strong>both this device and Supabase Cloud</strong>.
+      </p>
+      <div id="retention-options-list">
+        <button type="button" class="retention-option-btn" data-ttl="0" onclick="applyChatRetention(0)"><span>♾️ Off (Keep Forever)</span><span class="retention-check"></span></button>
+        <button type="button" class="retention-option-btn" data-ttl="3600" onclick="applyChatRetention(3600)"><span>⚡ 1 Hour</span><span class="retention-check"></span></button>
+        <button type="button" class="retention-option-btn" data-ttl="86400" onclick="applyChatRetention(86400)"><span>☀️ 24 Hours</span><span class="retention-check"></span></button>
+        <button type="button" class="retention-option-btn" data-ttl="604800" onclick="applyChatRetention(604800)"><span>📆 7 Days</span><span class="retention-check"></span></button>
+        <button type="button" class="retention-option-btn" data-ttl="2592000" onclick="applyChatRetention(2592000)"><span>🗓️ 30 Days</span><span class="retention-check"></span></button>
+      </div>
+      <div style="border-top: 1px solid var(--border); margin-top: 12px; padding-top: 12px; display: flex; flex-direction: column; gap: 8px;">
+        <button type="button" class="btn btn-secondary btn-block" id="btn-clear-chat-everywhere" onclick="confirmClearChatEverywhere()" style="color: var(--rose); border-color: rgba(244, 63, 94, 0.35);">
+          ☁️ Clear All Messages Now (Device + Cloud)
+        </button>
+        <button type="button" class="btn btn-secondary btn-block" data-close="modal-chat-retention">Close</button>
       </div>
     </div>
   </div>

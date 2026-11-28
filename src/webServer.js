@@ -111,6 +111,8 @@ class WebServer {
 
   start() {
     this.tlsConfig = ensureCertificates();
+    try { expenses.purgeExpiredMessages(); } catch (_) {}
+    try { expenses.processDueRecurringExpenses(this.hlcClock, this.deviceId); } catch (_) {}
 
     // 1. Create HTTPS Server (Primary interface for PWA)
     this.httpsServer = https.createServer(
@@ -616,6 +618,120 @@ class WebServer {
       expenses.clearChatLocally(convId);
       this.broadcastUpdate('CHAT_CLEARED', { groupId: convId });
       sendJson(200, { success: true });
+      return;
+    }
+
+    // POST /api/groups/:id/messages/clear-everywhere
+    const clearEverywhereMatch = pathname.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/messages\/clear-everywhere$/);
+    if (clearEverywhereMatch && req.method === 'POST') {
+      const convId = clearEverywhereMatch[1];
+      expenses.clearChatLocally(convId);
+      if (this.supabaseSync && this.supabaseSync.isEnabled()) {
+        this.supabaseSync.clearChatEverywhere(convId).catch(() => {});
+      }
+      this.broadcastUpdate('CHAT_CLEARED', { groupId: convId });
+      sendJson(200, { success: true });
+      return;
+    }
+
+    // GET / POST /api/groups/:id/messages/retention
+    const retentionMatch = pathname.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/messages\/retention$/);
+    if (retentionMatch && req.method === 'GET') {
+      sendJson(200, { ttlSeconds: expenses.getChatRetention(retentionMatch[1]) });
+      return;
+    }
+    if (retentionMatch && req.method === 'POST') {
+      const convId = retentionMatch[1];
+      parseBody((err, body) => {
+        if (err) {
+          sendJson(400, { error: 'Invalid JSON' });
+          return;
+        }
+        const ttlSeconds = Math.max(0, parseInt(body.ttlSeconds, 10) || 0);
+        const purged = expenses.setChatRetention(convId, ttlSeconds);
+        if (ttlSeconds > 0 && this.supabaseSync && this.supabaseSync.isEnabled()) {
+          this.supabaseSync.purgeConversationCloud(convId, ttlSeconds).catch(() => {});
+        }
+        this.broadcastUpdate('DATA_MERGED', { groupId: convId });
+        sendJson(200, { success: true, ttlSeconds, purged });
+      });
+      return;
+    }
+
+    // GET /api/chats/summaries
+    if (pathname === '/api/chats/summaries' && req.method === 'GET') {
+      sendJson(200, expenses.getChatSummaries());
+      return;
+    }
+
+    // POST /api/groups/:id/archive
+    const archiveMatch = pathname.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/archive$/);
+    if (archiveMatch && req.method === 'POST') {
+      const gid = archiveMatch[1];
+      parseBody((err, body) => {
+        const archived = Boolean(body && body.archived);
+        expenses.setGroupArchived(gid, archived);
+        this.broadcastUpdate('DATA_MERGED', { groupId: gid });
+        sendJson(200, { success: true, archived });
+      });
+      return;
+    }
+
+    // GET / POST /api/groups/:id/recurring
+    const recGroupMatch = pathname.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/recurring$/);
+    if (recGroupMatch && req.method === 'GET') {
+      sendJson(200, expenses.listRecurringExpenses(recGroupMatch[1]));
+      return;
+    }
+    if (recGroupMatch && req.method === 'POST') {
+      const gid = recGroupMatch[1];
+      parseBody((err, body) => {
+        if (err || !body.description || !body.amount) {
+          sendJson(400, { error: 'description and amount required' });
+          return;
+        }
+        const rec = expenses.addRecurringExpense({
+          groupId: gid,
+          description: body.description,
+          amount: body.amount,
+          paidBy: body.paidBy,
+          splitBetween: body.splitBetween || [],
+          category: body.category || 'General',
+          frequency: body.frequency || 'MONTHLY',
+          firstDueDate: body.firstDueDate,
+        });
+        sendJson(201, rec);
+      });
+      return;
+    }
+
+    // DELETE /api/recurring/:id
+    const recDelMatch = pathname.match(/^\/api\/recurring\/([a-zA-Z0-9_-]+)$/);
+    if (recDelMatch && req.method === 'DELETE') {
+      expenses.deleteRecurringExpense(recDelMatch[1]);
+      sendJson(200, { success: true });
+      return;
+    }
+
+    // GET / POST /api/backup
+    if (pathname === '/api/backup' && req.method === 'GET') {
+      sendJson(200, expenses.exportFullBackupJson(this.deviceId));
+      return;
+    }
+    if (pathname === '/api/backup' && req.method === 'POST') {
+      parseBody((err, body) => {
+        if (err) {
+          sendJson(400, { error: 'Invalid backup JSON' });
+          return;
+        }
+        try {
+          const result = expenses.importFullBackupJson(this.hlcClock, body);
+          this.broadcastUpdate('DATA_MERGED', {});
+          sendJson(200, result);
+        } catch (e) {
+          sendJson(400, { success: false, error: e.message });
+        }
+      });
       return;
     }
 

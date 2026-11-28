@@ -29,8 +29,11 @@ const state = {
   editingExpenseId: null,
   categoryFilter: 'ALL',
   searchQuery: '',
-  splitMode: 'EQUAL', // 'EQUAL' or 'CUSTOM'
+  splitMode: 'EQUAL', // 'EQUAL', 'CUSTOM', 'PERCENT', 'SHARES'
   payerMode: 'SINGLE', // 'SINGLE' or 'MULTI'
+  homeGroupFilter: 'ACTIVE', // 'ACTIVE' or 'ARCHIVED'
+  chatSummaries: {},
+  activeChatRetention: 0,
   activeActivityGroupFilter: 'ALL',
   latestUpdateData: null,
   cloudConfig: null,
@@ -220,6 +223,11 @@ const el = {
   expCustomSplitInputs: document.getElementById('exp-custom-split-inputs'),
   btnSplitEqual: document.getElementById('btn-split-equal'),
   btnSplitCustom: document.getElementById('btn-split-custom'),
+  btnSplitPercent: document.getElementById('btn-split-percent'),
+  btnSplitShares: document.getElementById('btn-split-shares'),
+  expRecurringFrequency: document.getElementById('exp-recurring-frequency'),
+  btnExportFullBackup: document.getElementById('btn-export-full-backup'),
+  backupFileInput: document.getElementById('backup-file-input'),
 
   // Split Math Bar
   splitMathBar: document.getElementById('split-math-bar'),
@@ -370,6 +378,16 @@ function safeOn(element, event, handler) {
   }
 }
 
+function triggerHaptic() {
+  try {
+    if (isNativeApp && window.AndroidBridge && typeof window.AndroidBridge.triggerHaptic === 'function') {
+      window.AndroidBridge.triggerHaptic();
+    } else if (navigator.vibrate) {
+      navigator.vibrate(12);
+    }
+  } catch (_) {}
+}
+
 function openModal(modalId) {
   if (modalId === 'modal-create-group') {
     populateCreateGroupNearbyPeers();
@@ -377,6 +395,7 @@ function openModal(modalId) {
   const m = document.getElementById(modalId);
   if (m) {
     m.classList.add('open');
+    document.body.classList.add('modal-open');
     try {
       history.pushState({ modal: modalId }, '', '');
     } catch (_) {}
@@ -386,6 +405,9 @@ function openModal(modalId) {
 function closeModal(modalId) {
   const m = document.getElementById(modalId);
   if (m) m.classList.remove('open');
+  if (!document.querySelector('.modal-overlay.open')) {
+    document.body.classList.remove('modal-open');
+  }
 }
 
 function handleAndroidBack() {
@@ -393,6 +415,7 @@ function handleAndroidBack() {
   const openModals = document.querySelectorAll('.modal-overlay.open');
   if (openModals && openModals.length > 0) {
     openModals.forEach((m) => m.classList.remove('open'));
+    document.body.classList.remove('modal-open');
     return 'handled';
   }
 
@@ -432,6 +455,9 @@ document.querySelectorAll('[data-close]').forEach((btn) => {
 window.addEventListener('click', (e) => {
   if (e.target.classList.contains('modal-overlay')) {
     e.target.classList.remove('open');
+    if (!document.querySelector('.modal-overlay.open')) {
+      document.body.classList.remove('modal-open');
+    }
   }
 });
 
@@ -492,12 +518,20 @@ function triggerManualSync() {
 window.triggerManualSync = triggerManualSync;
 
 let chatLivePollTimer = null;
+let chatLiveTickCount = 0;
 
 function startChatLivePolling() {
   stopChatLivePolling();
+  chatLiveTickCount = 0;
   chatLivePollTimer = setInterval(() => {
+    chatLiveTickCount++;
     if (state.activeView === 'view-chat' && state.activeChatConversationId) {
       loadMessages(state.activeChatConversationId);
+    } else if (state.activeView === 'view-group-detail' && state.activeDetailTab === 'chat' && state.activeGroupId) {
+      loadMessages(state.activeGroupId);
+    }
+    if (chatLiveTickCount % 10 === 0) {
+      refreshUnreadBadges();
     }
   }, 1500);
 }
@@ -529,7 +563,16 @@ function switchView(viewId, isBack = false) {
   const rootViews = ['view-groups', 'view-chat', 'view-activity', 'view-group-detail', 'view-menu'];
   rootViews.forEach((v) => {
     const elem = document.getElementById(v);
-    if (elem) elem.style.display = v === viewId ? 'block' : 'none';
+    if (elem) {
+      if (v === viewId) {
+        elem.style.display = 'block';
+        elem.classList.remove('view-enter');
+        void elem.offsetWidth;
+        elem.classList.add('view-enter');
+      } else {
+        elem.style.display = 'none';
+      }
+    }
   });
 
   if (viewId === 'view-menu') {
@@ -568,7 +611,7 @@ function switchView(viewId, isBack = false) {
     }
   });
 
-  window.scrollTo({ top: 0, behavior: 'smooth' });
+  window.scrollTo(0, 0);
 }
 
 // -------------------------------------------------------------
@@ -683,6 +726,85 @@ async function fetchApi(endpoint, options = {}) {
           window.AndroidBridge.clearChat(matchClearMessages[1]);
         }
         return { success: true };
+      }
+      const matchClearEverywhere = endpoint.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/messages\/clear-everywhere$/);
+      if (matchClearEverywhere && options.method === 'POST') {
+        if (typeof window.AndroidBridge.clearChatEverywhere === 'function') {
+          window.AndroidBridge.clearChatEverywhere(matchClearEverywhere[1]);
+        } else if (typeof window.AndroidBridge.clearChat === 'function') {
+          window.AndroidBridge.clearChat(matchClearEverywhere[1]);
+        }
+        return { success: true };
+      }
+      const matchRetention = endpoint.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/messages\/retention$/);
+      if (matchRetention && (!options.method || options.method === 'GET')) {
+        if (typeof window.AndroidBridge.getChatRetention === 'function') {
+          return { ttlSeconds: Number(window.AndroidBridge.getChatRetention(matchRetention[1])) || 0 };
+        }
+        return { ttlSeconds: 0 };
+      }
+      if (matchRetention && options.method === 'POST') {
+        const body = JSON.parse(options.body || '{}');
+        if (typeof window.AndroidBridge.setChatRetention === 'function') {
+          return JSON.parse(window.AndroidBridge.setChatRetention(matchRetention[1], Number(body.ttlSeconds) || 0) || '{"success":true}');
+        }
+        return { success: true, ttlSeconds: Number(body.ttlSeconds) || 0 };
+      }
+      if (endpoint === '/api/chats/summaries' && (!options.method || options.method === 'GET')) {
+        if (typeof window.AndroidBridge.getChatSummaries === 'function') {
+          return JSON.parse(window.AndroidBridge.getChatSummaries() || '{}');
+        }
+        return {};
+      }
+      const matchArchive = endpoint.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/archive$/);
+      if (matchArchive && options.method === 'POST') {
+        const body = JSON.parse(options.body || '{}');
+        if (typeof window.AndroidBridge.setGroupArchived === 'function') {
+          return JSON.parse(window.AndroidBridge.setGroupArchived(matchArchive[1], Boolean(body.archived)) || '{"success":true}');
+        }
+        return { success: false };
+      }
+      const matchRecurring = endpoint.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/recurring$/);
+      if (matchRecurring && (!options.method || options.method === 'GET')) {
+        if (typeof window.AndroidBridge.listRecurringExpenses === 'function') {
+          return JSON.parse(window.AndroidBridge.listRecurringExpenses(matchRecurring[1]) || '[]');
+        }
+        return [];
+      }
+      if (matchRecurring && options.method === 'POST') {
+        const body = JSON.parse(options.body || '{}');
+        if (typeof window.AndroidBridge.addRecurringExpense === 'function') {
+          return JSON.parse(window.AndroidBridge.addRecurringExpense(
+            matchRecurring[1],
+            body.description || '',
+            Number(body.amount) || 0,
+            body.paidBy || '',
+            JSON.stringify(body.splitBetween || []),
+            body.category || 'General',
+            body.frequency || 'MONTHLY',
+            body.firstDueDate || ''
+          ) || '{}');
+        }
+        return {};
+      }
+      const matchDelRec = endpoint.match(/^\/api\/recurring\/([a-zA-Z0-9_-]+)$/);
+      if (matchDelRec && options.method === 'DELETE') {
+        if (typeof window.AndroidBridge.deleteRecurringExpense === 'function') {
+          window.AndroidBridge.deleteRecurringExpense(matchDelRec[1]);
+        }
+        return { success: true };
+      }
+      if (endpoint === '/api/backup' && (!options.method || options.method === 'GET')) {
+        if (typeof window.AndroidBridge.exportFullBackup === 'function') {
+          return JSON.parse(window.AndroidBridge.exportFullBackup() || '{}');
+        }
+        return null;
+      }
+      if (endpoint === '/api/backup' && options.method === 'POST') {
+        if (typeof window.AndroidBridge.importFullBackup === 'function') {
+          return JSON.parse(window.AndroidBridge.importFullBackup(options.body || '{}') || '{"success":false}');
+        }
+        return { success: false, error: 'Backup import requires updated APK' };
       }
       if (endpoint === '/api/invites' && (!options.method || options.method === 'GET')) {
         return JSON.parse(window.AndroidBridge.getPendingInvites() || '[]');
@@ -1056,6 +1178,18 @@ function renderPeers(peers) {
   }
   if (!el.peersListContainer) return;
 
+  const peersSig = JSON.stringify([
+    Boolean(state.cloudConfig && state.cloudConfig.enabled),
+    uniquePeers.map((p) => {
+      const f = getPeerPresenceInfo(p);
+      return `${p.deviceId || ''}|${p.name || ''}|${f.isDual ? 1 : 0}|${f.isWifi ? 1 : 0}|${f.isNearby ? 1 : 0}|${f.isCloud ? 1 : 0}|${f.isCloudOnline ? 1 : 0}|${p.host || ''}|${p.lastSeenAt || ''}`;
+    }),
+  ]);
+  if (el.peersListContainer.dataset.renderSig === peersSig) {
+    return;
+  }
+  el.peersListContainer.dataset.renderSig = peersSig;
+
   if (uniquePeers.length === 0) {
     const cloudEnabled = Boolean(state.cloudConfig && state.cloudConfig.enabled);
     el.peersListContainer.innerHTML = `
@@ -1152,9 +1286,16 @@ async function refreshData() {
       renderGroups();
     }
   }
+  refreshUnreadBadges();
 }
 
 let currentActionGroupId = null;
+
+function setHomeGroupFilter(mode) {
+  state.homeGroupFilter = mode === 'ARCHIVED' ? 'ARCHIVED' : 'ACTIVE';
+  renderGroups();
+}
+window.setHomeGroupFilter = setHomeGroupFilter;
 
 function openGroupActions(groupId) {
   currentActionGroupId = groupId;
@@ -1164,10 +1305,12 @@ function openGroupActions(groupId) {
   const actionTitle = document.getElementById('action-sheet-title');
   const actionSubtitle = document.getElementById('action-sheet-subtitle');
   const actionAvatar = document.getElementById('action-sheet-avatar');
+  const archiveLabel = document.getElementById('btn-sheet-archive-label');
 
   if (actionTitle) actionTitle.textContent = group.name;
   if (actionSubtitle) actionSubtitle.textContent = `${group.members ? group.members.length : 0} members • ${group.expenseCount || 0} expenses`;
   if (actionAvatar) actionAvatar.textContent = (group.name || 'G')[0].toUpperCase();
+  if (archiveLabel) archiveLabel.textContent = group.archived ? 'Unarchive Group' : 'Archive Group';
 
   openModal('modal-group-actions');
 }
@@ -1293,8 +1436,58 @@ function renderGroups() {
   let totalOwed = 0;
   let totalOwe = 0;
 
-  if (state.groups.length === 0) {
-    el.groupListContainer.innerHTML = `
+  const archivedCount = state.groups.filter((g) => g.archived).length;
+  const archiveTabsEl = document.getElementById('home-archive-tabs');
+  const activeTabBtn = document.getElementById('btn-filter-groups-active');
+  const archivedTabBtn = document.getElementById('btn-filter-groups-archived');
+  const archivedCountEl = document.getElementById('archived-group-count');
+
+  if (archivedCount === 0 && state.homeGroupFilter === 'ARCHIVED') {
+    state.homeGroupFilter = 'ACTIVE';
+  }
+  if (archiveTabsEl) {
+    archiveTabsEl.style.display = archivedCount > 0 ? 'flex' : 'none';
+  }
+  if (archivedCountEl) archivedCountEl.textContent = archivedCount;
+  if (activeTabBtn) activeTabBtn.classList.toggle('active', state.homeGroupFilter !== 'ARCHIVED');
+  if (archivedTabBtn) archivedTabBtn.classList.toggle('active', state.homeGroupFilter === 'ARCHIVED');
+
+  for (const g of state.groups) {
+    if (g.archived) continue;
+    let bal = 0;
+    if (state.info && g.members) {
+      const me = g.members.find((m) => m.device_id === state.info.deviceId);
+      if (me && g.balances && g.balances[me.id] !== undefined) {
+        bal = g.balances[me.id];
+      }
+    }
+    if (bal > 0.01) totalOwed += bal;
+    else if (bal < -0.01) totalOwe += Math.abs(bal);
+  }
+  updateHeroBalance(totalOwed, totalOwe);
+
+  const visibleGroups = state.groups.filter((g) =>
+    state.homeGroupFilter === 'ARCHIVED' ? Boolean(g.archived) : !g.archived
+  );
+
+  const myDevId = state.info ? state.info.deviceId : '';
+  const groupsSig = JSON.stringify([
+    state.homeGroupFilter,
+    myDevId,
+    visibleGroups.map((g) => {
+      const me = g.members ? g.members.find((m) => m.device_id === myDevId) : null;
+      const myBal = me && g.balances ? g.balances[me.id] : 0;
+      return `${g.id}|${g.name}|${g.members ? g.members.length : 0}|${g.expenseCount || 0}|${myBal}|${g.archived ? 1 : 0}`;
+    }),
+  ]);
+  if (el.groupListContainer.dataset.renderSig === groupsSig) {
+    return;
+  }
+  el.groupListContainer.dataset.renderSig = groupsSig;
+
+  if (visibleGroups.length === 0) {
+    el.groupListContainer.innerHTML = state.groups.length === 0
+      ? `
       <div class="empty-state">
         <div class="empty-state-icon">👥</div>
         <h3>No groups yet</h3>
@@ -1304,13 +1497,19 @@ function renderGroups() {
           <button class="btn btn-secondary" onclick="openModal('modal-import-csv')">📥 Import export.csv</button>
         </div>
       </div>
+    `
+      : `
+      <div class="empty-state">
+        <div class="empty-state-icon">📦</div>
+        <h3>No active groups</h3>
+        <p>All your groups are archived. Switch to the Archived tab above to view or restore them.</p>
+      </div>
     `;
-    updateHeroBalance(0, 0);
     return;
   }
 
   let html = '';
-  for (const g of state.groups) {
+  for (const g of visibleGroups) {
     let myBalance = 0;
     if (state.info && g.members) {
       const me = g.members.find((m) => m.device_id === state.info.deviceId);
@@ -1318,9 +1517,6 @@ function renderGroups() {
         myBalance = g.balances[me.id];
       }
     }
-
-    if (myBalance > 0.01) totalOwed += myBalance;
-    else if (myBalance < -0.01) totalOwe += Math.abs(myBalance);
 
     let balanceHtml = '';
     if (myBalance > 0.01) {
@@ -1365,7 +1561,6 @@ function renderGroups() {
 
   el.groupListContainer.innerHTML = html;
   attachGroupCardEvents();
-  updateHeroBalance(totalOwed, totalOwe);
 }
 
 function updateHeroBalance(totalOwed, totalOwe) {
@@ -1407,7 +1602,8 @@ async function openGroupDetail(groupId) {
 
 async function loadGroupDetail(groupId, showLoader = true) {
   if (showLoader) {
-    el.expensesListContainer.innerHTML = '<div style="text-align: center; padding: 20px; color: var(--text-muted);">Loading group ledger...</div>';
+    el.expensesListContainer.dataset.renderSig = '';
+    el.expensesListContainer.innerHTML = Array.from({ length: 4 }, () => '<div class="skeleton-card"></div>').join('');
   }
 
   const data = await fetchApi(`/api/groups/${groupId}`);
@@ -1455,22 +1651,35 @@ function renderGroupDetail() {
   }
 
   renderExpensesList(data.expenses || [], data.members || []);
-  renderBalancesAndSettlements(data.balances || {}, data.settlements || [], data.members || []);
+  renderBalancesAndSettlements(data.balances || {}, data.settlements || [], data.members || [], data.expenses || []);
   renderMembersList(data.members || [], data.group.id);
   renderGroupQrCode(data.group);
+  loadRecurringExpenses(data.group.id);
+}
+
+function buildDisambiguatedMemberMap(members) {
+  const myDeviceId = state.info && state.info.deviceId;
+  const myDevName = state.info && state.info.deviceName;
+  const nameCounts = {};
+  for (const m of (members || [])) {
+    const isMe = myDeviceId && m.device_id === myDeviceId;
+    const rawName = (isMe && myDevName ? myDevName : (m.name || 'Member')).trim();
+    const lower = rawName.toLowerCase();
+    nameCounts[lower] = (nameCounts[lower] || 0) + 1;
+  }
+  const map = {};
+  for (const m of (members || [])) {
+    const isMe = myDeviceId && m.device_id === myDeviceId;
+    const baseName = (isMe && myDevName ? myDevName : (m.name || 'Member')).trim();
+    const isDup = (nameCounts[baseName.toLowerCase()] || 0) > 1;
+    const tag = (!isMe && isDup && m.device_id) ? ` • ${m.device_id.slice(0, 4)}` : '';
+    map[m.id] = `${baseName}${tag}${isMe ? ' (You)' : ''}`;
+  }
+  return map;
 }
 
 function renderExpensesList(expenses, members) {
-  const myDeviceId = state.info && state.info.deviceId;
-  const myDevName = state.info && state.info.deviceName;
-  const memberMap = {};
-  for (const m of members) {
-    let name = m.name;
-    if (myDeviceId && m.device_id === myDeviceId && myDevName) {
-      name = myDevName;
-    }
-    memberMap[m.id] = (myDeviceId && m.device_id === myDeviceId) ? `${name} (You)` : name;
-  }
+  const memberMap = buildDisambiguatedMemberMap(members);
 
   let activeExpenses = expenses.filter((e) => !e.deleted);
 
@@ -1497,6 +1706,17 @@ function renderExpensesList(expenses, members) {
       return desc.includes(q) || pText.toLowerCase().includes(q) || cat.includes(q);
     });
   }
+
+  const expSig = JSON.stringify([
+    state.categoryFilter,
+    state.searchQuery,
+    Object.values(memberMap),
+    activeExpenses.map((e) => `${e.id}|${e.updated_hlc || e.hlc}|${e.amount}|${e.description}|${e.category}|${e.date}`),
+  ]);
+  if (el.expensesListContainer.dataset.renderSig === expSig) {
+    return;
+  }
+  el.expensesListContainer.dataset.renderSig = expSig;
 
   if (activeExpenses.length === 0) {
     el.expensesListContainer.innerHTML = `
@@ -1549,6 +1769,7 @@ function renderExpensesList(expenses, members) {
         <div class="expense-right">
           <div class="expense-amount">${formatMoney(e.amount)}</div>
           <div class="expense-actions">
+            <button class="btn-action" onclick="shareExpenseToChat('${e.id}')" title="Share to Group Chat">💬</button>
             <button class="btn-action btn-edit" onclick="openEditExpenseModal('${e.id}')" title="Edit">✏️</button>
             <button class="btn-action btn-del" onclick="deleteExpense('${e.id}')" title="Delete">&times;</button>
           </div>
@@ -1559,17 +1780,8 @@ function renderExpensesList(expenses, members) {
     .join('');
 }
 
-function renderBalancesAndSettlements(balances, settlements, members) {
-  const myDeviceId = state.info && state.info.deviceId;
-  const myDevName = state.info && state.info.deviceName;
-  const memberMap = {};
-  for (const m of members) {
-    let name = m.name;
-    if (myDeviceId && m.device_id === myDeviceId && myDevName) {
-      name = myDevName;
-    }
-    memberMap[m.id] = (myDeviceId && m.device_id === myDeviceId) ? `${name} (You)` : name;
-  }
+function renderBalancesAndSettlements(balances, settlements, members, expenses = []) {
+  const memberMap = buildDisambiguatedMemberMap(members);
 
   // Settlements
   if (!settlements || settlements.length === 0) {
@@ -1623,17 +1835,121 @@ function renderBalancesAndSettlements(balances, settlements, members) {
     `;
     })
     .join('');
+
+  renderCategoryBreakdown(expenses);
 }
+
+function renderCategoryBreakdown(expenses) {
+  const container = document.getElementById('category-breakdown-container');
+  if (!container) return;
+  const active = (expenses || []).filter((e) => !e.deleted && (e.category || '').toLowerCase() !== 'payment');
+  if (active.length === 0) {
+    container.innerHTML = '';
+    return;
+  }
+
+  const nowMonth = new Date().toISOString().slice(0, 7);
+  let monthSpend = 0;
+  let grandTotal = 0;
+  const catTotals = {};
+
+  for (const e of active) {
+    const amt = Number(e.amount) || 0;
+    grandTotal += amt;
+    if (e.date && String(e.date).startsWith(nowMonth)) {
+      monthSpend += amt;
+    }
+    const cat = e.category || 'General';
+    catTotals[cat] = (catTotals[cat] || 0) + amt;
+  }
+
+  const sortedCats = Object.entries(catTotals).sort((a, b) => b[1] - a[1]);
+  container.innerHTML = `
+    <div class="category-breakdown-card">
+      <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px;">
+        <h4 style="font-size: 0.92rem; margin: 0;">📊 Category Summary</h4>
+        <span style="font-size: 0.76rem; color: var(--cyan); font-weight: 600;">This month: ${formatMoney(monthSpend)}</span>
+      </div>
+      ${sortedCats.map(([cat, amt]) => {
+        const pct = grandTotal > 0 ? Math.min(100, Math.round((amt / grandTotal) * 100)) : 0;
+        const icon = CATEGORY_ICONS[cat] || '🧾';
+        return `
+          <div class="cat-breakdown-row">
+            <div class="cat-breakdown-meta">
+              <span>${icon} ${escapeHtml(cat)}</span>
+              <span style="font-weight: 700;">${formatMoney(amt)} (${pct}%)</span>
+            </div>
+            <div class="cat-bar-track"><div class="cat-bar-fill" style="width: ${pct}%;"></div></div>
+          </div>
+        `;
+      }).join('')}
+    </div>
+  `;
+}
+
+async function loadRecurringExpenses(groupId) {
+  const container = document.getElementById('recurring-expenses-container');
+  if (!container || !groupId) return;
+  const list = await fetchApi(`/api/groups/${groupId}/recurring`);
+  if (!Array.isArray(list) || list.length === 0) {
+    container.innerHTML = '';
+    return;
+  }
+  container.innerHTML = `
+    <div class="category-breakdown-card" style="margin-top: 0;">
+      <h4 style="font-size: 0.92rem; margin-bottom: 10px;">🔁 Scheduled Recurring Bills</h4>
+      ${list.map((r) => `
+        <div class="recurring-row-card">
+          <div style="min-width: 0;">
+            <div style="font-size: 0.88rem; font-weight: 700;">${escapeHtml(r.description)} • ${formatMoney(r.amount)}</div>
+            <div style="font-size: 0.75rem; color: var(--text-muted);">${r.frequency === 'WEEKLY' ? 'Weekly' : 'Monthly'} • Next: ${formatDate(r.next_due_date)}</div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="deleteRecurringSchedule('${escapeHtml(r.id)}', '${escapeHtml(groupId)}')" style="color: var(--rose); padding: 4px 8px;">✕</button>
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+window.deleteRecurringSchedule = async function(recId, groupId) {
+  await fetchApi(`/api/recurring/${recId}`, { method: 'DELETE' });
+  showToast('Recurring schedule removed');
+  loadRecurringExpenses(groupId);
+};
+
+window.shareExpenseToChat = async function(expenseId) {
+  const data = state.currentGroupData;
+  if (!data || !data.expenses || !state.activeGroupId) return;
+  const exp = data.expenses.find((e) => e.id === expenseId);
+  if (!exp) return;
+  const icon = CATEGORY_ICONS[exp.category] || '🧾';
+  const msgText = `${icon} ${exp.description}: ${formatMoney(exp.amount)} (${exp.category || 'General'}${exp.date ? ', ' + formatDate(exp.date) : ''})`;
+  await fetchApi(`/api/groups/${state.activeGroupId}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ text: msgText }),
+  });
+  triggerHaptic();
+  showToast('Shared expense to Group Chat!');
+  refreshUnreadBadges();
+};
 
 function renderMembersList(members, groupId) {
   const myDeviceId = state.info && state.info.deviceId;
   const myDevName = state.info && state.info.deviceName;
   const peers = (state.info && state.info.peers) || [];
+  const nameCounts = {};
+  for (const m of members) {
+    const isMe = myDeviceId && m.device_id === myDeviceId;
+    const base = (isMe && myDevName ? myDevName : (m.name || 'Member')).trim().toLowerCase();
+    nameCounts[base] = (nameCounts[base] || 0) + 1;
+  }
   el.membersListContainer.innerHTML = members
     .map(
       (m) => {
         const isMe = myDeviceId && m.device_id === myDeviceId;
-        const displayName = isMe && myDevName ? myDevName : m.name;
+        const baseName = isMe && myDevName ? myDevName : m.name;
+        const isDup = (nameCounts[(baseName || '').trim().toLowerCase()] || 0) > 1;
+        const displayName = (!isMe && isDup && m.device_id) ? `${baseName} • ${m.device_id.slice(0, 4)}` : baseName;
         const isPlaceholder = !isMe && (!m.device_id || m.device_id.startsWith('dev_') || m.device_id.startsWith('offline_'));
         const matchedPeer = !isMe && m.device_id ? peers.find((p) => p.deviceId === m.device_id) : null;
         const peerFlags = getPeerPresenceInfo(matchedPeer);
@@ -1810,6 +2126,9 @@ function setupAddExpenseModal() {
   el.expAmount.value = '';
   el.expDate.value = new Date().toISOString().split('T')[0];
   el.expCategory.value = 'General';
+  if (el.expRecurringFrequency) el.expRecurringFrequency.value = '';
+  const recWrap = document.getElementById('exp-recurring-wrap');
+  if (recWrap) recWrap.style.display = 'block';
   state.splitMode = 'EQUAL';
 
   el.expPaidBy.innerHTML = data.members
@@ -1864,6 +2183,9 @@ function openEditExpenseModal(expenseId) {
   el.expAmount.value = expense.amount || '';
   el.expDate.value = expense.date || new Date().toISOString().split('T')[0];
   el.expCategory.value = expense.category || (isPayment ? 'Payment' : 'General');
+  if (el.expRecurringFrequency) el.expRecurringFrequency.value = '';
+  const recWrap = document.getElementById('exp-recurring-wrap');
+  if (recWrap) recWrap.style.display = 'none';
 
   const myDeviceId = state.info && state.info.deviceId;
   const myDevName = state.info && state.info.deviceName;
@@ -2047,8 +2369,41 @@ function resetEqualPayers() {
   updatePayerMath();
 }
 
+function computeResolvedCustomSplits(totalAmount) {
+  const members = (state.currentGroupData && state.currentGroupData.members) || [];
+  if (state.splitMode === 'CUSTOM') {
+    return members.map((m) => {
+      const inp = document.getElementById(`custom-share-${m.id}`);
+      return { memberId: m.id, share: Math.max(0, Math.round((parseFloat(inp ? inp.value : 0) || 0) * 100) / 100) };
+    });
+  }
+  const weights = members.map((m) => {
+    const inp = document.getElementById(`custom-share-${m.id}`);
+    return Math.max(0, parseFloat(inp ? inp.value : 0) || 0);
+  });
+  const sumW = weights.reduce((a, b) => a + b, 0);
+  if (sumW <= 0) return members.map((m) => ({ memberId: m.id, share: 0 }));
+
+  const out = [];
+  let running = 0;
+  let lastNonZeroIdx = -1;
+  weights.forEach((w, idx) => {
+    if (w > 0) lastNonZeroIdx = idx;
+  });
+  for (let i = 0; i < members.length; i++) {
+    let amt = Math.round(((totalAmount * weights[i]) / sumW) * 100) / 100;
+    if (i === lastNonZeroIdx) {
+      amt = Math.max(0, Math.round((totalAmount - running) * 100) / 100);
+    } else {
+      running = Math.round((running + amt) * 100) / 100;
+    }
+    out.push({ memberId: members[i].id, share: amt });
+  }
+  return out;
+}
+
 function updateSplitMath() {
-  if (state.splitMode !== 'CUSTOM') return;
+  if (state.splitMode === 'EQUAL') return;
   const total = parseFloat(el.expAmount.value) || 0;
   const inputs = el.expCustomSplitInputs ? el.expCustomSplitInputs.querySelectorAll('input') : [];
   let allocated = 0;
@@ -2056,8 +2411,37 @@ function updateSplitMath() {
     allocated += parseFloat(inp.value) || 0;
   });
   allocated = Math.round(allocated * 100) / 100;
-  const remaining = Math.round((total - allocated) * 100) / 100;
 
+  if (state.splitMode === 'PERCENT') {
+    const remPct = Math.round((100 - allocated) * 100) / 100;
+    if (el.mathTotal) el.mathTotal.textContent = `100% (${formatMoney(total)})`;
+    if (el.mathAllocated) el.mathAllocated.textContent = `${allocated}%`;
+    if (el.mathRemaining) {
+      if (Math.abs(remPct) < 0.05) {
+        el.mathRemaining.textContent = '100% (Balanced ✅)';
+        el.mathRemaining.className = 'split-math-val balanced';
+      } else if (remPct > 0) {
+        el.mathRemaining.textContent = `+${remPct}% left`;
+        el.mathRemaining.className = 'split-math-val under';
+      } else {
+        el.mathRemaining.textContent = `-${Math.abs(remPct)}% over`;
+        el.mathRemaining.className = 'split-math-val over';
+      }
+    }
+    return;
+  }
+
+  if (state.splitMode === 'SHARES') {
+    if (el.mathTotal) el.mathTotal.textContent = formatMoney(total);
+    if (el.mathAllocated) el.mathAllocated.textContent = `${allocated}x total`;
+    if (el.mathRemaining) {
+      el.mathRemaining.textContent = allocated > 0 ? `${formatMoney(total / allocated)} / 1x` : 'Set weights';
+      el.mathRemaining.className = allocated > 0 ? 'split-math-val balanced' : 'split-math-val under';
+    }
+    return;
+  }
+
+  const remaining = Math.round((total - allocated) * 100) / 100;
   if (el.mathTotal) el.mathTotal.textContent = formatMoney(total);
   if (el.mathAllocated) el.mathAllocated.textContent = formatMoney(allocated);
   if (el.mathRemaining) {
@@ -2075,7 +2459,11 @@ function updateSplitMath() {
 }
 
 function autoSplitRemaining() {
-  const total = parseFloat(el.expAmount.value) || 0;
+  const target = state.splitMode === 'PERCENT' ? 100 : (parseFloat(el.expAmount.value) || 0);
+  if (state.splitMode === 'SHARES') {
+    resetEqualShares();
+    return;
+  }
   const inputs = el.expCustomSplitInputs ? Array.from(el.expCustomSplitInputs.querySelectorAll('input')) : [];
   if (inputs.length === 0) return;
 
@@ -2083,7 +2471,7 @@ function autoSplitRemaining() {
   inputs.forEach((inp) => {
     allocated += parseFloat(inp.value) || 0;
   });
-  const remaining = Math.round((total - allocated) * 100) / 100;
+  const remaining = Math.round((target - allocated) * 100) / 100;
 
   if (Math.abs(remaining) < 0.01) {
     showToast('Shares are already balanced!');
@@ -2099,11 +2487,20 @@ function autoSplitRemaining() {
 
 function resetEqualShares() {
   const members = (state.currentGroupData && state.currentGroupData.members) || [];
-  const total = parseFloat(el.expAmount.value) || 0;
   if (members.length === 0) return;
 
-  const shareEach = Math.floor((total / members.length) * 100) / 100;
-  const remainder = Math.round((total - shareEach * members.length) * 100) / 100;
+  if (state.splitMode === 'SHARES') {
+    members.forEach((m) => {
+      const inp = document.getElementById(`custom-share-${m.id}`);
+      if (inp) inp.value = '1';
+    });
+    updateSplitMath();
+    return;
+  }
+
+  const target = state.splitMode === 'PERCENT' ? 100 : (parseFloat(el.expAmount.value) || 0);
+  const shareEach = Math.floor((target / members.length) * 100) / 100;
+  const remainder = Math.round((target - shareEach * members.length) * 100) / 100;
 
   members.forEach((m, idx) => {
     const inp = document.getElementById(`custom-share-${m.id}`);
@@ -2116,20 +2513,34 @@ function resetEqualShares() {
 }
 
 function updateSplitModeUI() {
+  if (el.btnSplitEqual) el.btnSplitEqual.classList.toggle('active', state.splitMode === 'EQUAL');
+  if (el.btnSplitCustom) el.btnSplitCustom.classList.toggle('active', state.splitMode === 'CUSTOM');
+  if (el.btnSplitPercent) el.btnSplitPercent.classList.toggle('active', state.splitMode === 'PERCENT');
+  if (el.btnSplitShares) el.btnSplitShares.classList.toggle('active', state.splitMode === 'SHARES');
+
   if (state.splitMode === 'EQUAL') {
-    el.btnSplitEqual.classList.add('active');
-    el.btnSplitCustom.classList.remove('active');
     el.expSplitCheckboxes.style.display = 'grid';
     el.expCustomSplitContainer.style.display = 'none';
   } else {
-    el.btnSplitEqual.classList.remove('active');
-    el.btnSplitCustom.classList.add('active');
     el.expSplitCheckboxes.style.display = 'none';
     el.expCustomSplitContainer.style.display = 'block';
 
     const members = (state.currentGroupData && state.currentGroupData.members) || [];
     const total = parseFloat(el.expAmount.value) || 0;
-    const shareEach = members.length > 0 ? (total / members.length).toFixed(2) : 0;
+    let initVal = '0';
+    let stepAttr = '0.01';
+    let suffix = '₹';
+    if (state.splitMode === 'CUSTOM') {
+      initVal = members.length > 0 ? (total / members.length).toFixed(2) : '0.00';
+      suffix = '₹';
+    } else if (state.splitMode === 'PERCENT') {
+      initVal = members.length > 0 ? (100 / members.length).toFixed(2) : '0.00';
+      suffix = '%';
+    } else if (state.splitMode === 'SHARES') {
+      initVal = '1';
+      stepAttr = '0.5';
+      suffix = 'x';
+    }
 
     if (el.expCustomSplitInputs) {
       el.expCustomSplitInputs.innerHTML = members
@@ -2137,7 +2548,10 @@ function updateSplitModeUI() {
           (m) => `
         <div class="custom-split-row">
           <span class="custom-split-name">${escapeHtml(m.name)}</span>
-          <input type="number" step="0.01" class="custom-split-input" id="custom-share-${m.id}" value="${shareEach}">
+          <div style="display: flex; align-items: center; gap: 6px;">
+            <input type="number" step="${stepAttr}" min="0" class="custom-split-input" id="custom-share-${m.id}" value="${initVal}">
+            <span style="font-size: 0.78rem; color: var(--text-dim); min-width: 14px;">${suffix}</span>
+          </div>
         </div>
       `
         )
@@ -2174,8 +2588,18 @@ safeOn(el.btnSplitCustom, 'click', () => {
   updateSplitModeUI();
 });
 
+safeOn(el.btnSplitPercent, 'click', () => {
+  state.splitMode = 'PERCENT';
+  updateSplitModeUI();
+});
+
+safeOn(el.btnSplitShares, 'click', () => {
+  state.splitMode = 'SHARES';
+  updateSplitModeUI();
+});
+
 safeOn(el.expAmount, 'input', () => {
-  if (state.splitMode === 'CUSTOM') updateSplitMath();
+  if (state.splitMode !== 'EQUAL') updateSplitMath();
   if (state.payerMode === 'MULTI') updatePayerMath();
 });
 
@@ -2260,6 +2684,30 @@ safeOn(el.formAddExpense, 'submit', async (e) => {
       alert('Please select at least one person to split with.');
       return;
     }
+  } else if (state.splitMode === 'PERCENT') {
+    const members = (state.currentGroupData && state.currentGroupData.members) || [];
+    let pctSum = 0;
+    members.forEach((m) => {
+      const inp = document.getElementById(`custom-share-${m.id}`);
+      pctSum += parseFloat(inp ? inp.value : 0) || 0;
+    });
+    pctSum = Math.round(pctSum * 100) / 100;
+    if (Math.abs(100 - pctSum) > 0.1) {
+      const autoAdjust = confirm(`Percentages sum to ${pctSum}% instead of 100%.\nAdjust remaining percentage to last member?`);
+      if (autoAdjust) {
+        autoSplitRemaining();
+      } else {
+        return;
+      }
+    }
+    splitBetween = computeResolvedCustomSplits(amount);
+  } else if (state.splitMode === 'SHARES') {
+    splitBetween = computeResolvedCustomSplits(amount);
+    const totalResolved = splitBetween.reduce((s, x) => s + x.share, 0);
+    if (totalResolved <= 0) {
+      alert('Please assign at least 1 share weight.');
+      return;
+    }
   } else {
     const members = (state.currentGroupData && state.currentGroupData.members) || [];
     let allocatedTotal = 0;
@@ -2288,6 +2736,7 @@ safeOn(el.formAddExpense, 'submit', async (e) => {
     }
   }
 
+  const recFreq = (!state.editingExpenseId && el.expRecurringFrequency) ? el.expRecurringFrequency.value : '';
   closeModal('modal-add-expense');
 
   let res;
@@ -2297,6 +2746,7 @@ safeOn(el.formAddExpense, 'submit', async (e) => {
       body: JSON.stringify({ description, amount, paidBy, splitBetween, category, date }),
     });
     if (res) {
+      triggerHaptic();
       showToast('Expense updated & synced');
     }
   } else {
@@ -2305,7 +2755,22 @@ safeOn(el.formAddExpense, 'submit', async (e) => {
       body: JSON.stringify({ description, amount, paidBy, splitBetween, category, date }),
     });
     if (res) {
-      showToast('Expense recorded & synced');
+      if (recFreq) {
+        await fetchApi(`/api/groups/${state.activeGroupId}/recurring`, {
+          method: 'POST',
+          body: JSON.stringify({
+            description,
+            amount,
+            paidBy,
+            splitBetween,
+            category,
+            frequency: recFreq,
+            firstDueDate: date,
+          }),
+        });
+      }
+      triggerHaptic();
+      showToast(recFreq ? `Recorded & scheduled ${recFreq.toLowerCase()} repeat!` : 'Expense recorded & synced');
     }
   }
 
@@ -2343,6 +2808,7 @@ safeOn(el.btnConfirmSettle, 'click', async () => {
   });
 
   if (res) {
+    triggerHaptic();
     showToast('Settlement recorded in ledger');
     await loadGroupDetail(state.activeGroupId, false);
     refreshData();
@@ -2547,6 +3013,7 @@ safeOn(el.btnExportCsv, 'click', async () => {
 // -------------------------------------------------------------
 
 function triggerQrScan() {
+  triggerHaptic();
   if (isNativeApp && window.AndroidBridge && window.AndroidBridge.scanQrCode) {
     window.AndroidBridge.scanQrCode();
   } else {
@@ -2943,7 +3410,8 @@ function switchDetailTab(targetTab) {
   updateFabVisibility();
 
   if (targetTab === 'chat' && state.activeGroupId) {
-    loadMessages(state.activeGroupId, true);
+    loadMessages(state.activeGroupId, true).then(() => refreshUnreadBadges());
+    loadConversationRetention(state.activeGroupId);
   }
 }
 window.switchDetailTab = switchDetailTab;
@@ -3035,8 +3503,11 @@ function renderChatConversationChips(selectedConvId, autoSelect = true) {
   });
 
   const chipSig = [
-    ...groups.map((g) => `G:${g.id}:${g.name}`),
-    ...sortedPeers.map((p) => `P:${p.deviceId}:${p.name || ''}`),
+    ...groups.map((g) => `G:${g.id}:${g.name}:${getConvUnreadCount(g.id)}`),
+    ...sortedPeers.map((p) => {
+      const dmId = getDirectChatId(myDeviceId, p.deviceId);
+      return `P:${p.deviceId}:${p.name || ''}:${getConvUnreadCount(dmId)}`;
+    }),
   ].join('|');
 
   if (!autoSelect && chipsContainer.dataset.chipSig === chipSig) {
@@ -3050,6 +3521,8 @@ function renderChatConversationChips(selectedConvId, autoSelect = true) {
   // 1. Groups
   groups.forEach((g) => {
     const isSelected = g.id === selectedConvId;
+    const unread = getConvUnreadCount(g.id);
+    const badge = unread > 0 ? `<span class="chip-unread-badge">${unread > 99 ? '99+' : unread}</span>` : '';
     html += `
       <div class="chat-conv-chip ${isSelected ? 'active' : ''}" 
            data-conv-id="${escapeHtml(g.id)}" 
@@ -3057,6 +3530,7 @@ function renderChatConversationChips(selectedConvId, autoSelect = true) {
            onclick="selectChatConversation('${escapeHtml(g.id)}', 'GROUP', '${escapeHtml(g.name)}')">
         <span>👥</span>
         <span>${escapeHtml(g.name)}</span>
+        ${badge}
       </div>
     `;
   });
@@ -3069,6 +3543,8 @@ function renderChatConversationChips(selectedConvId, autoSelect = true) {
     const flags = getPeerPresenceInfo(p);
     const dotClass = flags.isOnline ? 'status-dot-tiny' : 'status-dot-tiny offline';
     const tagIcon = (flags.isCloud && !flags.isNearbyOnline) ? '☁️' : '👤';
+    const unread = getConvUnreadCount(dmId);
+    const badge = unread > 0 ? `<span class="chip-unread-badge">${unread > 99 ? '99+' : unread}</span>` : '';
     html += `
       <div class="chat-conv-chip ${isSelected ? 'active' : ''}" 
            data-conv-id="${escapeHtml(dmId)}" 
@@ -3077,6 +3553,7 @@ function renderChatConversationChips(selectedConvId, autoSelect = true) {
         <span class="${dotClass}"></span>
         <span>${tagIcon}</span>
         <span>${escapeHtml(pName)}</span>
+        ${badge}
       </div>
     `;
   });
@@ -3177,6 +3654,11 @@ function selectChatConversation(convId, convType, title, shouldRerenderChips = t
     clearBtn.style.display = 'inline-flex';
   }
 
+  const timerBtn = document.getElementById('btn-chat-auto-delete');
+  if (timerBtn) {
+    timerBtn.style.display = 'inline-flex';
+  }
+
   const strip = document.getElementById('chat-conversation-chips');
   document.querySelectorAll('#chat-conversation-chips .chat-conv-chip').forEach((chip) => {
     if (chip.getAttribute('data-conv-id') === convId) {
@@ -3190,7 +3672,8 @@ function selectChatConversation(convId, convType, title, shouldRerenderChips = t
     }
   });
 
-  loadMessages(convId, forceScrollToBottom);
+  loadConversationRetention(convId);
+  loadMessages(convId, forceScrollToBottom).then(() => refreshUnreadBadges());
 }
 window.selectChatConversation = selectChatConversation;
 
@@ -3202,14 +3685,249 @@ function startDirectChatWithPeer(peerDeviceId, peerName) {
 }
 window.startDirectChatWithPeer = startDirectChatWithPeer;
 
+const CHAT_READ_STORAGE_KEY = 'settlemint_chat_read_v1';
+
+function getChatReadMap() {
+  try {
+    return JSON.parse(localStorage.getItem(CHAT_READ_STORAGE_KEY) || '{}') || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveChatReadMap(map) {
+  try {
+    localStorage.setItem(CHAT_READ_STORAGE_KEY, JSON.stringify(map || {}));
+  } catch (_) {}
+}
+
+function getConvUnreadCount(convId) {
+  const summary = state.chatSummaries && state.chatSummaries[convId];
+  if (!summary || !summary.count || !summary.lastTimestamp) return 0;
+  const myDevId = state.info && state.info.deviceId;
+  if (myDevId && summary.lastSenderId === myDevId) return 0;
+
+  const readMap = getChatReadMap();
+  const entry = readMap[convId];
+  if (!entry) return summary.count;
+  if (summary.lastTimestamp <= (entry.lastSeenTs || '')) return 0;
+  return Math.max(1, summary.count - (entry.seenCount || 0));
+}
+
+function markChatRead(convId, messagesList = null) {
+  if (!convId) return;
+  const readMap = getChatReadMap();
+  const summary = state.chatSummaries && state.chatSummaries[convId];
+  const lastMsgTs = Array.isArray(messagesList) && messagesList.length > 0
+    ? (messagesList[messagesList.length - 1].timestamp || '')
+    : '';
+  const ts = lastMsgTs || (summary && summary.lastTimestamp) || new Date().toISOString();
+  const count = Array.isArray(messagesList)
+    ? messagesList.length
+    : ((summary && summary.count) || 0);
+
+  const prev = readMap[convId];
+  if (!prev || ts > (prev.lastSeenTs || '') || count !== prev.seenCount) {
+    readMap[convId] = { lastSeenTs: ts, seenCount: count };
+    saveChatReadMap(readMap);
+  }
+}
+
+async function refreshUnreadBadges() {
+  const summaries = await fetchApi('/api/chats/summaries');
+  if (summaries && typeof summaries === 'object') {
+    state.chatSummaries = summaries;
+  }
+
+  // If user is currently viewing a conversation actively, keep it marked read
+  if (state.activeView === 'view-chat' && state.activeChatConversationId) {
+    markChatRead(state.activeChatConversationId);
+  } else if (state.activeView === 'view-group-detail' && state.activeDetailTab === 'chat' && state.activeGroupId) {
+    markChatRead(state.activeGroupId);
+  }
+
+  let totalUnread = 0;
+  for (const convId of Object.keys(state.chatSummaries || {})) {
+    totalUnread += getConvUnreadCount(convId);
+  }
+
+  const navBadge = document.getElementById('chat-nav-badge');
+  if (navBadge) {
+    if (totalUnread > 0) {
+      navBadge.textContent = totalUnread > 99 ? '99+' : String(totalUnread);
+      navBadge.style.display = 'flex';
+    } else {
+      navBadge.style.display = 'none';
+    }
+  }
+
+  const tabBadge = document.getElementById('chat-tab-badge');
+  if (tabBadge) {
+    const grpUnread = state.activeGroupId ? getConvUnreadCount(state.activeGroupId) : 0;
+    if (grpUnread > 0) {
+      tabBadge.textContent = grpUnread > 99 ? '99+' : String(grpUnread);
+      tabBadge.style.display = 'inline-flex';
+    } else {
+      tabBadge.style.display = 'none';
+    }
+  }
+
+  if (state.activeView === 'view-chat') {
+    renderChatConversationChips(state.activeChatConversationId, false);
+  }
+}
+
+function formatRetentionShort(ttlSeconds) {
+  const ttl = Number(ttlSeconds) || 0;
+  if (ttl <= 0) return 'Off';
+  if (ttl <= 3600) return '1h';
+  if (ttl <= 86400) return '24h';
+  if (ttl <= 604800) return '7d';
+  return '30d';
+}
+
+function updateChatTimerBadges(convId, ttlSeconds) {
+  const shortText = formatRetentionShort(ttlSeconds);
+  const isActive = (Number(ttlSeconds) || 0) > 0;
+  const mainLbl = document.getElementById('main-chat-timer-label');
+  const grpLbl = document.getElementById('group-chat-timer-label');
+  const mainBtn = document.getElementById('btn-chat-auto-delete');
+  const grpBtn = document.getElementById('btn-group-chat-auto-delete');
+
+  if (mainLbl && (!convId || convId === state.activeChatConversationId)) {
+    mainLbl.textContent = shortText;
+    if (mainBtn) mainBtn.classList.toggle('active', isActive);
+  }
+  if (grpLbl && (!convId || convId === state.activeGroupId)) {
+    grpLbl.textContent = shortText;
+    if (grpBtn) grpBtn.classList.toggle('active', isActive);
+  }
+}
+
+async function loadConversationRetention(convId) {
+  const targetId = convId || state.activeChatConversationId || state.activeGroupId;
+  if (!targetId) return;
+  const res = await fetchApi(`/api/groups/${targetId}/messages/retention`);
+  const ttl = res ? (Number(res.ttlSeconds) || 0) : 0;
+  state.activeChatRetention = ttl;
+  updateChatTimerBadges(targetId, ttl);
+}
+
+window.openChatRetentionModal = async function() {
+  const targetId = (state.activeView === 'view-chat')
+    ? state.activeChatConversationId
+    : state.activeGroupId;
+  if (!targetId) return;
+
+  await loadConversationRetention(targetId);
+  document.querySelectorAll('#retention-options-list .retention-option-btn').forEach((btn) => {
+    const val = Number(btn.getAttribute('data-ttl')) || 0;
+    const isMatch = val === (state.activeChatRetention || 0);
+    btn.classList.toggle('active', isMatch);
+    const checkEl = btn.querySelector('.retention-check');
+    if (checkEl) checkEl.textContent = isMatch ? '✓' : '';
+  });
+  openModal('modal-chat-retention');
+};
+
+window.applyChatRetention = async function(ttlSeconds) {
+  const targetId = (state.activeView === 'view-chat')
+    ? state.activeChatConversationId
+    : state.activeGroupId;
+  if (!targetId) return;
+
+  triggerHaptic();
+  const res = await fetchApi(`/api/groups/${targetId}/messages/retention`, {
+    method: 'POST',
+    body: JSON.stringify({ ttlSeconds: Number(ttlSeconds) || 0 }),
+  });
+
+  state.activeChatRetention = Number(ttlSeconds) || 0;
+  updateChatTimerBadges(targetId, state.activeChatRetention);
+  closeModal('modal-chat-retention');
+
+  const label = formatRetentionShort(ttlSeconds);
+  const deletedCount = res && typeof res.deleted === 'number' ? res.deleted : 0;
+  showToast(
+    state.activeChatRetention > 0
+      ? `⏱️ Auto-delete set to ${label} (Local + Cloud)${deletedCount > 0 ? ` • Purged ${deletedCount}` : ''}`
+      : '♾️ Auto-delete turned off for this chat'
+  );
+  await loadMessages(targetId, false);
+  refreshUnreadBadges();
+};
+
+window.confirmClearChatEverywhere = async function() {
+  const targetId = (state.activeView === 'view-chat')
+    ? state.activeChatConversationId
+    : state.activeGroupId;
+  if (!targetId) return;
+
+  const confirmed = confirm(
+    'Clear ALL messages for this chat on BOTH this device AND Supabase Cloud?\n\nOther online/cloud members will also lose older cloud chat history on sync.'
+  );
+  if (!confirmed) return;
+
+  triggerHaptic();
+  await fetchApi(`/api/groups/${targetId}/messages/clear-everywhere`, {
+    method: 'POST',
+  });
+  closeModal('modal-chat-retention');
+  showToast('☁️ Chat purged from device & cloud');
+  await loadMessages(targetId, true);
+  refreshUnreadBadges();
+};
+
+function getLatestButtonForContainer(containerId) {
+  if (containerId === 'main-chat-messages') return document.getElementById('btn-main-chat-latest');
+  if (containerId === 'chat-messages-container') return document.getElementById('btn-group-chat-latest');
+  return null;
+}
+
+function updateChatScrollButton(container) {
+  if (!container) return;
+  const btn = getLatestButtonForContainer(container.id);
+  if (!btn) return;
+  const distFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
+  btn.classList.toggle('visible', distFromBottom > 120);
+}
+
+window.scrollChatToBottom = function(containerId) {
+  const container = document.getElementById(containerId);
+  if (!container) return;
+  triggerHaptic();
+  container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+  const btn = getLatestButtonForContainer(containerId);
+  if (btn) btn.classList.remove('visible');
+};
+
+function attachChatScrollListeners() {
+  ['main-chat-messages', 'chat-messages-container'].forEach((cid) => {
+    const node = document.getElementById(cid);
+    if (node && !node.dataset.scrollBound) {
+      node.dataset.scrollBound = '1';
+      node.addEventListener('scroll', () => updateChatScrollButton(node), { passive: true });
+    }
+  });
+}
+
 // Chat Messages Logic
 async function loadMessages(conversationId, forceScroll = false) {
   const targetId = conversationId || state.activeChatConversationId || state.activeGroupId;
   if (!targetId) return;
 
   const messages = await fetchApi(`/api/groups/${targetId}/messages`);
-  renderMessages(messages || [], 'main-chat-messages', forceScroll, targetId);
-  renderMessages(messages || [], 'chat-messages-container', forceScroll, targetId);
+  const list = messages || [];
+
+  const isViewingThisConv =
+    (state.activeView === 'view-chat' && state.activeChatConversationId === targetId) ||
+    (state.activeView === 'view-group-detail' && state.activeDetailTab === 'chat' && state.activeGroupId === targetId);
+  if (isViewingThisConv) {
+    markChatRead(targetId, list);
+  }
+
+  renderMessages(list, 'main-chat-messages', forceScroll, targetId);
+  renderMessages(list, 'chat-messages-container', forceScroll, targetId);
 }
 
 function renderMessages(messages, containerId = 'main-chat-messages', forceScroll = false, convId = '') {
@@ -3241,6 +3959,8 @@ function renderMessages(messages, containerId = 'main-chat-messages', forceScrol
           : '💬 No messages in this conversation yet.<br>Say hi! Messages sync peer-to-peer offline.'}
       </div>
     `;
+    const btn = getLatestButtonForContainer(containerId);
+    if (btn) btn.classList.remove('visible');
     return;
   }
 
@@ -3264,6 +3984,7 @@ function renderMessages(messages, containerId = 'main-chat-messages', forceScrol
   } else {
     container.scrollTop = prevScrollTop;
   }
+  updateChatScrollButton(container);
 }
 
 // Local Clear Chat Handler
@@ -3274,12 +3995,14 @@ async function confirmClearChat(convId) {
   const confirmed = confirm("Clear chat history for this device only?\n\nThis will remove messages from your device only. Messages will not be deleted for other members or peers.");
   if (!confirmed) return;
 
+  triggerHaptic();
   await fetchApi(`/api/groups/${targetId}/messages/clear`, {
     method: 'POST'
   });
 
   showToast('Chat cleared locally');
   await loadMessages(targetId);
+  refreshUnreadBadges();
 }
 window.confirmClearChat = confirmClearChat;
 
@@ -3290,6 +4013,25 @@ window.handleClearCurrentChat = function() {
   confirmClearChat(targetId);
 };
 
+function appendOptimisticMessage(containerId, text) {
+  const container = document.getElementById(containerId);
+  if (!container) return;
+  const emptyHint = container.querySelector('.chat-empty-hint');
+  if (emptyHint) container.innerHTML = '';
+
+  const bubble = document.createElement('div');
+  bubble.className = 'chat-bubble mine';
+  const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  bubble.innerHTML = `
+    <div class="chat-sender-name">You</div>
+    <div class="chat-text">${escapeHtml(text)}</div>
+    <div class="chat-time">${timeStr}</div>
+  `;
+  container.appendChild(bubble);
+  container.scrollTop = container.scrollHeight;
+  updateChatScrollButton(container);
+}
+
 // Dedicated Main Chat Send
 safeOn(document.getElementById('form-main-chat-send'), 'submit', async (e) => {
   e.preventDefault();
@@ -3298,12 +4040,15 @@ safeOn(document.getElementById('form-main-chat-send'), 'submit', async (e) => {
   const text = input.value.trim();
   if (!text) return;
 
+  triggerHaptic();
   input.value = '';
+  appendOptimisticMessage('main-chat-messages', text);
   await fetchApi(`/api/groups/${state.activeChatConversationId}/messages`, {
     method: 'POST',
     body: JSON.stringify({ text }),
   });
   await loadMessages(state.activeChatConversationId, true);
+  refreshUnreadBadges();
 });
 
 // Group Detail Chat Tab Send
@@ -3314,12 +4059,15 @@ safeOn(document.getElementById('form-chat-send'), 'submit', async (e) => {
   const text = input.value.trim();
   if (!text) return;
 
+  triggerHaptic();
   input.value = '';
+  appendOptimisticMessage('chat-messages-container', text);
   await fetchApi(`/api/groups/${state.activeGroupId}/messages`, {
     method: 'POST',
     body: JSON.stringify({ text }),
   });
   await loadMessages(state.activeGroupId, true);
+  refreshUnreadBadges();
 });
 
 // Pending Invites Logic
@@ -3405,6 +4153,21 @@ safeOn(document.getElementById('btn-sheet-qr'), 'click', () => {
   }
 });
 
+safeOn(document.getElementById('btn-sheet-archive'), 'click', async () => {
+  closeModal('modal-group-actions');
+  if (!currentActionGroupId) return;
+  const group = state.groups.find((g) => g.id === currentActionGroupId);
+  if (!group) return;
+  const nextArchived = !group.archived;
+  triggerHaptic();
+  await fetchApi(`/api/groups/${currentActionGroupId}/archive`, {
+    method: 'POST',
+    body: JSON.stringify({ archived: nextArchived }),
+  });
+  showToast(nextArchived ? `📦 "${group.name}" archived` : `📂 "${group.name}" unarchived`);
+  await refreshData();
+});
+
 safeOn(document.getElementById('btn-sheet-delete'), 'click', async () => {
   closeModal('modal-group-actions');
   if (!currentActionGroupId) return;
@@ -3462,7 +4225,9 @@ let cachedActivities = [];
 
 async function loadActivityFeed() {
   if (!el.activityListContainer) return;
-  el.activityListContainer.innerHTML = '<div style="text-align: center; padding: 30px; color: var(--text-muted);">Loading activity...</div>';
+  if (!el.activityListContainer.dataset.renderSig) {
+    el.activityListContainer.innerHTML = Array.from({ length: 4 }, () => '<div class="skeleton-card"></div>').join('');
+  }
 
   renderActivityGroupChips();
 
@@ -3474,6 +4239,7 @@ async function loadActivityFeed() {
     cachedActivities = data;
     renderActivityFeed(data);
   } else {
+    el.activityListContainer.dataset.renderSig = 'empty';
     el.activityListContainer.innerHTML = '<div style="text-align: center; padding: 30px; color: var(--text-muted);">No activity recorded yet.</div>';
   }
 }
@@ -3514,6 +4280,12 @@ function formatRelativeTime(dateStr) {
 
 function renderActivityFeed(activities) {
   if (!el.activityListContainer) return;
+
+  const actSig = `${state.activeActivityGroupFilter}|${activities.map((a) => `${a.timestamp}|${a.title}|${a.amount || ''}`).join(';')}`;
+  if (el.activityListContainer.dataset.renderSig === actSig) {
+    return;
+  }
+  el.activityListContainer.dataset.renderSig = actSig;
 
   if (activities.length === 0) {
     el.activityListContainer.innerHTML = `
@@ -3699,25 +4471,42 @@ function openUpdateModal() {
   openModal('modal-update-available');
 }
 
+const REQUIRED_BRIDGE_VERSION = 2;
+
 function performAppUpdate() {
   if (!latestUpdateData) return;
 
   const targetSha = latestUpdateData.sha;
   closeModal('modal-update-available');
 
-  localStorage.setItem('splitwise_installed_commit', targetSha);
-  localStorage.setItem('splitwise_dismissed_commit', targetSha);
-  if (isNativeApp && window.AndroidBridge && typeof window.AndroidBridge.setInstalledCommit === 'function') {
-    window.AndroidBridge.setInstalledCommit(targetSha);
-  }
-
   if (isNativeApp && window.AndroidBridge && typeof window.AndroidBridge.performOtaUpdate === 'function') {
+    const bridgeVer = typeof window.AndroidBridge.getBridgeVersion === 'function'
+      ? Number(window.AndroidBridge.getBridgeVersion()) || 1
+      : 1;
+    if (bridgeVer < REQUIRED_BRIDGE_VERSION) {
+      if (typeof window.AndroidBridge.installApkUpdate === 'function') {
+        showToast('📦 Native APK upgrade required for this release. Downloading APK...');
+        window.AndroidBridge.installApkUpdate(latestUpdateData.downloadUrl);
+        return;
+      }
+      alert('This update includes new native Android features. Please install the latest APK from GitHub Releases.');
+      return;
+    }
+    localStorage.setItem('splitwise_installed_commit', targetSha);
+    localStorage.setItem('splitwise_dismissed_commit', targetSha);
+    if (typeof window.AndroidBridge.setInstalledCommit === 'function') {
+      window.AndroidBridge.setInstalledCommit(targetSha);
+    }
     showToast('⚡ Updating app directly over the air...');
     window.AndroidBridge.performOtaUpdate(targetSha);
   } else if (isNativeApp && window.AndroidBridge && typeof window.AndroidBridge.installApkUpdate === 'function') {
+    localStorage.setItem('splitwise_installed_commit', targetSha);
+    localStorage.setItem('splitwise_dismissed_commit', targetSha);
     window.AndroidBridge.installApkUpdate(latestUpdateData.downloadUrl);
     showToast('Starting APK download & update...');
   } else {
+    localStorage.setItem('splitwise_installed_commit', targetSha);
+    localStorage.setItem('splitwise_dismissed_commit', targetSha);
     window.open(latestUpdateData.downloadUrl, '_blank');
     showToast('Opening download link...');
     setTimeout(() => {
@@ -4112,6 +4901,56 @@ safeOn(el.btnSyncMongoNow, 'click', async () => {
   }
 });
 
+safeOn(el.btnExportFullBackup, 'click', async () => {
+  showToast('Preparing full JSON backup...');
+  const data = await fetchApi('/api/backup');
+  if (!data || typeof data !== 'object') {
+    showToast('Backup export failed');
+    return;
+  }
+  const dateTag = new Date().toISOString().split('T')[0];
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.setAttribute('href', url);
+  link.setAttribute('download', `settlemint_backup_${dateTag}.json`);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+  triggerHaptic();
+  showToast('📦 Full backup JSON downloaded');
+});
+
+if (el.backupFileInput) {
+  el.backupFileInput.addEventListener('change', (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async (ev) => {
+      try {
+        const parsed = JSON.parse(ev.target.result);
+        const res = await fetchApi('/api/backup', {
+          method: 'POST',
+          body: JSON.stringify(parsed),
+        });
+        if (res && res.success !== false) {
+          triggerHaptic();
+          showToast(`✅ Restored ${res.groups || 0} groups & ${res.expenses || 0} expenses!`);
+          await refreshData();
+        } else {
+          alert('Restore failed: ' + ((res && res.error) || 'Invalid backup file'));
+        }
+      } catch (err) {
+        alert('Invalid backup JSON file: ' + err.message);
+      } finally {
+        el.backupFileInput.value = '';
+      }
+    };
+    reader.readAsText(file);
+  });
+}
+
 window.loadMongoStatus = loadMongoStatus;
 window.loadActivityFeed = loadActivityFeed;
 window.filterActivityByGroup = filterActivityByGroup;
@@ -4131,6 +4970,7 @@ safeOn(el.btnHeaderUpdate, 'click', openUpdateModal);
 
 // Initialize on Load
 function initApp() {
+  attachChatScrollListeners();
   connectWebSocket();
   refreshData();
   loadMongoStatus();

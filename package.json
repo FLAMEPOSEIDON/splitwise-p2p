@@ -5,7 +5,8 @@
   "main": "index.js",
   "type": "commonjs",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test tests/ledger.test.js"
   },
   "dependencies": {
     "bonjour-service": "^1.2.1",

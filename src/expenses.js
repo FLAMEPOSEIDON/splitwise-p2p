@@ -182,6 +182,10 @@ function deleteGroup(groupId) {
   db.prepare('DELETE FROM activity_log WHERE group_id = ?').run(groupId);
   try { db.prepare('DELETE FROM messages WHERE group_id = ?').run(groupId); } catch (_) {}
   try { db.prepare('DELETE FROM group_invites WHERE group_id = ?').run(groupId); } catch (_) {}
+  try { db.prepare('DELETE FROM chat_clear_state WHERE group_id = ?').run(groupId); } catch (_) {}
+  try { db.prepare('DELETE FROM chat_retention WHERE group_id = ?').run(groupId); } catch (_) {}
+  try { db.prepare('DELETE FROM group_archives WHERE group_id = ?').run(groupId); } catch (_) {}
+  try { db.prepare('DELETE FROM recurring_expenses WHERE group_id = ?').run(groupId); } catch (_) {}
   db.prepare('DELETE FROM groups WHERE id = ?').run(groupId);
   logActivity('', 'GROUP_DELETED', '🗑️', 'Group deleted', `"${gName}" and all its data were deleted`, null, 0, new Date().toISOString(), new Date().toISOString().split('T')[0]);
 }
@@ -200,8 +204,24 @@ function renameGroup(groupId, newName, hlcClock = null) {
   return getGroup(groupId);
 }
 
+function setGroupArchived(groupId, archived) {
+  if (!groupId) return;
+  if (archived) {
+    db.prepare(`INSERT OR REPLACE INTO group_archives (group_id, archived_at) VALUES (?, ?)`).run(groupId, new Date().toISOString());
+  } else {
+    db.prepare(`DELETE FROM group_archives WHERE group_id = ?`).run(groupId);
+  }
+}
+
 function listGroups() {
-  return db.prepare(`SELECT * FROM groups ORDER BY created_at DESC`).all();
+  let archivedSet = new Set();
+  try {
+    archivedSet = new Set(db.prepare(`SELECT group_id FROM group_archives`).all().map((r) => r.group_id));
+  } catch (_) {}
+  return db.prepare(`SELECT * FROM groups ORDER BY created_at DESC`).all().map((g) => ({
+    ...g,
+    archived: archivedSet.has(g.id),
+  }));
 }
 
 function listMembers(groupId) {
@@ -960,7 +980,76 @@ function clearChatLocally(groupId) {
   db.prepare(`DELETE FROM messages WHERE group_id = ? AND timestamp <= ?`).run(groupId, now);
 }
 
+function isoMinusSeconds(ttlSeconds) {
+  return new Date(Date.now() - Math.max(0, Number(ttlSeconds) || 0) * 1000).toISOString();
+}
+
+function getChatRetention(groupId) {
+  if (!groupId) return 0;
+  try {
+    const row = db.prepare(`SELECT ttl_seconds FROM chat_retention WHERE group_id = ?`).get(groupId);
+    return row ? Math.max(0, Number(row.ttl_seconds) || 0) : 0;
+  } catch (_) {
+    return 0;
+  }
+}
+
+function listAllChatRetentions() {
+  try {
+    return db.prepare(`SELECT group_id, ttl_seconds FROM chat_retention WHERE ttl_seconds > 0`).all();
+  } catch (_) {
+    return [];
+  }
+}
+
+function setChatRetention(groupId, ttlSeconds) {
+  if (!groupId) return 0;
+  const cleanTtl = Math.max(0, Number(ttlSeconds) || 0);
+  if (cleanTtl === 0) {
+    db.prepare(`DELETE FROM chat_retention WHERE group_id = ?`).run(groupId);
+    return 0;
+  }
+  db.prepare(`INSERT OR REPLACE INTO chat_retention (group_id, ttl_seconds, updated_at) VALUES (?, ?, ?)`)
+    .run(groupId, cleanTtl, new Date().toISOString());
+  const cutoff = isoMinusSeconds(cleanTtl);
+  const res = db.prepare(`DELETE FROM messages WHERE group_id = ? AND timestamp < ?`).run(groupId, cutoff);
+  return res.changes || 0;
+}
+
+function purgeExpiredMessages() {
+  const rows = listAllChatRetentions();
+  let deleted = 0;
+  for (const r of rows) {
+    const cutoff = isoMinusSeconds(r.ttl_seconds);
+    const res = db.prepare(`DELETE FROM messages WHERE group_id = ? AND timestamp < ?`).run(r.group_id, cutoff);
+    deleted += (res.changes || 0);
+  }
+  return deleted;
+}
+
+function getChatSummaries() {
+  purgeExpiredMessages();
+  const clearRows = db.prepare(`SELECT group_id, cleared_at FROM chat_clear_state`).all();
+  const clearedMap = new Map(clearRows.map((r) => [r.group_id, r.cleared_at]));
+  const rows = db.prepare(`SELECT group_id, timestamp, sender_device_id FROM messages ORDER BY timestamp ASC`).all();
+  const out = {};
+  for (const r of rows) {
+    const clearedAt = clearedMap.get(r.group_id);
+    if (clearedAt && r.timestamp <= clearedAt) continue;
+    if (!out[r.group_id]) out[r.group_id] = { count: 0, lastTimestamp: '', lastSenderId: '' };
+    out[r.group_id].count++;
+    out[r.group_id].lastTimestamp = r.timestamp;
+    out[r.group_id].lastSenderId = r.sender_device_id;
+  }
+  return out;
+}
+
 function listMessages(groupId) {
+  const ttl = getChatRetention(groupId);
+  if (ttl > 0) {
+    const cutoff = isoMinusSeconds(ttl);
+    db.prepare(`DELETE FROM messages WHERE group_id = ? AND timestamp < ?`).run(groupId, cutoff);
+  }
   const clearState = db.prepare(`SELECT cleared_at FROM chat_clear_state WHERE group_id = ?`).get(groupId);
   if (clearState && clearState.cleared_at) {
     return db.prepare(`SELECT * FROM messages WHERE group_id = ? AND timestamp > ? ORDER BY timestamp ASC`).all(groupId, clearState.cleared_at);
@@ -1069,12 +1158,15 @@ function mergeMessagesBatch(groupId, messagesArr, hlcClock) {
   if (!Array.isArray(messagesArr) || messagesArr.length === 0) return 0;
   const clearRow = db.prepare(`SELECT cleared_at FROM chat_clear_state WHERE group_id = ?`).get(groupId);
   const clearedAt = clearRow ? clearRow.cleared_at : null;
+  const ttl = getChatRetention(groupId);
+  const retentionCutoff = ttl > 0 ? isoMinusSeconds(ttl) : null;
   let merged = 0;
   for (const m of messagesArr) {
     try {
       const ts = m.timestamp || new Date().toISOString();
       if (hlcClock && m.hlc) hlcClock.update(m.hlc);
       if (clearedAt && ts <= clearedAt) continue;
+      if (retentionCutoff && ts < retentionCutoff) continue;
 
       const exists = db.prepare(`SELECT id FROM messages WHERE id = ?`).get(m.id);
       if (!exists) {
@@ -1119,10 +1211,149 @@ function listCloudPeers() {
   }
 }
 
+function computeNextDueDate(ymd, frequency) {
+  const base = ymd ? new Date(`${ymd}T00:00:00Z`) : new Date();
+  if (isNaN(base.getTime())) return new Date().toISOString().split('T')[0];
+  if (String(frequency).toUpperCase() === 'WEEKLY') {
+    base.setUTCDate(base.getUTCDate() + 7);
+  } else {
+    base.setUTCMonth(base.getUTCMonth() + 1);
+  }
+  return base.toISOString().split('T')[0];
+}
+
+function addRecurringExpense({ groupId, description, amount, paidBy, splitBetween, category = 'General', frequency = 'MONTHLY', firstDueDate }) {
+  const id = `rec_${randomUUID()}`;
+  const freq = String(frequency).toUpperCase() === 'WEEKLY' ? 'WEEKLY' : 'MONTHLY';
+  const start = firstDueDate || new Date().toISOString().split('T')[0];
+  const nextDue = computeNextDueDate(start, freq);
+  db.prepare(
+    `INSERT OR REPLACE INTO recurring_expenses (id, group_id, description, amount, paid_by, split_between, category, frequency, next_due_date, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, groupId, description, Number(amount), paidBy, JSON.stringify(splitBetween || []), category || 'General', freq, nextDue, new Date().toISOString());
+  return { id, group_id: groupId, description, amount: Number(amount), frequency: freq, next_due_date: nextDue };
+}
+
+function listRecurringExpenses(groupId) {
+  try {
+    return db.prepare(`SELECT * FROM recurring_expenses WHERE group_id = ? ORDER BY next_due_date ASC`).all(groupId).map((r) => ({
+      ...r,
+      split_between: JSON.parse(r.split_between || '[]'),
+    }));
+  } catch (_) {
+    return [];
+  }
+}
+
+function deleteRecurringExpense(recId) {
+  if (!recId) return;
+  db.prepare(`DELETE FROM recurring_expenses WHERE id = ?`).run(recId);
+}
+
+function processDueRecurringExpenses(hlcClock, deviceId) {
+  const today = new Date().toISOString().split('T')[0];
+  let rows = [];
+  try {
+    rows = db.prepare(`SELECT * FROM recurring_expenses WHERE next_due_date <= ?`).all(today);
+  } catch (_) {
+    return 0;
+  }
+  let generated = 0;
+  for (const r of rows) {
+    const splitBetween = JSON.parse(r.split_between || '[]');
+    addExpense(hlcClock, {
+      groupId: r.group_id,
+      description: r.description,
+      amount: r.amount,
+      paidBy: r.paid_by,
+      splitBetween,
+      category: r.category,
+      date: r.next_due_date,
+      deviceId,
+    });
+    generated++;
+    let nextDue = computeNextDueDate(r.next_due_date, r.frequency);
+    let guard = 0;
+    while (nextDue <= today && guard < 12) {
+      nextDue = computeNextDueDate(nextDue, r.frequency);
+      guard++;
+    }
+    db.prepare(`UPDATE recurring_expenses SET next_due_date = ? WHERE id = ?`).run(nextDue, r.id);
+  }
+  return generated;
+}
+
+function exportFullBackupJson(deviceId) {
+  const retentionObj = {};
+  for (const r of listAllChatRetentions()) {
+    retentionObj[r.group_id] = r.ttl_seconds;
+  }
+  let archivedGroups = [];
+  try {
+    archivedGroups = db.prepare(`SELECT group_id FROM group_archives`).all().map((r) => r.group_id);
+  } catch (_) {}
+
+  return {
+    app: 'SettleMint',
+    version: 2,
+    exported_at: new Date().toISOString(),
+    device_id: deviceId,
+    groups: db.prepare(`SELECT * FROM groups`).all(),
+    members: db.prepare(`SELECT * FROM members`).all(),
+    expenses: db.prepare(`SELECT * FROM expenses`).all().map((e) => ({ ...e, deleted: e.deleted === 1 })),
+    messages: db.prepare(`SELECT * FROM messages`).all(),
+    chat_retention: retentionObj,
+    archived_groups: archivedGroups,
+  };
+}
+
+function importFullBackupJson(hlcClock, backup) {
+  const data = typeof backup === 'string' ? JSON.parse(backup) : backup;
+  if (!data || typeof data !== 'object') throw new Error('Invalid backup payload');
+
+  let groupsCount = 0;
+  let expensesMerged = 0;
+  let messagesMerged = 0;
+
+  for (const g of (data.groups || [])) {
+    updateGroupInfo(g.id, g.name, g.created_by, g.created_at, g.updated_hlc || '');
+    groupsCount++;
+  }
+  for (const m of (data.members || [])) {
+    upsertMember(m.id, m.group_id, m.name, m.device_id, m.joined_at);
+  }
+  const expByG = new Map();
+  for (const e of (data.expenses || [])) {
+    if (!expByG.has(e.group_id)) expByG.set(e.group_id, []);
+    expByG.get(e.group_id).push(e);
+  }
+  for (const [gid, list] of expByG.entries()) {
+    expensesMerged += mergeExpensesBatch(gid, list, hlcClock);
+  }
+  if (data.chat_retention && typeof data.chat_retention === 'object') {
+    for (const [gid, ttl] of Object.entries(data.chat_retention)) {
+      setChatRetention(gid, Number(ttl) || 0);
+    }
+  }
+  const msgByG = new Map();
+  for (const m of (data.messages || [])) {
+    if (!msgByG.has(m.group_id)) msgByG.set(m.group_id, []);
+    msgByG.get(m.group_id).push(m);
+  }
+  for (const [gid, list] of msgByG.entries()) {
+    messagesMerged += mergeMessagesBatch(gid, list, hlcClock);
+  }
+  for (const agid of (data.archived_groups || [])) {
+    setGroupArchived(agid, true);
+  }
+  return { success: true, groups: groupsCount, expenses: expensesMerged, messages: messagesMerged };
+}
+
 module.exports = {
   createGroup,
   renameGroup,
   deleteGroup,
+  setGroupArchived,
   joinGroupStub,
   updateGroupInfo,
   addMember,
@@ -1146,6 +1377,18 @@ module.exports = {
   listMessages,
   listDmConversationIds,
   clearChatLocally,
+  isoMinusSeconds,
+  getChatRetention,
+  listAllChatRetentions,
+  setChatRetention,
+  purgeExpiredMessages,
+  getChatSummaries,
+  addRecurringExpense,
+  listRecurringExpenses,
+  deleteRecurringExpense,
+  processDueRecurringExpenses,
+  exportFullBackupJson,
+  importFullBackupJson,
   getSyncCheckpoint,
   updateSyncCheckpoint,
   mergeExpensesBatch,

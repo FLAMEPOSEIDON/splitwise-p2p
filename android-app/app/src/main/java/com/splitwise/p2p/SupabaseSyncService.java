@@ -276,6 +276,57 @@ public class SupabaseSyncService {
         }
     }
 
+    private void purgeCloudExpiredMessages() {
+        try {
+            db.purgeExpiredMessages();
+            Map<String, Integer> retentions = db.getAllChatRetentions();
+            if (retentions.isEmpty()) return;
+            for (Map.Entry<String, Integer> entry : retentions.entrySet()) {
+                String gid = entry.getKey();
+                int ttl = entry.getValue();
+                if (gid == null || gid.isEmpty() || ttl <= 0) continue;
+                String cutoffIso = db.isoMinusSeconds(ttl);
+                String delUrl = supabaseUrl + "/rest/v1/messages?group_id=eq." + urlEnc(gid)
+                        + "&timestamp=lt." + urlEnc(cutoffIso);
+                try {
+                    httpRequest("DELETE", delUrl, null, null);
+                } catch (Exception ex) {
+                    Log.d(TAG, "Cloud expired chat cleanup deferred for " + gid + ": " + ex.getMessage());
+                }
+            }
+        } catch (Exception e) {
+            Log.d(TAG, "Cloud retention purge skipped: " + e.getMessage());
+        }
+    }
+
+    public void purgeConversationCloudAsync(final String groupId, final int ttlSeconds) {
+        if (groupId == null || groupId.isEmpty() || ttlSeconds <= 0) return;
+        if (!isEnabled() || !isNetworkAvailable()) return;
+        syncExecutor.execute(() -> {
+            try {
+                String cutoffIso = db.isoMinusSeconds(ttlSeconds);
+                String delUrl = supabaseUrl + "/rest/v1/messages?group_id=eq." + urlEnc(groupId)
+                        + "&timestamp=lt." + urlEnc(cutoffIso);
+                httpRequest("DELETE", delUrl, null, null);
+            } catch (Exception e) {
+                Log.d(TAG, "Cloud chat auto-delete skipped: " + e.getMessage());
+            }
+        });
+    }
+
+    public void clearChatEverywhereAsync(final String groupId) {
+        if (groupId == null || groupId.isEmpty()) return;
+        if (!isEnabled() || !isNetworkAvailable()) return;
+        syncExecutor.execute(() -> {
+            try {
+                String delUrl = supabaseUrl + "/rest/v1/messages?group_id=eq." + urlEnc(groupId);
+                httpRequest("DELETE", delUrl, null, null);
+            } catch (Exception e) {
+                Log.d(TAG, "Cloud chat clear skipped: " + e.getMessage());
+            }
+        });
+    }
+
     public void shutdown() {
         stopPolling();
         if (networkCallback != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -370,6 +421,9 @@ public class SupabaseSyncService {
 
         int totalMerged = 0;
         try {
+            // 0. Purge expired disappearing chats locally & in Supabase before pulling
+            purgeCloudExpiredMessages();
+
             // 1. Gather local groups
             JSONArray localGroups = db.listGroups(deviceId);
             List<String> groupIds = new ArrayList<>();

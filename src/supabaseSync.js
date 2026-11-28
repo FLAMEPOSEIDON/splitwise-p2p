@@ -175,6 +175,7 @@ class SupabaseSyncManager {
 
     try {
       const baseUrl = this.config.url;
+      await this.purgeCloudExpiredMessages();
       const localGroups = expenses.listGroups();
       const groupIds = localGroups.map((g) => g.id);
 
@@ -358,7 +359,7 @@ class SupabaseSyncManager {
           is_online: true,
           last_seen_at: new Date().toISOString(),
         }], 'resolution=merge-duplicates,return=minimal');
-        const remotePresence = await this._getJson(`${baseUrl}/rest/v1/cloud_presence?select=device_id,device_name,is_online,last_seen_at&order=last_seen_at.desc&limit=100`);
+        const remotePresence = await this._httpRequest('GET', `${baseUrl}/rest/v1/cloud_presence?select=device_id,device_name,is_online,last_seen_at&order=last_seen_at.desc&limit=100`);
         if (Array.isArray(remotePresence)) {
           expenses.upsertCloudPeersBatch(remotePresence);
         }
@@ -386,6 +387,46 @@ class SupabaseSyncManager {
         this.scheduleSync();
       }
     }
+  }
+
+  async purgeCloudExpiredMessages() {
+    try {
+      expenses.purgeExpiredMessages();
+      if (!this.isEnabled()) return;
+      const baseUrl = this.config.url;
+      const retentions = expenses.listAllChatRetentions();
+      for (const r of retentions) {
+        if (!r.group_id || !r.ttl_seconds) continue;
+        const cutoff = expenses.isoMinusSeconds(r.ttl_seconds);
+        try {
+          await this._httpRequest(
+            'DELETE',
+            `${baseUrl}/rest/v1/messages?group_id=eq.${encodeURIComponent(r.group_id)}&timestamp=lt.${encodeURIComponent(cutoff)}`
+          );
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
+  async purgeConversationCloud(groupId, ttlSeconds) {
+    if (!groupId || !ttlSeconds || !this.isEnabled()) return;
+    try {
+      const cutoff = expenses.isoMinusSeconds(ttlSeconds);
+      await this._httpRequest(
+        'DELETE',
+        `${this.config.url}/rest/v1/messages?group_id=eq.${encodeURIComponent(groupId)}&timestamp=lt.${encodeURIComponent(cutoff)}`
+      );
+    } catch (_) {}
+  }
+
+  async clearChatEverywhere(groupId) {
+    if (!groupId || !this.isEnabled()) return;
+    try {
+      await this._httpRequest(
+        'DELETE',
+        `${this.config.url}/rest/v1/messages?group_id=eq.${encodeURIComponent(groupId)}`
+      );
+    } catch (_) {}
   }
 
   async fetchRemoteGroupPreview(groupId) {

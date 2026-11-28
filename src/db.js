@@ -13,8 +13,9 @@ const { DatabaseSync } = require('node:sqlite');
 const path = require('node:path');
 const fs = require('node:fs');
 
-const DB_DIR = path.join(__dirname, '..', 'data');
-const DB_PATH = path.join(DB_DIR, 'splitwise-p2p.db');
+const CUSTOM_DB_PATH = process.env.SPLITWISE_DB_PATH ? path.resolve(process.env.SPLITWISE_DB_PATH) : null;
+const DB_DIR = CUSTOM_DB_PATH ? path.dirname(CUSTOM_DB_PATH) : path.join(__dirname, '..', 'data');
+const DB_PATH = CUSTOM_DB_PATH || path.join(DB_DIR, 'splitwise-p2p.db');
 
 if (!fs.existsSync(DB_DIR)) {
   fs.mkdirSync(DB_DIR, { recursive: true });
@@ -141,6 +142,36 @@ db.exec(`
     name TEXT NOT NULL,
     is_online INTEGER NOT NULL DEFAULT 0,
     last_seen_at TEXT NOT NULL
+  );
+`);
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS chat_retention (
+    group_id TEXT PRIMARY KEY,
+    ttl_seconds INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+  );
+`);
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS group_archives (
+    group_id TEXT PRIMARY KEY,
+    archived_at TEXT NOT NULL
+  );
+`);
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS recurring_expenses (
+    id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL,
+    description TEXT NOT NULL,
+    amount REAL NOT NULL,
+    paid_by TEXT NOT NULL,
+    split_between TEXT NOT NULL,
+    category TEXT NOT NULL,
+    frequency TEXT NOT NULL,
+    next_due_date TEXT NOT NULL,
+    created_at TEXT NOT NULL
   );
 `);
 

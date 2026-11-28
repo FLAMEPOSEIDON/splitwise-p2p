@@ -18,6 +18,19 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verify Web/Android Asset Parity & Run Ledger Tests
+        run: |
+          diff -u public/index.html android-app/app/src/main/assets/www/index.html
+          diff -u public/styles.css android-app/app/src/main/assets/www/styles.css
+          diff -u public/app.js android-app/app/src/main/assets/www/app.js
+          diff -u public/qrcode.js android-app/app/src/main/assets/www/qrcode.js
+          npm test
+
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
