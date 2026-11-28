@@ -236,23 +236,15 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         // Attach Android Native Bridge to JavaScript
         webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
 
-        // Clean up older OTA cache if a newer APK version has been installed manually
+        // Remove any legacy OTA cache so bundled APK assets always load cleanly
         try {
-            android.content.pm.PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
-            long lastApkUpdate = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getLong("last_apk_update_time", 0);
-            if (pInfo.lastUpdateTime > lastApkUpdate) {
-                File otaDir = new File(getFilesDir(), "ota_www");
-                if (otaDir.exists()) {
-                    File[] files = otaDir.listFiles();
-                    if (files != null) {
-                        for (File f : files) f.delete();
-                    }
-                    otaDir.delete();
+            File otaDir = new File(getFilesDir(), "ota_www");
+            if (otaDir.exists()) {
+                File[] files = otaDir.listFiles();
+                if (files != null) {
+                    for (File f : files) f.delete();
                 }
-                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                        .edit()
-                        .putLong("last_apk_update_time", pInfo.lastUpdateTime)
-                        .apply();
+                otaDir.delete();
             }
         } catch (Exception ignored) {}
 
@@ -1398,89 +1390,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
 
         @JavascriptInterface
         public void performOtaUpdate(String commitSha) {
-            new Thread(() -> {
-                runOnUiThread(() -> Toast.makeText(MainActivity.this, "⚡ Updating directly over-the-air...", Toast.LENGTH_SHORT).show());
-                try {
-                    String[] baseUrls = {
-                        "https://raw.githubusercontent.com/FLAMEPOSEIDON/splitwise-p2p/main/android-app/app/src/main/assets/www/",
-                        "https://raw.githubusercontent.com/FLAMEPOSEIDON/splitwise-p2p/main/public/",
-                        "https://api.github.com/repos/FLAMEPOSEIDON/splitwise-p2p/contents/android-app/app/src/main/assets/www/",
-                        "https://api.github.com/repos/FLAMEPOSEIDON/splitwise-p2p/contents/public/",
-                        "https://cdn.jsdelivr.net/gh/FLAMEPOSEIDON/splitwise-p2p@main/android-app/app/src/main/assets/www/",
-                        "https://cdn.jsdelivr.net/gh/FLAMEPOSEIDON/splitwise-p2p@main/public/"
-                    };
-                    String[] files = {"index.html", "styles.css", "app.js", "qrcode.js"};
-
-                    File otaDir = new File(getFilesDir(), "ota_www");
-                    if (!otaDir.exists()) otaDir.mkdirs();
-
-                    File tempDir = new File(getFilesDir(), "ota_temp");
-                    if (!tempDir.exists()) tempDir.mkdirs();
-
-                    boolean allSuccess = false;
-                    for (String baseUrl : baseUrls) {
-                        boolean candidateSuccess = true;
-                        for (String fName : files) {
-                            String fileUrl = baseUrl + fName;
-                            File tmp = new File(tempDir, fName);
-                            try (InputStream in = openStreamWithRedirects(fileUrl);
-                                 FileOutputStream out = new FileOutputStream(tmp)) {
-                                byte[] buffer = new byte[8192];
-                                int read;
-                                while ((read = in.read(buffer)) != -1) {
-                                    out.write(buffer, 0, read);
-                                }
-                            } catch (Exception ex) {
-                                candidateSuccess = false;
-                                break;
-                            }
-                            if (tmp.length() == 0) {
-                                candidateSuccess = false;
-                                break;
-                            }
-                        }
-                        if (candidateSuccess) {
-                            allSuccess = true;
-                            break;
-                        }
-                    }
-
-                    if (!allSuccess) {
-                        throw new Exception("Could not fetch OTA files. Check internet or repo visibility.");
-                    }
-
-                    // Move to ota_www atomically
-                    for (String fName : files) {
-                        File tmp = new File(tempDir, fName);
-                        File target = new File(otaDir, fName);
-                        if (target.exists()) target.delete();
-                        tmp.renameTo(target);
-                    }
-
-                    final String shaToSave = (commitSha != null && !commitSha.isEmpty()) ? commitSha : "";
-                    if (!shaToSave.isEmpty()) {
-                        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                                .edit()
-                                .putString("splitwise_installed_commit", shaToSave)
-                                .apply();
-                    }
-
-                    runOnUiThread(() -> {
-                        Toast.makeText(MainActivity.this, "🎉 Update applied directly! App is restarting...", Toast.LENGTH_LONG).show();
-                        if (!shaToSave.isEmpty()) {
-                            webView.evaluateJavascript("localStorage.setItem('splitwise_installed_commit', '" + shaToSave + "');", null);
-                        }
-                        webView.clearCache(true);
-                        webView.reload();
-                    });
-                } catch (Exception e) {
-                    Log.e(TAG, "OTA update error: " + e.getMessage(), e);
-                    runOnUiThread(() -> {
-                        Toast.makeText(MainActivity.this, "Direct update failed: " + e.getMessage() + ". Downloading APK...", Toast.LENGTH_SHORT).show();
-                    });
-                    installApkUpdate("https://github.com/FLAMEPOSEIDON/splitwise-p2p/releases/latest/download/SplitwiseP2P.apk");
-                }
-            }).start();
+            installApkUpdate("https://github.com/FLAMEPOSEIDON/splitwise-p2p/releases/latest/download/SplitwiseP2P.apk");
         }
 
         @JavascriptInterface

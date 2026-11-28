@@ -1589,8 +1589,8 @@ body.modal-open {
   border-radius: var(--radius-md);
   padding: 12px 14px;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
+  align-items: stretch;
   gap: 10px;
   margin-bottom: 12px;
 }
@@ -1600,18 +1600,18 @@ body.modal-open {
   align-items: center;
   gap: 12px;
   min-width: 0;
-  flex: 1;
+  width: 100%;
 }
 
 .chat-header-avatar {
-  width: 42px;
-  height: 42px;
+  width: 40px;
+  height: 40px;
   border-radius: 12px;
   background: linear-gradient(135deg, var(--primary), var(--cyan));
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 1.2rem;
+  font-size: 1.15rem;
   color: #ffffff;
   font-weight: 700;
   flex-shrink: 0;
@@ -1640,8 +1640,18 @@ body.modal-open {
 
 .chat-header-actions {
   display: flex;
+  align-items: center;
   gap: 6px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.chat-header-actions .btn-sm {
+  flex: 1 1 auto;
+  justify-content: center;
+  padding: 6px 10px;
+  font-size: 0.76rem;
 }
 
 .chat-conversation-picker-section {
@@ -1709,9 +1719,9 @@ body.modal-open {
   position: relative;
   display: flex;
   flex-direction: column;
-  height: calc(100vh - 290px);
-  height: calc(100dvh - 290px);
-  min-height: 360px;
+  height: calc(100vh - 335px);
+  height: calc(100dvh - 335px);
+  min-height: 310px;
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);

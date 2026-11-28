@@ -4471,47 +4471,24 @@ function openUpdateModal() {
   openModal('modal-update-available');
 }
 
-const REQUIRED_BRIDGE_VERSION = 2;
-
 function performAppUpdate() {
   if (!latestUpdateData) return;
 
   const targetSha = latestUpdateData.sha;
   closeModal('modal-update-available');
 
-  if (isNativeApp && window.AndroidBridge && typeof window.AndroidBridge.performOtaUpdate === 'function') {
-    const bridgeVer = typeof window.AndroidBridge.getBridgeVersion === 'function'
-      ? Number(window.AndroidBridge.getBridgeVersion()) || 1
-      : 1;
-    if (bridgeVer < REQUIRED_BRIDGE_VERSION) {
-      if (typeof window.AndroidBridge.installApkUpdate === 'function') {
-        showToast('📦 Native APK upgrade required for this release. Downloading APK...');
-        window.AndroidBridge.installApkUpdate(latestUpdateData.downloadUrl);
-        return;
-      }
-      alert('This update includes new native Android features. Please install the latest APK from GitHub Releases.');
-      return;
-    }
-    localStorage.setItem('splitwise_installed_commit', targetSha);
-    localStorage.setItem('splitwise_dismissed_commit', targetSha);
-    if (typeof window.AndroidBridge.setInstalledCommit === 'function') {
-      window.AndroidBridge.setInstalledCommit(targetSha);
-    }
-    showToast('⚡ Updating app directly over the air...');
-    window.AndroidBridge.performOtaUpdate(targetSha);
-  } else if (isNativeApp && window.AndroidBridge && typeof window.AndroidBridge.installApkUpdate === 'function') {
-    localStorage.setItem('splitwise_installed_commit', targetSha);
-    localStorage.setItem('splitwise_dismissed_commit', targetSha);
+  localStorage.setItem('splitwise_installed_commit', targetSha);
+  localStorage.setItem('splitwise_dismissed_commit', targetSha);
+  if (isNativeApp && window.AndroidBridge && typeof window.AndroidBridge.setInstalledCommit === 'function') {
+    window.AndroidBridge.setInstalledCommit(targetSha);
+  }
+
+  if (isNativeApp && window.AndroidBridge && typeof window.AndroidBridge.installApkUpdate === 'function') {
     window.AndroidBridge.installApkUpdate(latestUpdateData.downloadUrl);
-    showToast('Starting APK download & update...');
+    showToast('Downloading latest APK update...');
   } else {
-    localStorage.setItem('splitwise_installed_commit', targetSha);
-    localStorage.setItem('splitwise_dismissed_commit', targetSha);
     window.open(latestUpdateData.downloadUrl, '_blank');
-    showToast('Opening download link...');
-    setTimeout(() => {
-      window.location.reload();
-    }, 1500);
+    showToast('Opening APK download...');
   }
 }
 
