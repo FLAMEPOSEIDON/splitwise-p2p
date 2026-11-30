@@ -666,6 +666,20 @@ if (isNativeApp) {
       await loadMongoStatus();
     }
   };
+
+  window.openFromNotification = async function(convId, convType) {
+    if (!convId) return;
+    await refreshData();
+    if (convType === 'DIRECT' || convId.startsWith('dm_')) {
+      switchView('view-chat');
+      initChatView(convId);
+    } else if (convType === 'GROUP_CHAT') {
+      await openGroupDetail(convId);
+      switchDetailTab('chat');
+    } else {
+      await openGroupDetail(convId);
+    }
+  };
 }
 
 async function fetchApi(endpoint, options = {}) {

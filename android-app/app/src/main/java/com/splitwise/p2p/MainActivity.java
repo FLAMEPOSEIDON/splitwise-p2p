@@ -95,10 +95,15 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     private WebView webView;
     private GmsBarcodeScanner barcodeScanner;
     private ValueCallback<Uri[]> uploadMessage;
+    private volatile boolean webViewReady = false;
+    private String pendingNotifConvId = null;
+    private String pendingNotifConvType = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        captureNotificationIntent(getIntent());
+        WhatsAppNotificationHelper.ensureBaselineInitialized(this);
 
         // 1. Acquire Wi-Fi Multicast Lock
         WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
@@ -231,6 +236,13 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                     if (ota != null) return ota;
                 }
                 return super.shouldInterceptRequest(view, url);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                webViewReady = true;
+                dispatchPendingNotificationOpen();
             }
         });
 
@@ -504,10 +516,46 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        captureNotificationIntent(intent);
+        dispatchPendingNotificationOpen();
+    }
+
+    private void captureNotificationIntent(Intent intent) {
+        if (intent == null) return;
+        String cid = intent.getStringExtra("openConvId");
+        String ctype = intent.getStringExtra("openConvType");
+        if (cid != null && !cid.isEmpty()) {
+            pendingNotifConvId = cid;
+            pendingNotifConvType = ctype != null ? ctype : "GROUP";
+        }
+    }
+
+    private void dispatchPendingNotificationOpen() {
+        if (!webViewReady || webView == null || pendingNotifConvId == null || pendingNotifConvId.isEmpty()) return;
+        final String cid = pendingNotifConvId;
+        final String ctype = pendingNotifConvType != null ? pendingNotifConvType : "GROUP";
+        pendingNotifConvId = null;
+        pendingNotifConvType = null;
+        runOnUiThread(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript(
+                        "if (window.openFromNotification) window.openFromNotification("
+                                + JSONObject.quote(cid) + ", " + JSONObject.quote(ctype) + ");",
+                        null
+                );
+            }
+        });
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         isAppInForeground = true;
         isAnyForeground = true;
+        WhatsAppNotificationHelper.clearAllAlertsAndStacks(this);
         if (multicastLock != null && !multicastLock.isHeld()) {
             try { multicastLock.acquire(); } catch (Exception ignored) {}
         }
@@ -526,6 +574,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         if (supabaseSyncService != null) supabaseSyncService.onAppResume();
         syncBackgroundServiceState();
         notifyWebView("DATA_MERGED");
+        dispatchPendingNotificationOpen();
     }
 
     @Override

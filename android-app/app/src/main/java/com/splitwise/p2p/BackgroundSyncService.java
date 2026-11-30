@@ -79,37 +79,10 @@ public class BackgroundSyncService extends Service {
 
     public static void showAlertNotification(Context context, String title, String body) {
         if (context == null) return;
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                    && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
-                    != PackageManager.PERMISSION_GRANTED) {
-                return;
-            }
-            NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm == null) return;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                NotificationChannel ch = new NotificationChannel(
-                        CHANNEL_UPDATES,
-                        "SettleMint Updates",
-                        NotificationManager.IMPORTANCE_DEFAULT
-                );
-                nm.createNotificationChannel(ch);
-            }
-            Intent tapIntent = new Intent(context, MainActivity.class);
-            tapIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT
-                    | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
-            PendingIntent pi = PendingIntent.getActivity(context, 1, tapIntent, piFlags);
-
-            NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_UPDATES)
-                    .setSmallIcon(R.drawable.ic_launcher)
-                    .setContentTitle(title)
-                    .setContentText(body)
-                    .setAutoCancel(true)
-                    .setContentIntent(pi)
-                    .setPriority(NotificationCompat.PRIORITY_DEFAULT);
-            nm.notify(NOTIF_ID_ALERT, builder.build());
-        } catch (Exception ignored) {}
+        SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        String devId = prefs.getString(PREF_DEVICE_ID, "local");
+        String devName = prefs.getString(PREF_DEVICE_NAME, "Me");
+        WhatsAppNotificationHelper.notifyNewIncomingItems(context, DatabaseHelper.getInstance(context), devId, devName);
     }
 
     @Override
@@ -217,7 +190,9 @@ public class BackgroundSyncService extends Service {
 
                 int merged = cloudSync.syncBackgroundBlocking();
                 if (merged > 0 && !MainActivity.isAnyForeground) {
-                    showAlertNotification(this, "SettleMint • New Sync Update", merged + " new cloud update(s) received");
+                    String devId = prefs.getString(PREF_DEVICE_ID, "local");
+                    String devName = prefs.getString(PREF_DEVICE_NAME, "Me");
+                    WhatsAppNotificationHelper.notifyNewIncomingItems(this, dbHelper, devId, devName);
                 }
             }
         } catch (Exception e) {

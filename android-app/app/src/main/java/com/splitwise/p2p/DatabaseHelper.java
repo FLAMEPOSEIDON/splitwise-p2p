@@ -2234,4 +2234,56 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         }
         return res;
     }
+
+    // --- Recent Incoming Events for WhatsApp-Style Notifications ---
+
+    public JSONArray listRecentIncomingMessagesForNotif(String myDeviceId, int limit) {
+        JSONArray arr = new JSONArray();
+        SQLiteDatabase db = getReadableDatabase();
+        ensureChatAndInviteTables(db);
+        String sql = "SELECT m.id, m.group_id, m.sender_device_id, m.sender_name, m.text, m.timestamp, g.name AS group_name " +
+                "FROM messages m LEFT JOIN groups g ON m.group_id = g.id " +
+                "WHERE m.sender_device_id != ? " +
+                "ORDER BY m.timestamp DESC LIMIT ?";
+        try (Cursor c = db.rawQuery(sql, new String[]{myDeviceId != null ? myDeviceId : "", String.valueOf(Math.max(1, limit))})) {
+            while (c.moveToNext()) {
+                JSONObject obj = new JSONObject();
+                obj.put("id", c.getString(0));
+                obj.put("group_id", c.getString(1));
+                obj.put("sender_device_id", c.getString(2));
+                obj.put("sender_name", c.getString(3));
+                obj.put("text", c.getString(4));
+                obj.put("timestamp", c.getString(5));
+                obj.put("group_name", c.isNull(6) ? "" : c.getString(6));
+                arr.put(obj);
+            }
+        } catch (Exception ignored) {}
+        return arr;
+    }
+
+    public JSONArray listRecentIncomingExpensesForNotif(String myDeviceId, int limit) {
+        JSONArray arr = new JSONArray();
+        SQLiteDatabase db = getReadableDatabase();
+        ensureGroupColumns(db);
+        String sql = "SELECT e.id, e.group_id, e.description, e.amount, e.paid_by, e.category, e.updated_hlc, g.name AS group_name " +
+                "FROM expenses e LEFT JOIN groups g ON e.group_id = g.id " +
+                "WHERE e.deleted = 0 AND e.created_by_device != ? " +
+                "ORDER BY e.updated_hlc DESC LIMIT ?";
+        try (Cursor c = db.rawQuery(sql, new String[]{myDeviceId != null ? myDeviceId : "", String.valueOf(Math.max(1, limit))})) {
+            while (c.moveToNext()) {
+                JSONObject obj = new JSONObject();
+                obj.put("id", c.getString(0));
+                obj.put("group_id", c.getString(1));
+                obj.put("description", c.getString(2));
+                obj.put("amount", c.getDouble(3));
+                obj.put("paid_by", c.getString(4));
+                obj.put("category", c.isNull(5) ? "General" : c.getString(5));
+                obj.put("updated_hlc", c.isNull(6) ? "" : c.getString(6));
+                obj.put("group_name", c.isNull(7) ? "" : c.getString(7));
+                obj.put("payer_display", formatPayerNames(c.getString(4)));
+                arr.put(obj);
+            }
+        } catch (Exception ignored) {}
+        return arr;
+    }
 }
