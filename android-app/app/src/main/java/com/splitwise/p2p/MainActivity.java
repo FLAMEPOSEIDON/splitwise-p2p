@@ -78,7 +78,8 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     private static final int PERMISSION_REQ_CODE = 1001;
     private static final int FILECHOOSER_RESULTCODE = 2001;
     private static final int BRIDGE_VERSION = 2;
-    private static final String NOTIF_CHANNEL_ID = "settlemint_updates";
+
+    public static volatile boolean isAnyForeground = false;
 
     private String deviceId;
     private String deviceName;
@@ -123,7 +124,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
 
         // 3. Database & Sync
         hlcClock = new HlcClock(deviceId);
-        dbHelper = new DatabaseHelper(this);
+        dbHelper = DatabaseHelper.getInstance(this);
 
         // Start Wi-Fi Mesh Sync (TCP Socket + NSD mDNS)
         syncService = new P2pSyncService(this, deviceId, deviceName, hlcClock, dbHelper, this);
@@ -359,6 +360,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
             if (nearbySyncService != null) {
                 nearbySyncService.start();
             }
+            syncBackgroundServiceState();
         }
     }
 
@@ -434,7 +436,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     public void onDataMerged(int count) {
         notifyWebView("DATA_MERGED");
         if (count > 0 && !isAppInForeground) {
-            showBackgroundSyncNotification("SettleMint Synced", count + " new update(s) received from nearby peer");
+            BackgroundSyncService.showAlertNotification(this, "SettleMint Synced", count + " new update(s) received from nearby peer");
         }
         if (count > 0 && supabaseSyncService != null && supabaseSyncService.isEnabled()) {
             // Bridge offline mesh changes up to Supabase when online
@@ -446,41 +448,18 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     public void onCloudDataMerged(int count) {
         notifyWebView("DATA_MERGED");
         if (count > 0 && !isAppInForeground) {
-            showBackgroundSyncNotification("SettleMint Cloud Update", count + " new update(s) synced");
+            BackgroundSyncService.showAlertNotification(this, "SettleMint Cloud Update", count + " new update(s) synced");
         }
     }
 
-    private void showBackgroundSyncNotification(String title, String body) {
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                return;
-            }
-            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm == null) return;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                NotificationChannel ch = new NotificationChannel(
-                        NOTIF_CHANNEL_ID,
-                        "SettleMint Updates",
-                        NotificationManager.IMPORTANCE_DEFAULT
-                );
-                nm.createNotificationChannel(ch);
-            }
-            Intent tapIntent = new Intent(this, MainActivity.class);
-            tapIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT
-                    | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
-            PendingIntent pi = PendingIntent.getActivity(this, 1, tapIntent, piFlags);
-
-            NotificationCompat.Builder builder = new NotificationCompat.Builder(this, NOTIF_CHANNEL_ID)
-                    .setSmallIcon(R.drawable.ic_launcher)
-                    .setContentTitle(title)
-                    .setContentText(body)
-                    .setAutoCancel(true)
-                    .setContentIntent(pi)
-                    .setPriority(NotificationCompat.PRIORITY_DEFAULT);
-            nm.notify(2001, builder.build());
-        } catch (Exception ignored) {}
+    private void syncBackgroundServiceState() {
+        if (supabaseSyncService != null
+                && supabaseSyncService.isEnabled()
+                && supabaseSyncService.isBackgroundSyncEnabled()) {
+            BackgroundSyncService.startIfForeground(this);
+        } else {
+            BackgroundSyncService.stop(this);
+        }
     }
 
     @Override
@@ -528,6 +507,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     protected void onResume() {
         super.onResume();
         isAppInForeground = true;
+        isAnyForeground = true;
         if (multicastLock != null && !multicastLock.isHeld()) {
             try { multicastLock.acquire(); } catch (Exception ignored) {}
         }
@@ -544,6 +524,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         if (syncService != null) syncService.broadcastSync();
         if (nearbySyncService != null) nearbySyncService.broadcastSync();
         if (supabaseSyncService != null) supabaseSyncService.onAppResume();
+        syncBackgroundServiceState();
         notifyWebView("DATA_MERGED");
     }
 
@@ -551,12 +532,15 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     protected void onPause() {
         super.onPause();
         isAppInForeground = false;
+        isAnyForeground = false;
         if (supabaseSyncService != null) supabaseSyncService.onAppPause();
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        isAppInForeground = false;
+        isAnyForeground = false;
         if (syncService != null) syncService.stop();
         if (nearbySyncService != null) nearbySyncService.stop();
         if (supabaseSyncService != null) supabaseSyncService.shutdown();
@@ -847,7 +831,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                         boolean rawOnline = cp.optBoolean("is_online", false);
                         String lastSeenAt = cp.optString("last_seen_at", "");
                         long seenMs = parseIsoMillis(lastSeenAt);
-                        boolean isCloudOnline = rawOnline && seenMs > 0 && (nowMs - seenMs) <= 45000L;
+                        boolean isCloudOnline = rawOnline && seenMs > 0 && (nowMs - seenMs) <= 150000L;
 
                         String key = "dev:" + devId;
                         JSONObject existing = peerMap.get(key);
@@ -1185,9 +1169,22 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
 
         @JavascriptInterface
         public String saveSupabaseConfig(boolean enabled, String url, String anonKey) {
-            return supabaseSyncService != null
-                    ? supabaseSyncService.saveAndTestConfig(enabled, url, anonKey).toString()
-                    : "{\"success\":false,\"error\":\"Cloud service not initialized\"}";
+            if (supabaseSyncService == null) {
+                return "{\"success\":false,\"error\":\"Cloud service not initialized\"}";
+            }
+            JSONObject res = supabaseSyncService.saveAndTestConfig(enabled, url, anonKey);
+            syncBackgroundServiceState();
+            return res.toString();
+        }
+
+        @JavascriptInterface
+        public String setBackgroundSyncEnabled(boolean enabled) {
+            if (supabaseSyncService != null) {
+                supabaseSyncService.setBackgroundSyncEnabled(enabled);
+                syncBackgroundServiceState();
+                return "{\"success\":true,\"backgroundSyncEnabled\":" + enabled + "}";
+            }
+            return "{\"success\":false}";
         }
 
         @JavascriptInterface

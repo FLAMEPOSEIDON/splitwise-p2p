@@ -932,6 +932,13 @@ async function fetchApi(endpoint, options = {}) {
         }
         return { success: true, message: 'Cloud sync disabled.' };
       }
+      if (endpoint === '/api/addon/supabase/background' && options.method === 'POST') {
+        const body = JSON.parse(options.body || '{}');
+        if (typeof window.AndroidBridge.setBackgroundSyncEnabled === 'function') {
+          return JSON.parse(window.AndroidBridge.setBackgroundSyncEnabled(Boolean(body.enabled)) || '{"success":true}');
+        }
+        return { success: false, error: 'Please update the APK for background sync toggle' };
+      }
       if ((endpoint === '/api/addon/supabase/sync' || endpoint === '/api/addon/mongo/sync') && options.method === 'POST') {
         if (typeof window.AndroidBridge.syncSupabaseNow === 'function') {
           return JSON.parse(window.AndroidBridge.syncSupabaseNow() || '{}');
@@ -4703,6 +4710,15 @@ async function loadMongoStatus() {
         const keyTail = status.anonKey && status.anonKey.length > 6 ? ` • Key ••••${status.anonKey.slice(-6)}` : '';
         el.cloudConnectedProject.textContent = status.lastError ? status.lastError : `${cleanHost}${keyTail}`;
       }
+      const bgRow = document.getElementById('cloud-bg-sync-row');
+      const bgBtn = document.getElementById('btn-toggle-bg-sync');
+      if (bgRow) bgRow.style.display = isNativeApp ? 'flex' : 'none';
+      if (bgBtn) {
+        const bgOn = status.backgroundSyncEnabled !== false;
+        bgBtn.textContent = bgOn ? '🟢 On' : '⚪ Paused';
+        bgBtn.style.color = bgOn ? 'var(--primary)' : 'var(--text-muted)';
+        bgBtn.style.borderColor = bgOn ? 'rgba(16, 185, 129, 0.45)' : 'var(--border)';
+      }
     }
 
     if (el.mongoSyncInfo) el.mongoSyncInfo.style.display = 'block';
@@ -4796,6 +4812,20 @@ safeOn(el.btnCancelEditCloud, 'click', () => {
 });
 
 safeOn(el.btnDisableCloudSummary, 'click', disableCloudSyncWithFeedback);
+
+safeOn(document.getElementById('btn-toggle-bg-sync'), 'click', async () => {
+  const cur = !(state.cloudConfig && state.cloudConfig.backgroundSyncEnabled === false);
+  const next = !cur;
+  triggerHaptic();
+  const res = await fetchApi('/api/addon/supabase/background', {
+    method: 'POST',
+    body: JSON.stringify({ enabled: next }),
+  });
+  if (res && res.success !== false) {
+    showToast(next ? '🟢 Always-Online & background alerts enabled' : '⚪ Background sync paused');
+    await loadMongoStatus();
+  }
+});
 
 safeOn(el.formMongoAddon, 'submit', async (e) => {
   e.preventDefault();

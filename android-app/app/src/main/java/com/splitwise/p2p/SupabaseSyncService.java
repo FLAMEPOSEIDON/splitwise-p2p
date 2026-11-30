@@ -77,6 +77,7 @@ public class SupabaseSyncService {
     private volatile String lastSyncTime = "";
     private volatile String lastError = "";
     private volatile boolean connected = false;
+    private volatile long lastCloudPurgeMs = 0L;
 
     public SupabaseSyncService(Context context, String deviceId, HlcClock hlcClock, DatabaseHelper db, OnCloudSyncListener listener) {
         this(context, deviceId, "Android Peer", hlcClock, db, listener);
@@ -144,6 +145,7 @@ public class SupabaseSyncService {
             obj.put("configured", !supabaseUrl.isEmpty() && !anonKey.isEmpty());
             obj.put("connected", connected && enabled);
             obj.put("syncing", isSyncing.get());
+            obj.put("backgroundSyncEnabled", isBackgroundSyncEnabled());
             obj.put("lastSyncTime", lastSyncTime.isEmpty() ? JSONObject.NULL : lastSyncTime);
             obj.put("lastError", lastError.isEmpty() ? JSONObject.NULL : lastError);
         } catch (Exception ignored) {}
@@ -214,6 +216,24 @@ public class SupabaseSyncService {
         return enabled && !supabaseUrl.isEmpty() && !anonKey.isEmpty();
     }
 
+    public boolean isBackgroundSyncEnabled() {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean("background_sync_enabled", true);
+    }
+
+    public void setBackgroundSyncEnabled(boolean enable) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean("background_sync_enabled", enable)
+                .apply();
+        if (!enable && !isForeground && isEnabled()) {
+            pushPresenceAsync(false);
+        } else if (enable && isEnabled()) {
+            pushPresenceAsync(true);
+        }
+        notifyStatusChanged();
+    }
+
     public void onAppResume() {
         isForeground = true;
         if (isEnabled()) {
@@ -226,9 +246,81 @@ public class SupabaseSyncService {
     public void onAppPause() {
         isForeground = false;
         stopPolling();
-        if (isEnabled()) {
+        if (isEnabled() && !isBackgroundSyncEnabled()) {
             pushPresenceAsync(false);
         }
+    }
+
+    public int syncBackgroundBlocking() {
+        if (!isEnabled() || !isNetworkAvailable()) return 0;
+        if (isSyncing.get()) return 0;
+        try {
+            // 1. Minimal 1-request presence heartbeat (~95 bytes)
+            try {
+                pushPresenceDirect(supabaseUrl, isForeground || isBackgroundSyncEnabled());
+            } catch (Exception ignored) {}
+
+            // 2. Fast delta probe (only up to 5 latest HLCs across all groups/DMs)
+            boolean hasChanges = false;
+            JSONArray localGroups = db.listGroups(deviceId);
+            List<String> groupIds = new ArrayList<>();
+            for (int i = 0; i < localGroups.length(); i++) {
+                String gid = localGroups.getJSONObject(i).optString("id", "");
+                if (!gid.isEmpty()) groupIds.add(gid);
+            }
+
+            if (!groupIds.isEmpty()) {
+                String inClause = buildInFilter(groupIds);
+                String expProbeUrl = supabaseUrl + "/rest/v1/expenses?group_id=in." + urlEnc(inClause)
+                        + "&order=updated_hlc.desc&limit=5&select=group_id,updated_hlc";
+                String expResp = httpRequest("GET", expProbeUrl, null, null);
+                JSONArray expArr = new JSONArray(expResp);
+                for (int i = 0; i < expArr.length(); i++) {
+                    JSONObject row = expArr.getJSONObject(i);
+                    String gid = row.optString("group_id", "");
+                    String hlc = row.optString("updated_hlc", "");
+                    if (!gid.isEmpty() && !hlc.isEmpty()
+                            && HlcClock.compare(hlc, db.getLastSeenHlc(gid, CP_PULL)) > 0) {
+                        hasChanges = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!hasChanges) {
+                String dmFilter = "group_id.like." + "dm_" + deviceId + "_*" + ",group_id.like." + "dm_*_" + deviceId;
+                String msgOrFilter = groupIds.isEmpty()
+                        ? "(" + dmFilter + ")"
+                        : "(group_id.in." + buildInFilter(groupIds) + "," + dmFilter + ")";
+                String msgProbeUrl = supabaseUrl + "/rest/v1/messages?or=" + urlEnc(msgOrFilter)
+                        + "&order=hlc.desc&limit=5&select=group_id,hlc";
+                String msgResp = httpRequest("GET", msgProbeUrl, null, null);
+                JSONArray msgArr = new JSONArray(msgResp);
+                for (int i = 0; i < msgArr.length(); i++) {
+                    JSONObject row = msgArr.getJSONObject(i);
+                    String gid = row.optString("group_id", "");
+                    String hlc = row.optString("hlc", "");
+                    if (gid.isEmpty() || hlc.isEmpty()) continue;
+                    String checkpointBucket = gid.startsWith("dm_") ? DM_BUCKET_ID : gid;
+                    if (HlcClock.compare(hlc, db.getLastSeenHlc(checkpointBucket, CP_MSG_PULL)) > 0) {
+                        hasChanges = true;
+                        break;
+                    }
+                }
+            }
+
+            if (hasChanges) {
+                return runSyncInternal();
+            }
+
+            this.connected = true;
+            this.lastError = "";
+            this.lastSyncTime = nowIso();
+            persistConfig();
+        } catch (Exception e) {
+            Log.d(TAG, "Background light probe error: " + e.getMessage());
+        }
+        return 0;
     }
 
     public void pushPresenceAsync(final boolean isOnline) {
@@ -264,7 +356,7 @@ public class SupabaseSyncService {
     private void syncCloudPresenceInternal() {
         // Best-effort so deployments without cloud_presence table still sync groups/messages normally
         try {
-            pushPresenceDirect(supabaseUrl, isForeground);
+            pushPresenceDirect(supabaseUrl, isForeground || isBackgroundSyncEnabled());
             String pullUrl = supabaseUrl + "/rest/v1/cloud_presence?select=device_id,device_name,is_online,last_seen_at&order=last_seen_at.desc&limit=100";
             String resp = httpRequest("GET", pullUrl, null, null);
             if (resp != null && !resp.isEmpty()) {
@@ -279,6 +371,11 @@ public class SupabaseSyncService {
     private void purgeCloudExpiredMessages() {
         try {
             db.purgeExpiredMessages();
+            long now = System.currentTimeMillis();
+            if ((now - lastCloudPurgeMs) < 900_000L) {
+                return;
+            }
+            lastCloudPurgeMs = now;
             Map<String, Integer> retentions = db.getAllChatRetentions();
             if (retentions.isEmpty()) return;
             for (Map.Entry<String, Integer> entry : retentions.entrySet()) {

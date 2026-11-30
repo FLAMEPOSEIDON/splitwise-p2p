@@ -15,6 +15,18 @@ import java.util.*;
 public class DatabaseHelper extends SQLiteOpenHelper {
     public static final String DATABASE_NAME = "splitwise_p2p.db";
     public static final int DATABASE_VERSION = 2;
+    private static volatile DatabaseHelper sInstance;
+
+    public static DatabaseHelper getInstance(Context context) {
+        if (sInstance == null) {
+            synchronized (DatabaseHelper.class) {
+                if (sInstance == null) {
+                    sInstance = new DatabaseHelper(context.getApplicationContext());
+                }
+            }
+        }
+        return sInstance;
+    }
 
     public DatabaseHelper(Context context) {
         super(context, DATABASE_NAME, null, DATABASE_VERSION);

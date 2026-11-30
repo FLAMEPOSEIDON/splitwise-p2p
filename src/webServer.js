@@ -77,7 +77,7 @@ class WebServer {
         if (!devId || devId === this.deviceId) continue;
         const name = (cp.name || 'Cloud Peer').trim() || 'Cloud Peer';
         const seenMs = Date.parse(cp.last_seen_at || '');
-        const isCloudOnline = Boolean(cp.is_online) && Number.isFinite(seenMs) && (nowMs - seenMs <= 45000);
+        const isCloudOnline = Boolean(cp.is_online) && Number.isFinite(seenMs) && (nowMs - seenMs <= 150000);
         const key = `dev:${devId}`;
         let existing = peerMap.get(key);
         if (!existing) {
@@ -844,6 +844,18 @@ class WebServer {
       this.supabaseSync.saveConfig({ enabled: false }).then((result) => {
         this._broadcastBrowserEvent('CLOUD_STATUS_CHANGED', this.supabaseSync.getStatus());
         sendJson(200, result);
+      });
+      return;
+    }
+
+    // POST /api/addon/supabase/background (Toggle background always-online on Android)
+    if (pathname === '/api/addon/supabase/background' && req.method === 'POST') {
+      parseBody((err, body) => {
+        if (err) {
+          sendJson(400, { error: 'Invalid JSON body' });
+          return;
+        }
+        sendJson(200, { success: true, backgroundSyncEnabled: Boolean(body.enabled) });
       });
       return;
     }
