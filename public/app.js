@@ -4728,8 +4728,8 @@ async function loadMongoStatus() {
       const bgBtn = document.getElementById('btn-toggle-bg-sync');
       if (bgRow) bgRow.style.display = isNativeApp ? 'flex' : 'none';
       if (bgBtn) {
-        const bgOn = status.backgroundSyncEnabled !== false;
-        bgBtn.textContent = bgOn ? '🟢 On' : '⚪ Paused';
+        const bgOn = status.backgroundSyncEnabled === true;
+        bgBtn.textContent = bgOn ? '🟢 On' : 'Off';
         bgBtn.style.color = bgOn ? 'var(--primary)' : 'var(--text-muted)';
         bgBtn.style.borderColor = bgOn ? 'rgba(16, 185, 129, 0.45)' : 'var(--border)';
       }
@@ -4828,7 +4828,7 @@ safeOn(el.btnCancelEditCloud, 'click', () => {
 safeOn(el.btnDisableCloudSummary, 'click', disableCloudSyncWithFeedback);
 
 safeOn(document.getElementById('btn-toggle-bg-sync'), 'click', async () => {
-  const cur = !(state.cloudConfig && state.cloudConfig.backgroundSyncEnabled === false);
+  const cur = Boolean(state.cloudConfig && state.cloudConfig.backgroundSyncEnabled === true);
   const next = !cur;
   triggerHaptic();
   const res = await fetchApi('/api/addon/supabase/background', {
@@ -4836,7 +4836,7 @@ safeOn(document.getElementById('btn-toggle-bg-sync'), 'click', async () => {
     body: JSON.stringify({ enabled: next }),
   });
   if (res && res.success !== false) {
-    showToast(next ? '🟢 Always-Online & background alerts enabled' : '⚪ Background sync paused');
+    showToast(next ? '🟢 Always-Online live sync enabled' : '🔕 Silent background sync active (~15m, no banner)');
     await loadMongoStatus();
   }
 });

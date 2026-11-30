@@ -39,8 +39,9 @@
     <!-- In-App Direct APK Updates without Browser Redirect -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
-    <!-- Optional Notifications & Background Live Sync for messages/expenses (Android 13/14+) -->
+    <!-- Optional Notifications & Background Sync (Android 13/14+) -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
@@ -76,12 +77,18 @@
             </intent-filter>
         </activity>
 
-        <!-- Background Cloud Sync & Always-Online Presence Service -->
+        <!-- Background Cloud Sync & Always-Online Presence Service (Opt-In) -->
         <service
             android:name=".BackgroundSyncService"
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Silent Periodic Background Sync Job (Default, no ongoing notification) -->
+        <service
+            android:name=".BackgroundSyncJobService"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="false" />
 
         <!-- WhatsApp-style inline notification Reply / Mark-as-Read receiver -->
         <receiver

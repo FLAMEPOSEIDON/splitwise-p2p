@@ -465,12 +465,16 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     }
 
     private void syncBackgroundServiceState() {
-        if (supabaseSyncService != null
-                && supabaseSyncService.isEnabled()
-                && supabaseSyncService.isBackgroundSyncEnabled()) {
-            BackgroundSyncService.startIfForeground(this);
+        if (supabaseSyncService != null && supabaseSyncService.isEnabled()) {
+            BackgroundSyncJobService.schedulePeriodicSync(this);
+            if (supabaseSyncService.isBackgroundSyncEnabled()) {
+                BackgroundSyncService.startIfForeground(this);
+            } else {
+                BackgroundSyncService.stop(this);
+            }
         } else {
             BackgroundSyncService.stop(this);
+            BackgroundSyncJobService.cancelPeriodicSync(this);
         }
     }
 

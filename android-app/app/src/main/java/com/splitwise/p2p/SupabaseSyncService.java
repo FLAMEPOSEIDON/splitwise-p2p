@@ -218,7 +218,7 @@ public class SupabaseSyncService {
 
     public boolean isBackgroundSyncEnabled() {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getBoolean("background_sync_enabled", true);
+                .getBoolean("background_sync_enabled", false);
     }
 
     public void setBackgroundSyncEnabled(boolean enable) {
