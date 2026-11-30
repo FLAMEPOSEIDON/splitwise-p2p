@@ -879,10 +879,10 @@ function getActivityFeed(limit = 100, targetGroupId = null) {
     }
   } catch (_) {}
 
-  // 3. Query from activity_log table (contains both original adds and detailed update history!)
+  // 3. Query from activity_log table (exclude chat messages from ledger activity feed)
   const actRows = targetGroupId
-    ? db.prepare(`SELECT * FROM activity_log WHERE group_id = ? ORDER BY timestamp DESC LIMIT 200`).all(targetGroupId)
-    : db.prepare(`SELECT * FROM activity_log ORDER BY timestamp DESC LIMIT 250`).all();
+    ? db.prepare(`SELECT * FROM activity_log WHERE group_id = ? AND type != 'CHAT_MESSAGE' ORDER BY timestamp DESC LIMIT 200`).all(targetGroupId)
+    : db.prepare(`SELECT * FROM activity_log WHERE type != 'CHAT_MESSAGE' ORDER BY timestamp DESC LIMIT 250`).all();
 
   for (const row of actRows) {
     const groupName = groupMap[row.group_id] || 'Unknown Group';
@@ -963,9 +963,6 @@ function addMessage(groupId, senderDeviceId, senderName, text, hlcClock) {
     `INSERT INTO messages (id, group_id, sender_device_id, sender_name, text, timestamp, hlc)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
   ).run(id, groupId, senderDeviceId, senderName, text, now, hlc);
-
-  const preview = text.length > 30 ? text.slice(0, 30) + '...' : text;
-  logActivity(groupId, 'CHAT_MESSAGE', '💬', `${senderName}: "${preview}"`, `in ${getGroupName(groupId)}`, null, 0, now, now.split('T')[0]);
 
   return { id, group_id: groupId, sender_device_id: senderDeviceId, sender_name: senderName, text, timestamp: now, hlc };
 }

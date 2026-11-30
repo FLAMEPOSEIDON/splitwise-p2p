@@ -672,8 +672,10 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                 for (int i = 0; i < expenses.length(); i++) {
                     total += expenses.getJSONObject(i).getDouble("amount");
                 }
+                double roundedTotal = Math.round(total * 100.0) / 100.0;
                 g.put("expenseCount", expenses.length());
-                g.put("totalAmount", Math.round(total * 100.0) / 100.0);
+                g.put("totalAmount", roundedTotal);
+                g.put("totalSpend", roundedTotal);
 
                 Map<String, Double> balances = computeBalances(gid);
                 JSONObject bObj = new JSONObject();
@@ -1481,10 +1483,10 @@ public class DatabaseHelper extends SQLiteOpenHelper {
 
         List<JSONObject> list = new ArrayList<>();
 
-        // 4. Query from activity_log table (contains both original adds and detailed update history!)
+        // 4. Query from activity_log table (exclude chat messages from ledger activity feed)
         String actSql = (targetGroupId != null && !targetGroupId.isEmpty())
-                ? "SELECT * FROM activity_log WHERE group_id = ? ORDER BY timestamp DESC LIMIT 200"
-                : "SELECT * FROM activity_log ORDER BY timestamp DESC LIMIT 250";
+                ? "SELECT * FROM activity_log WHERE group_id = ? AND type != 'CHAT_MESSAGE' ORDER BY timestamp DESC LIMIT 200"
+                : "SELECT * FROM activity_log WHERE type != 'CHAT_MESSAGE' ORDER BY timestamp DESC LIMIT 250";
         String[] actArgs = (targetGroupId != null && !targetGroupId.isEmpty()) ? new String[]{targetGroupId} : null;
 
         Cursor aCur = db.rawQuery(actSql, actArgs);
@@ -1612,9 +1614,6 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         cv.put("timestamp", ts);
         cv.put("hlc", hlc);
         db.insert("messages", null, cv);
-
-        String preview = text.length() > 30 ? text.substring(0, 30) + "..." : text;
-        logActivity(groupId, "CHAT_MESSAGE", "💬", senderName + ": \"" + preview + "\"", "in " + getGroupName(groupId), null, 0, ts, todayDate());
 
         try {
             JSONObject obj = new JSONObject();

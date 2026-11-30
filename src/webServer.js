@@ -320,11 +320,13 @@ class WebServer {
         const expList = expenses.listExpenses(g.id);
         const totalAmount = expList.reduce((sum, e) => sum + e.amount, 0);
         const balances = expenses.computeBalances(g.id);
+        const roundedTotal = Math.round(totalAmount * 100) / 100;
         return {
           ...g,
           members,
           expenseCount: expList.length,
-          totalAmount: Math.round(totalAmount * 100) / 100,
+          totalAmount: roundedTotal,
+          totalSpend: roundedTotal,
           balances,
         };
       });

@@ -1358,7 +1358,8 @@ function openGroupInfo(groupId) {
   }
   if (infoMembersCount) infoMembersCount.textContent = group.members ? group.members.length : 0;
   if (infoExpensesCount) infoExpensesCount.textContent = group.expenseCount || 0;
-  if (infoTotalSpend) infoTotalSpend.textContent = formatMoney(group.totalSpend || 0);
+  const spendVal = group.totalSpend !== undefined ? group.totalSpend : (group.totalAmount || 0);
+  if (infoTotalSpend) infoTotalSpend.textContent = formatMoney(spendVal);
 
   if (infoMembersList && group.members) {
     const myDevId = state.info && state.info.deviceId;
@@ -4302,13 +4303,14 @@ function formatRelativeTime(dateStr) {
 function renderActivityFeed(activities) {
   if (!el.activityListContainer) return;
 
-  const actSig = `${state.activeActivityGroupFilter}|${activities.map((a) => `${a.timestamp}|${a.title}|${a.amount || ''}`).join(';')}`;
+  const filteredActivities = (activities || []).filter((a) => a && a.type !== 'CHAT_MESSAGE');
+  const actSig = `${state.activeActivityGroupFilter}|${filteredActivities.map((a) => `${a.timestamp}|${a.title}|${a.amount || ''}`).join(';')}`;
   if (el.activityListContainer.dataset.renderSig === actSig) {
     return;
   }
   el.activityListContainer.dataset.renderSig = actSig;
 
-  if (activities.length === 0) {
+  if (filteredActivities.length === 0) {
     el.activityListContainer.innerHTML = `
       <div class="empty-state">
         <div class="empty-state-icon">📜</div>
@@ -4322,7 +4324,7 @@ function renderActivityFeed(activities) {
   let html = '';
   let lastDateHeader = '';
 
-  for (const act of activities) {
+  for (const act of filteredActivities) {
     const d = act.timestamp ? new Date(act.timestamp) : new Date();
     let dateHeader = 'Earlier';
     if (!isNaN(d.getTime())) {
