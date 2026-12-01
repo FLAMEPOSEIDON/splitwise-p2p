@@ -172,10 +172,8 @@ const el = {
   tabContentExpenses: document.getElementById('tab-content-expenses'),
   tabContentBalances: document.getElementById('tab-content-balances'),
   tabContentMembers: document.getElementById('tab-content-members'),
-  tabContentChat: document.getElementById('tab-content-chat'),
-  chatMessagesContainer: document.getElementById('chat-messages-container'),
-  formChatSend: document.getElementById('form-chat-send'),
-  inputChatText: document.getElementById('input-chat-text'),
+  tabContentTotal: document.getElementById('tab-content-total'),
+  totalTabContainer: document.getElementById('total-tab-container'),
   groupNearbyInviteList: document.getElementById('group-nearby-invite-list'),
   pendingInvitesContainer: document.getElementById('pending-invites-container'),
   createGroupNearbyList: document.getElementById('create-group-nearby-list'),
@@ -536,8 +534,6 @@ function startChatLivePolling() {
     chatLiveTickCount++;
     if (state.activeView === 'view-chat' && state.activeChatConversationId) {
       loadMessages(state.activeChatConversationId);
-    } else if (state.activeView === 'view-group-detail' && state.activeDetailTab === 'chat' && state.activeGroupId) {
-      loadMessages(state.activeGroupId);
     }
     if (chatLiveTickCount % 6 === 0) {
       refreshUnreadBadges();
@@ -570,7 +566,6 @@ function switchView(viewId, isBack = false) {
 
   state.activeView = viewId;
   document.body.classList.toggle('view-chat-active', viewId === 'view-chat');
-  document.body.classList.toggle('group-chat-active', viewId === 'view-group-detail' && state.activeDetailTab === 'chat');
 
   const rootViews = ['view-groups', 'view-chat', 'view-activity', 'view-group-detail', 'view-menu'];
   rootViews.forEach((v) => {
@@ -651,7 +646,7 @@ if (isNativeApp) {
       if (state.activeGroupId && state.activeView === 'view-group-detail') {
         loadGroupDetail(state.activeGroupId, false);
       }
-      if (state.activeChatConversationId && (state.activeView === 'view-chat' || state.activeDetailTab === 'chat')) {
+      if (state.activeChatConversationId && state.activeView === 'view-chat') {
         loadMessages(state.activeChatConversationId);
       }
       if (state.activeView === 'view-chat') {
@@ -703,12 +698,9 @@ if (isNativeApp) {
   window.openFromNotification = async function(convId, convType) {
     if (!convId) return;
     await refreshData();
-    if (convType === 'DIRECT' || convId.startsWith('dm_')) {
+    if (convType === 'DIRECT' || convType === 'GROUP_CHAT' || convId.startsWith('dm_')) {
       switchView('view-chat');
       initChatView(convId);
-    } else if (convType === 'GROUP_CHAT') {
-      await openGroupDetail(convId);
-      switchDetailTab('chat');
     } else {
       await openGroupDetail(convId);
     }
@@ -1732,6 +1724,7 @@ function renderGroupDetail() {
     data.simplifiedSettlements || null
   );
   renderMembersList(data.members || [], data.group.id);
+  renderTotalTab(data.expenses || [], data.members || [], data.balances || {});
   renderGroupQrCode(data.group);
   loadRecurringExpenses(data.group.id);
 }
@@ -2237,6 +2230,212 @@ function renderCategoryBreakdown(expenses) {
           </div>
         `;
       }).join('')}
+    </div>
+  `;
+}
+
+function renderTotalTab(expenses, members, balances) {
+  const container = el.totalTabContainer || document.getElementById('total-tab-container');
+  if (!container) return;
+
+  const memberMap = buildDisambiguatedMemberMap(members || []);
+  const myDeviceId = state.info && state.info.deviceId;
+  const myMember = myDeviceId ? (members || []).find((m) => m.device_id === myDeviceId) : null;
+  const myMemberId = myMember ? myMember.id : null;
+
+  const nonDeleted = (expenses || []).filter((e) => !e.deleted);
+  const spendExpenses = [];
+  let totalSpend = 0;
+  let totalSettled = 0;
+  let largestExp = null;
+
+  const catTotals = {};
+  const memberPaid = {};
+  const memberShare = {};
+  (members || []).forEach((m) => {
+    memberPaid[m.id] = 0;
+    memberShare[m.id] = 0;
+  });
+
+  for (const e of nonDeleted) {
+    const isPayment =
+      (e.category || '').toLowerCase() === 'payment' ||
+      (e.description || '').toLowerCase().startsWith('payment:');
+    const amt = Number(e.amount) || 0;
+    if (isPayment) {
+      totalSettled += amt;
+      continue;
+    }
+
+    spendExpenses.push(e);
+    totalSpend += amt;
+    if (!largestExp || amt > (Number(largestExp.amount) || 0)) {
+      largestExp = e;
+    }
+
+    const cat = e.category || 'General';
+    catTotals[cat] = (catTotals[cat] || 0) + amt;
+
+    const { paidMap, shareMap } = parseExpenseFlowsJS(e);
+    for (const [mId, p] of Object.entries(paidMap)) {
+      memberPaid[mId] = (memberPaid[mId] || 0) + (Number(p) || 0);
+    }
+    for (const [mId, s] of Object.entries(shareMap)) {
+      memberShare[mId] = (memberShare[mId] || 0) + (Number(s) || 0);
+    }
+  }
+
+  totalSpend = Math.round(totalSpend * 100) / 100;
+  totalSettled = Math.round(totalSettled * 100) / 100;
+
+  if (spendExpenses.length === 0 && totalSettled <= 0) {
+    container.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-state-icon">📊</div>
+        <h3>No Spending Data Yet</h3>
+        <p>Add expenses to see charts, Total Spend, Your Share, and complete group stats.</p>
+      </div>
+    `;
+    return;
+  }
+
+  const yourShare = myMemberId ? Math.round((memberShare[myMemberId] || 0) * 100) / 100 : 0;
+  const yourPaid = myMemberId ? Math.round((memberPaid[myMemberId] || 0) * 100) / 100 : 0;
+  const yourNet = myMemberId && balances && balances[myMemberId] !== undefined
+    ? balances[myMemberId]
+    : Math.round((yourPaid - yourShare) * 100) / 100;
+
+  const sortedCats = Object.entries(catTotals).sort((a, b) => b[1] - a[1]);
+  const palette = ['#10b981', '#06b6d4', '#3b82f6', '#f59e0b', '#ec4899', '#8b5cf6', '#94a3b8'];
+
+  // Build SVG Donut arcs (radius 54, circumference = 2 * pi * 54 ≈ 339.292)
+  const radius = 54;
+  const circ = 2 * Math.PI * radius;
+  let offsetAcc = 0;
+  const donutSegments = [];
+  const legendRows = [];
+
+  if (sortedCats.length > 0 && totalSpend > 0) {
+    sortedCats.forEach(([cat, amt], idx) => {
+      const color = palette[idx % palette.length];
+      const frac = amt / totalSpend;
+      const segLen = Math.max(2, frac * circ);
+      const dashArray = `${segLen.toFixed(2)} ${(circ - segLen).toFixed(2)}`;
+      const dashOffset = (-offsetAcc).toFixed(2);
+      offsetAcc += frac * circ;
+
+      donutSegments.push(
+        `<circle cx="75" cy="75" r="${radius}" fill="transparent" stroke="${color}" stroke-width="20" stroke-dasharray="${dashArray}" stroke-dashoffset="${dashOffset}" stroke-linecap="butt" />`
+      );
+
+      const pct = Math.round(frac * 100);
+      const icon = CATEGORY_ICONS[cat] || '🧾';
+      legendRows.push(`
+        <div class="total-legend-row">
+          <div class="total-legend-left">
+            <span class="total-legend-dot" style="background: ${color};"></span>
+            <span class="total-legend-name">${icon} ${escapeHtml(cat)}</span>
+          </div>
+          <span class="total-legend-val">${formatMoney(amt)} (${pct}%)</span>
+        </div>
+      `);
+    });
+  } else {
+    donutSegments.push(
+      `<circle cx="75" cy="75" r="${radius}" fill="transparent" stroke="#334155" stroke-width="20" />`
+    );
+  }
+
+  let yourNetSummary = 'Settled up';
+  if (yourNet > 0.01) yourNetSummary = `Gets back ${formatMoney(yourNet)}`;
+  else if (yourNet < -0.01) yourNetSummary = `Owes ${formatMoney(Math.abs(yourNet))}`;
+
+  const sortedMembers = [...(members || [])].sort((a, b) => (memberShare[b.id] || 0) - (memberShare[a.id] || 0));
+  const memberRowsHtml = sortedMembers
+    .map((m) => {
+      const name = memberMap[m.id] || m.name;
+      const paid = Math.round((memberPaid[m.id] || 0) * 100) / 100;
+      const share = Math.round((memberShare[m.id] || 0) * 100) / 100;
+      const net = balances && balances[m.id] !== undefined ? balances[m.id] : Math.round((paid - share) * 100) / 100;
+      const sharePct = totalSpend > 0 ? Math.min(100, Math.round((share / totalSpend) * 100)) : 0;
+      let netColor = 'var(--text-dim)';
+      let netTxt = 'Settled';
+      if (net > 0.01) {
+        netColor = 'var(--primary)';
+        netTxt = `+${formatMoney(net)}`;
+      } else if (net < -0.01) {
+        netColor = 'var(--rose)';
+        netTxt = `-${formatMoney(Math.abs(net))}`;
+      }
+      return `
+        <div class="total-member-row">
+          <div class="total-member-top">
+            <span>${escapeHtml(name)}</span>
+            <span style="color: ${netColor}; font-variant-numeric: tabular-nums;">${netTxt}</span>
+          </div>
+          <div class="total-member-meta">
+            <span>Paid: ${formatMoney(paid)}</span>
+            <span>Share: ${formatMoney(share)} (${sharePct}%)</span>
+          </div>
+          <div class="cat-bar-track"><div class="cat-bar-fill" style="width: ${sharePct}%;"></div></div>
+        </div>
+      `;
+    })
+    .join('');
+
+  const allDates = spendExpenses.map((e) => e.date).filter(Boolean).sort();
+  const dateRangeLabel =
+    allDates.length > 1 && allDates[0] !== allDates[allDates.length - 1]
+      ? `${formatDate(allDates[0])} – ${formatDate(allDates[allDates.length - 1])}`
+      : (allDates[0] ? formatDate(allDates[0]) : 'All time');
+
+  container.innerHTML = `
+    <div class="total-chart-card">
+      <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px;">
+        <h4 style="font-size: 0.95rem; margin: 0;">📊 Group Spending Graph</h4>
+        <span style="font-size: 0.74rem; color: var(--text-dim);">${escapeHtml(dateRangeLabel)}</span>
+      </div>
+      <div class="total-chart-wrap">
+        <div class="total-donut-box">
+          <svg viewBox="0 0 150 150" width="148" height="148" style="transform: rotate(-90deg);">
+            <circle cx="75" cy="75" r="${radius}" fill="transparent" stroke="rgba(255,255,255,0.06)" stroke-width="20" />
+            ${donutSegments.join('')}
+          </svg>
+          <div class="total-donut-center">
+            <span class="total-donut-label">Total</span>
+            <span class="total-donut-val">${formatMoney(totalSpend)}</span>
+          </div>
+        </div>
+        <div class="total-legend-list">
+          ${legendRows.join('') || '<div style="font-size: 0.8rem; color: var(--text-dim);">No category expenses yet</div>'}
+        </div>
+      </div>
+    </div>
+
+    <div class="total-stat-stack">
+      <div class="total-stat-card">
+        <div>
+          <div class="total-stat-title">Total Spend</div>
+          <div class="total-stat-sub">${spendExpenses.length} ${spendExpenses.length === 1 ? 'expense' : 'expenses'}${totalSettled > 0 ? ` • Settled payments: ${formatMoney(totalSettled)}` : ''}</div>
+        </div>
+        <div class="total-stat-value">${formatMoney(totalSpend)}</div>
+      </div>
+
+      <div class="total-stat-card highlight-share">
+        <div>
+          <div class="total-stat-title">Your Share</div>
+          <div class="total-stat-sub">You paid ${formatMoney(yourPaid)} • ${yourNetSummary}</div>
+        </div>
+        <div class="total-stat-value">${formatMoney(yourShare)}</div>
+      </div>
+    </div>
+
+    <div class="category-breakdown-card" style="margin-top: 0; margin-bottom: 14px;">
+      <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;">
+        <h4 style="font-size: 0.92rem; margin: 0;">👥 Member Spend &amp; Share</h4>
+        ${largestExp ? `<span style="font-size: 0.72rem; color: var(--text-dim);">Top bill: ${escapeHtml(largestExp.description)} (${formatMoney(largestExp.amount)})</span>` : ''}
+      </div>
+      ${memberRowsHtml}
     </div>
   `;
 }
@@ -3878,18 +4077,19 @@ function switchDetailTab(targetTab) {
   });
 
   state.activeDetailTab = targetTab;
-  document.body.classList.toggle('group-chat-active', state.activeView === 'view-group-detail' && targetTab === 'chat');
   if (el.tabContentExpenses) el.tabContentExpenses.style.display = targetTab === 'expenses' ? 'block' : 'none';
   if (el.tabContentBalances) el.tabContentBalances.style.display = targetTab === 'balances' ? 'block' : 'none';
   if (el.tabContentMembers) el.tabContentMembers.style.display = targetTab === 'members' ? 'block' : 'none';
-  const tabContentChat = document.getElementById('tab-content-chat');
-  if (tabContentChat) tabContentChat.style.display = targetTab === 'chat' ? 'block' : 'none';
+  if (el.tabContentTotal) el.tabContentTotal.style.display = targetTab === 'total' ? 'block' : 'none';
 
   updateFabVisibility();
 
-  if (targetTab === 'chat' && state.activeGroupId) {
-    loadMessages(state.activeGroupId, true).then(() => refreshUnreadBadges());
-    loadConversationRetention(state.activeGroupId);
+  if (targetTab === 'total' && state.currentGroupData) {
+    renderTotalTab(
+      state.currentGroupData.expenses || [],
+      state.currentGroupData.members || [],
+      state.currentGroupData.balances || {}
+    );
   }
 }
 window.switchDetailTab = switchDetailTab;
@@ -4220,8 +4420,6 @@ async function refreshUnreadBadges() {
   // If user is currently viewing a conversation actively, keep it marked read
   if (state.activeView === 'view-chat' && state.activeChatConversationId) {
     markChatRead(state.activeChatConversationId);
-  } else if (state.activeView === 'view-group-detail' && state.activeDetailTab === 'chat' && state.activeGroupId) {
-    markChatRead(state.activeGroupId);
   }
 
   let totalUnread = 0;
@@ -4236,17 +4434,6 @@ async function refreshUnreadBadges() {
       navBadge.style.display = 'flex';
     } else {
       navBadge.style.display = 'none';
-    }
-  }
-
-  const tabBadge = document.getElementById('chat-tab-badge');
-  if (tabBadge) {
-    const grpUnread = state.activeGroupId ? getConvUnreadCount(state.activeGroupId) : 0;
-    if (grpUnread > 0) {
-      tabBadge.textContent = grpUnread > 99 ? '99+' : String(grpUnread);
-      tabBadge.style.display = 'inline-flex';
-    } else {
-      tabBadge.style.display = 'none';
     }
   }
 
@@ -4358,7 +4545,6 @@ window.confirmClearChatEverywhere = async function() {
 
 function getLatestButtonForContainer(containerId) {
   if (containerId === 'main-chat-messages') return document.getElementById('btn-main-chat-latest');
-  if (containerId === 'chat-messages-container') return document.getElementById('btn-group-chat-latest');
   return null;
 }
 
@@ -4380,13 +4566,11 @@ window.scrollChatToBottom = function(containerId) {
 };
 
 function attachChatScrollListeners() {
-  ['main-chat-messages', 'chat-messages-container'].forEach((cid) => {
-    const node = document.getElementById(cid);
-    if (node && !node.dataset.scrollBound) {
-      node.dataset.scrollBound = '1';
-      node.addEventListener('scroll', () => updateChatScrollButton(node), { passive: true });
-    }
-  });
+  const node = document.getElementById('main-chat-messages');
+  if (node && !node.dataset.scrollBound) {
+    node.dataset.scrollBound = '1';
+    node.addEventListener('scroll', () => updateChatScrollButton(node), { passive: true });
+  }
 }
 
 // Chat Messages Logic
@@ -4398,14 +4582,12 @@ async function loadMessages(conversationId, forceScroll = false) {
   const list = messages || [];
 
   const isViewingThisConv =
-    (state.activeView === 'view-chat' && state.activeChatConversationId === targetId) ||
-    (state.activeView === 'view-group-detail' && state.activeDetailTab === 'chat' && state.activeGroupId === targetId);
+    state.activeView === 'view-chat' && state.activeChatConversationId === targetId;
   if (isViewingThisConv) {
     markChatRead(targetId, list);
   }
 
   renderMessages(list, 'main-chat-messages', forceScroll, targetId);
-  renderMessages(list, 'chat-messages-container', forceScroll, targetId);
 }
 
 function formatChatDayLabel(ts) {
@@ -4561,25 +4743,6 @@ safeOn(document.getElementById('form-main-chat-send'), 'submit', async (e) => {
     body: JSON.stringify({ text }),
   });
   await loadMessages(state.activeChatConversationId, true);
-  refreshUnreadBadges();
-});
-
-// Group Detail Chat Tab Send
-safeOn(document.getElementById('form-chat-send'), 'submit', async (e) => {
-  e.preventDefault();
-  const input = document.getElementById('input-chat-text');
-  if (!input || !state.activeGroupId) return;
-  const text = input.value.trim();
-  if (!text) return;
-
-  triggerHaptic();
-  input.value = '';
-  appendOptimisticMessage('chat-messages-container', text);
-  await fetchApi(`/api/groups/${state.activeGroupId}/messages`, {
-    method: 'POST',
-    body: JSON.stringify({ text }),
-  });
-  await loadMessages(state.activeGroupId, true);
   refreshUnreadBadges();
 });
 
