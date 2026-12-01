@@ -2553,6 +2553,123 @@ body.modal-open {
   font-weight: 600;
 }
 
+.member-balance-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  margin-bottom: 10px;
+  overflow: hidden;
+}
+
+.member-balance-card.is-me {
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.member-balance-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 14px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.member-balance-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.member-balance-left .member-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.member-balance-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.member-net-badge {
+  font-size: 0.88rem;
+  font-weight: 700;
+}
+
+.member-chevron {
+  font-size: 0.85rem;
+  color: var(--text-dim);
+  transition: transform 0.16s ease;
+}
+
+.member-balance-card.expanded .member-chevron {
+  transform: rotate(180deg);
+}
+
+.member-balance-body {
+  border-top: 1px solid var(--border);
+  background: rgba(15, 23, 42, 0.35);
+  padding: 8px 12px 10px;
+}
+
+.member-debt-row {
+  padding: 8px 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.member-debt-row:last-child {
+  border-bottom: none;
+}
+
+.member-debt-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.member-debt-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.member-debt-text {
+  font-size: 0.86rem;
+  color: var(--text);
+  line-height: 1.3;
+}
+
+.member-debt-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.member-debt-amount {
+  font-weight: 700;
+  font-size: 0.9rem;
+  color: var(--cyan);
+  white-space: nowrap;
+}
+
+.member-debt-actions .btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.btn-why-pill {
+  margin-left: 0;
+  align-self: flex-start;
+}
+
 @media (max-width: 390px) {
   .app-header {
     padding: 0 10px;

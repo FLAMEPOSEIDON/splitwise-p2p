@@ -41,6 +41,7 @@ const state = {
   supabaseRealtimeHeartbeat: null,
   supabaseRealtimeKey: null,
   simplifyDebts: localStorage.getItem('settlemint_simplify_debts') === 'true',
+  expandedMemberIds: new Set(),
 };
 
 const CATEGORY_ICONS = {
@@ -1956,6 +1957,22 @@ function toggleSettlementBreakdown(domId) {
 }
 window.toggleSettlementBreakdown = toggleSettlementBreakdown;
 
+function toggleMemberBalanceAccordion(memberId) {
+  if (state.expandedMemberIds.has(memberId)) {
+    state.expandedMemberIds.delete(memberId);
+  } else {
+    state.expandedMemberIds.add(memberId);
+  }
+  const card = document.getElementById(`member-balance-card-${memberId}`);
+  const body = document.getElementById(`member-balance-body-${memberId}`);
+  if (card && body) {
+    const isExpanded = state.expandedMemberIds.has(memberId);
+    card.classList.toggle('expanded', isExpanded);
+    body.style.display = isExpanded ? 'block' : 'none';
+  }
+}
+window.toggleMemberBalanceAccordion = toggleMemberBalanceAccordion;
+
 function renderBalancesAndSettlements(balances, settlements, members, expenses = [], simplifiedSettlements = null) {
   const memberMap = buildDisambiguatedMemberMap(members);
   const myDeviceId = state.info && state.info.deviceId;
@@ -1963,15 +1980,7 @@ function renderBalancesAndSettlements(balances, settlements, members, expenses =
   const myMemberId = myMember ? myMember.id : null;
 
   const useSimplified = Boolean(state.simplifyDebts && Array.isArray(simplifiedSettlements));
-  const rawSettlements = useSimplified ? simplifiedSettlements : settlements;
-  const activeSettlements = [...(rawSettlements || [])].sort((a, b) => {
-    if (myMemberId) {
-      const aMe = a.from === myMemberId || a.to === myMemberId ? 1 : 0;
-      const bMe = b.from === myMemberId || b.to === myMemberId ? 1 : 0;
-      if (aMe !== bMe) return bMe - aMe;
-    }
-    return (b.amount || 0) - (a.amount || 0);
-  });
+  const activeSettlements = useSimplified ? (simplifiedSettlements || []) : (settlements || []);
 
   if (el.btnToggleSimplifyDebts) {
     el.btnToggleSimplifyDebts.classList.toggle('active', useSimplified);
@@ -1981,96 +1990,145 @@ function renderBalancesAndSettlements(balances, settlements, members, expenses =
   }
   if (el.settlementsModeTitle) {
     el.settlementsModeTitle.textContent = useSimplified
-      ? 'Simplified Settlements (Min. Transactions)'
-      : 'Balances & Direct Settlements';
+      ? 'Simplified Group Balances'
+      : 'Group Balances & Direct Settlements';
   }
   if (el.settlementsModeSubtitle) {
     el.settlementsModeSubtitle.textContent = useSimplified
-      ? 'Balances pooled across members to minimize transfers'
-      : 'Exact amounts owed directly between members';
+      ? 'Tap any member to view pooled simplified settlements'
+      : 'Tap any member to view exact debts & settle';
   }
 
-  // Settlements
-  if (!activeSettlements || activeSettlements.length === 0) {
+  const allMembers =
+    members && members.length > 0
+      ? [...members]
+      : Object.keys(balances || {}).map((id) => ({ id, name: memberMap[id] || id }));
+
+  allMembers.sort((a, b) => {
+    if (myMemberId) {
+      if (a.id === myMemberId) return -1;
+      if (b.id === myMemberId) return 1;
+    }
+    const diff = Math.abs(balances[b.id] || 0) - Math.abs(balances[a.id] || 0);
+    if (Math.abs(diff) > 0.01) return diff;
+    return (memberMap[a.id] || a.name || '').localeCompare(memberMap[b.id] || b.name || '');
+  });
+
+  if (allMembers.length === 0) {
     el.settlementsListContainer.innerHTML = `
       <div style="background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: var(--radius-sm); padding: 14px; text-align: center; color: var(--primary); font-weight: 600; font-size: 0.9rem;">
         🎉 Everyone is all settled up!
       </div>
     `;
   } else {
-    el.settlementsListContainer.innerHTML = activeSettlements
-      .map((s, idx) => {
-        const fromName = memberMap[s.from] || s.from;
-        const toName = memberMap[s.to] || s.to;
-        const involvesMe = myMemberId && (s.from === myMemberId || s.to === myMemberId);
-        const breakdownId = `settle-breakdown-${idx}`;
-        const rows = !useSimplified ? buildPairwiseBreakdown(s.from, s.to, expenses) : [];
-        const hasBreakdown = rows.length > 0;
-        const breakdownHtml = hasBreakdown
-          ? `
-          <div id="${breakdownId}" class="settlement-breakdown" style="display: none;">
-            ${rows
-              .map((r) => {
-                const signText =
-                  r.delta > 0
-                    ? `<span class="pos">+${formatMoney(r.delta)} (${escapeHtml(fromName)} owes ${escapeHtml(toName)})</span>`
-                    : `<span class="neg">-${formatMoney(Math.abs(r.delta))} (${escapeHtml(toName)} owes ${escapeHtml(fromName)})</span>`;
-                return `
-                  <div class="settlement-breakdown-row">
-                    <span>${escapeHtml(r.description)}</span>
-                    <span>${signText}</span>
-                  </div>
-                `;
-              })
-              .join('')}
-          </div>
-        `
-          : '';
+    el.settlementsListContainer.innerHTML = allMembers
+      .map((m, mIdx) => {
+        const displayName = memberMap[m.id] || m.name || m.id;
+        const net = balances[m.id] || 0;
+        const isMe = Boolean(myMemberId && m.id === myMemberId);
+        const isExpanded = state.expandedMemberIds.has(m.id);
+
+        let netText = 'settled up';
+        let netColor = 'var(--text-dim)';
+        if (net > 0.01) {
+          netText = `gets back ${formatMoney(net)}`;
+          netColor = 'var(--primary)';
+        } else if (net < -0.01) {
+          netText = `owes ${formatMoney(Math.abs(net))}`;
+          netColor = 'var(--rose)';
+        }
+
+        const related = activeSettlements
+          .filter((s) => s.from === m.id || s.to === m.id)
+          .sort((a, b) => {
+            const aOut = a.from === m.id ? 1 : 0;
+            const bOut = b.from === m.id ? 1 : 0;
+            if (aOut !== bOut) return bOut - aOut;
+            return (b.amount || 0) - (a.amount || 0);
+          });
+
+        const bodyHtml =
+          related.length === 0
+            ? `<div style="font-size: 0.82rem; color: var(--text-dim); padding: 4px 2px;">🎉 ${escapeHtml(displayName)} is settled up</div>`
+            : related
+                .map((s, sIdx) => {
+                  const fromName = memberMap[s.from] || s.from;
+                  const toName = memberMap[s.to] || s.to;
+                  const labelHtml =
+                    s.from === m.id
+                      ? `owes <strong>${escapeHtml(toName)}</strong>`
+                      : `<strong>${escapeHtml(fromName)}</strong> owes ${isMe ? 'you' : escapeHtml(displayName)}`;
+
+                  const breakdownId = `settle-breakdown-${mIdx}-${sIdx}`;
+                  const rows = !useSimplified ? buildPairwiseBreakdown(s.from, s.to, expenses) : [];
+                  const hasBreakdown = rows.length > 0;
+                  const breakdownHtml = hasBreakdown
+                    ? `
+                    <div id="${breakdownId}" class="settlement-breakdown" style="display: none; margin-top: 8px; border-radius: 6px;">
+                      ${rows
+                        .map((r) => {
+                          const signText =
+                            r.delta > 0
+                              ? `<span class="pos">+${formatMoney(r.delta)} (${escapeHtml(fromName)} owes ${escapeHtml(toName)})</span>`
+                              : `<span class="neg">-${formatMoney(Math.abs(r.delta))} (${escapeHtml(toName)} owes ${escapeHtml(fromName)})</span>`;
+                          return `
+                            <div class="settlement-breakdown-row">
+                              <span>${escapeHtml(r.description)}</span>
+                              <span>${signText}</span>
+                            </div>
+                          `;
+                        })
+                        .join('')}
+                    </div>
+                  `
+                    : '';
+
+                  return `
+                    <div class="member-debt-row">
+                      <div class="member-debt-main">
+                        <div class="member-debt-info">
+                          <div class="member-debt-text">${labelHtml}</div>
+                          ${
+                            hasBreakdown
+                              ? `<button type="button" class="btn-why-pill" onclick="event.stopPropagation(); toggleSettlementBreakdown('${breakdownId}')">Why? ▾</button>`
+                              : ''
+                          }
+                        </div>
+                        <div class="member-debt-actions">
+                          <span class="member-debt-amount">${formatMoney(s.amount)}</span>
+                          <button type="button" class="btn btn-primary btn-sm" onclick="event.stopPropagation(); promptSettleUp('${s.from}', '${s.to}', ${s.amount}, '${escapeHtml(fromName)}', '${escapeHtml(toName)}')">Settle ₹</button>
+                        </div>
+                      </div>
+                      ${breakdownHtml}
+                    </div>
+                  `;
+                })
+                .join('');
 
         return `
-        <div class="settlement-card-col${involvesMe ? ' involves-me' : ''}">
-          <div class="settlement-card">
-            <div class="settlement-flow">
-              <span>${escapeHtml(fromName)}</span>
-              <span class="settlement-arrow">➔</span>
-              <span>${escapeHtml(toName)}</span>
-              ${hasBreakdown ? `<button type="button" class="btn-why-pill" onclick="toggleSettlementBreakdown('${breakdownId}')">Details ▾</button>` : ''}
+          <div id="member-balance-card-${m.id}" class="member-balance-card${isMe ? ' is-me' : ''}${isExpanded ? ' expanded' : ''}">
+            <div class="member-balance-header" onclick="toggleMemberBalanceAccordion('${m.id}')">
+              <div class="member-balance-left">
+                <div class="member-avatar">${escapeHtml((displayName || 'M')[0]).toUpperCase()}</div>
+                <div class="member-name">${escapeHtml(displayName)}</div>
+              </div>
+              <div class="member-balance-right">
+                <span class="member-net-badge" style="color: ${netColor};">${netText}</span>
+                <span class="member-chevron">▾</span>
+              </div>
             </div>
-            <div style="display: flex; align-items: center; gap: 10px;">
-              <span style="font-weight: 700; color: var(--cyan);">${formatMoney(s.amount)}</span>
-              <button class="btn btn-primary btn-sm" onclick="promptSettleUp('${s.from}', '${s.to}', ${s.amount}, '${escapeHtml(fromName)}', '${escapeHtml(toName)}')">Settle ₹</button>
+            <div id="member-balance-body-${m.id}" class="member-balance-body" style="display: ${isExpanded ? 'block' : 'none'};">
+              ${bodyHtml}
             </div>
           </div>
-          ${breakdownHtml}
-        </div>
-      `;
+        `;
       })
       .join('');
   }
 
-  // Individual Balances
-  el.balancesListContainer.innerHTML = Object.entries(balances)
-    .map(([memberId, amount]) => {
-      const name = memberMap[memberId] || memberId;
-      let text = 'Settled';
-      let color = 'var(--text-dim)';
-      if (amount > 0.01) {
-        text = `gets back ${formatMoney(amount)}`;
-        color = 'var(--primary)';
-      } else if (amount < -0.01) {
-        text = `owes ${formatMoney(Math.abs(amount))}`;
-        color = 'var(--rose)';
-      }
-
-      return `
-      <div class="member-item">
-        <div class="member-avatar">${escapeHtml((name || 'M')[0]).toUpperCase()}</div>
-        <div class="member-name">${escapeHtml(name)}</div>
-        <div style="font-weight: 600; color: ${color}; font-size: 0.9rem;">${text}</div>
-      </div>
-    `;
-    })
-    .join('');
+  if (el.balancesListContainer) {
+    el.balancesListContainer.innerHTML = '';
+  }
 
   renderCategoryBreakdown(expenses);
 }
