@@ -300,10 +300,10 @@ test('Multi-payer Wifi + Milk + Maid Food (Nisha excluded) computes exact balanc
     groupId: group.id,
     description: 'Wifi',
     amount: 1296,
-    paidBy: [
+    paidBy: JSON.stringify([
       { memberId: byName.Chandan, amount: 400 },
       { memberId: byName.Nisha, amount: 896 },
-    ],
+    ]),
     splitBetween: [byName.Chandan, byName.Nisha, byName.Ujjwal, byName.Fourth],
     category: 'General',
     date: '2026-11-29',
