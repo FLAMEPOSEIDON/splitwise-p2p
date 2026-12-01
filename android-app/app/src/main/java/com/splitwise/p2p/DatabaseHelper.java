@@ -1856,6 +1856,14 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         ensureChatAndInviteTables(db);
         purgeExpiredMessages();
 
+        java.util.Set<String> activeGroupIds = new java.util.HashSet<>();
+        try (Cursor gc = db.rawQuery("SELECT id FROM groups", null)) {
+            while (gc.moveToNext()) {
+                String gId = gc.getString(0);
+                if (gId != null) activeGroupIds.add(gId);
+            }
+        } catch (Exception ignored) {}
+
         Map<String, String> clearedMap = new HashMap<>();
         try (Cursor cc = db.rawQuery("SELECT group_id, cleared_at FROM chat_clear_state", null)) {
             while (cc.moveToNext()) {
@@ -1863,9 +1871,13 @@ public class DatabaseHelper extends SQLiteOpenHelper {
             }
         } catch (Exception ignored) {}
 
+        Map<String, List<JSONArray>> tails = new HashMap<>();
         try (Cursor c = db.rawQuery("SELECT group_id, timestamp, sender_device_id FROM messages ORDER BY timestamp ASC", null)) {
             while (c.moveToNext()) {
                 String gid = c.getString(0);
+                if (gid == null || gid.isEmpty()) continue;
+                if (!gid.startsWith("dm_") && !activeGroupIds.contains(gid)) continue;
+
                 String ts = c.getString(1);
                 String sender = c.getString(2);
                 String clearedAt = clearedMap.get(gid);
@@ -1876,10 +1888,30 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                     summary = new JSONObject();
                     summary.put("count", 0);
                     out.put(gid, summary);
+                    tails.put(gid, new ArrayList<>());
                 }
                 summary.put("count", summary.getInt("count") + 1);
                 summary.put("lastTimestamp", ts);
                 summary.put("lastSenderId", sender);
+
+                List<JSONArray> tailList = tails.get(gid);
+                if (tailList != null) {
+                    JSONArray item = new JSONArray();
+                    item.put(ts);
+                    item.put(sender != null ? sender : "");
+                    tailList.add(item);
+                    if (tailList.size() > 100) {
+                        tailList.remove(0);
+                    }
+                }
+            }
+            for (Map.Entry<String, List<JSONArray>> entry : tails.entrySet()) {
+                JSONObject summary = out.optJSONObject(entry.getKey());
+                if (summary != null) {
+                    JSONArray tailArr = new JSONArray();
+                    for (JSONArray pair : entry.getValue()) tailArr.put(pair);
+                    summary.put("tail", tailArr);
+                }
             }
         } catch (Exception ignored) {}
         return out;

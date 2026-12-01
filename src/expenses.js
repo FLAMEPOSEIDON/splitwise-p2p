@@ -1098,17 +1098,26 @@ function purgeExpiredMessages() {
 
 function getChatSummaries() {
   purgeExpiredMessages();
+  const activeGroupIds = new Set(db.prepare(`SELECT id FROM groups`).all().map((r) => r.id));
   const clearRows = db.prepare(`SELECT group_id, cleared_at FROM chat_clear_state`).all();
   const clearedMap = new Map(clearRows.map((r) => [r.group_id, r.cleared_at]));
   const rows = db.prepare(`SELECT group_id, timestamp, sender_device_id FROM messages ORDER BY timestamp ASC`).all();
   const out = {};
   for (const r of rows) {
+    if (!r.group_id) continue;
+    if (!r.group_id.startsWith('dm_') && !activeGroupIds.has(r.group_id)) continue;
     const clearedAt = clearedMap.get(r.group_id);
     if (clearedAt && r.timestamp <= clearedAt) continue;
-    if (!out[r.group_id]) out[r.group_id] = { count: 0, lastTimestamp: '', lastSenderId: '' };
+    if (!out[r.group_id]) {
+      out[r.group_id] = { count: 0, lastTimestamp: '', lastSenderId: '', tail: [] };
+    }
     out[r.group_id].count++;
     out[r.group_id].lastTimestamp = r.timestamp;
-    out[r.group_id].lastSenderId = r.sender_device_id;
+    out[r.group_id].lastSenderId = r.sender_device_id || '';
+    out[r.group_id].tail.push([r.timestamp, r.sender_device_id || '']);
+    if (out[r.group_id].tail.length > 100) {
+      out[r.group_id].tail.shift();
+    }
   }
   return out;
 }

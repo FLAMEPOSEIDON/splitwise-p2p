@@ -4408,17 +4408,54 @@ function saveChatReadMap(map) {
   } catch (_) {}
 }
 
+function getVisibleConversationIds() {
+  const visible = new Set();
+  for (const g of (state.groups || [])) {
+    if (g && g.id) visible.add(g.id);
+  }
+  const myDeviceId = (state.info && state.info.deviceId) || '';
+  if (myDeviceId) {
+    for (const p of ((state.info && state.info.peers) || [])) {
+      if (p && p.deviceId && p.deviceId !== myDeviceId) {
+        visible.add(getDirectChatId(myDeviceId, p.deviceId));
+      }
+    }
+  }
+  return visible;
+}
+
 function getConvUnreadCount(convId) {
   const summary = state.chatSummaries && state.chatSummaries[convId];
   if (!summary || !summary.count || !summary.lastTimestamp) return 0;
-  const myDevId = state.info && state.info.deviceId;
-  if (myDevId && summary.lastSenderId === myDevId) return 0;
-
+  const myDevId = (state.info && state.info.deviceId) || '';
   const readMap = getChatReadMap();
   const entry = readMap[convId];
-  if (!entry) return summary.count;
-  if (summary.lastTimestamp <= (entry.lastSeenTs || '')) return 0;
-  return Math.max(1, summary.count - (entry.seenCount || 0));
+  const lastSeenTs = (entry && entry.lastSeenTs) || '';
+
+  if (Array.isArray(summary.tail) && summary.tail.length > 0) {
+    let lastMySentTs = '';
+    for (const pair of summary.tail) {
+      if (Array.isArray(pair) && myDevId && pair[1] === myDevId && pair[0] > lastMySentTs) {
+        lastMySentTs = pair[0];
+      }
+    }
+    const effectiveCursor = lastMySentTs > lastSeenTs ? lastMySentTs : lastSeenTs;
+    let unread = 0;
+    for (const pair of summary.tail) {
+      if (!Array.isArray(pair)) continue;
+      const ts = pair[0] || '';
+      const sender = pair[1] || '';
+      if (myDevId && sender === myDevId) continue;
+      if (!effectiveCursor || ts > effectiveCursor) {
+        unread += 1;
+      }
+    }
+    return unread;
+  }
+
+  if (myDevId && summary.lastSenderId === myDevId) return 0;
+  if (lastSeenTs && summary.lastTimestamp <= lastSeenTs) return 0;
+  return Math.max(1, summary.count - ((entry && entry.seenCount) || 0));
 }
 
 function markChatRead(convId, messagesList = null) {
@@ -4428,7 +4465,8 @@ function markChatRead(convId, messagesList = null) {
   const lastMsgTs = Array.isArray(messagesList) && messagesList.length > 0
     ? (messagesList[messagesList.length - 1].timestamp || '')
     : '';
-  const ts = lastMsgTs || (summary && summary.lastTimestamp) || new Date().toISOString();
+  const ts = lastMsgTs || (summary && summary.lastTimestamp) || '';
+  if (!ts) return;
   const count = Array.isArray(messagesList)
     ? messagesList.length
     : ((summary && summary.count) || 0);
@@ -4451,8 +4489,9 @@ async function refreshUnreadBadges() {
     markChatRead(state.activeChatConversationId);
   }
 
+  const visibleIds = getVisibleConversationIds();
   let totalUnread = 0;
-  for (const convId of Object.keys(state.chatSummaries || {})) {
+  for (const convId of visibleIds) {
     totalUnread += getConvUnreadCount(convId);
   }
 

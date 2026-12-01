@@ -362,3 +362,26 @@ test('Multi-payer Wifi + Milk + Maid Food (Nisha excluded) computes exact balanc
   assert.equal(findPair(byName.Fourth, byName.Nisha)?.amount, 431.5);
   assert.equal(findPair(byName.Ujjwal, byName.Nisha)?.amount, 422);
 });
+
+test('getChatSummaries ignores orphaned deleted groups and includes message tail metadata', () => {
+  const clock = new HybridLogicalClock('dev_chat_a');
+  const g1 = expenses.createGroup('Active Chat Group', 'dev_chat_a', 'Alice');
+  const orphanGroupId = 'deleted-group-999';
+
+  // Insert orphaned message for non-existent group + active group messages
+  db.prepare(
+    `INSERT INTO messages (id, group_id, sender_device_id, sender_name, text, timestamp, hlc)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run('m_orphan', orphanGroupId, 'dev_chat_b', 'Bob', 'Ghost message', '2026-12-01T10:00:00.000Z', clock.tick());
+
+  expenses.addMessage(g1.id, 'dev_chat_b', 'Bob', 'Hello', clock);
+  expenses.addMessage(g1.id, 'dev_chat_a', 'Alice', 'Hi Bob', clock);
+
+  const summaries = expenses.getChatSummaries();
+  assert.equal(summaries[orphanGroupId], undefined);
+  assert.ok(summaries[g1.id]);
+  assert.equal(summaries[g1.id].count, 2);
+  assert.equal(summaries[g1.id].lastSenderId, 'dev_chat_a');
+  assert.equal(Array.isArray(summaries[g1.id].tail), true);
+  assert.equal(summaries[g1.id].tail.length, 2);
+});
