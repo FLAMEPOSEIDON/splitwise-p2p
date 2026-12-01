@@ -615,11 +615,14 @@ public class SupabaseSyncService {
                             moreMsgs = false;
                             break;
                         }
+                        JSONArray decryptedMsgs = new JSONArray();
                         for (int i = 0; i < msgArr.length(); i++) {
-                            String h = msgArr.getJSONObject(i).optString("hlc", "");
+                            JSONObject rawMsg = msgArr.getJSONObject(i);
+                            String h = rawMsg.optString("hlc", "");
                             if (HlcClock.compare(h, maxMsgHlc) > 0) maxMsgHlc = h;
+                            decryptedMsgs.put(MessageCrypto.decryptMessageFromCloud(rawMsg, gid, supabaseUrl, anonKey));
                         }
-                        totalMerged += db.mergeMessagesBatch(hlcClock, gid, msgArr);
+                        totalMerged += db.mergeMessagesBatch(hlcClock, gid, decryptedMsgs);
                         db.updateCheckpoint(gid, CP_MSG_PULL, maxMsgHlc);
 
                         if (msgArr.length() < 500) {
@@ -651,7 +654,8 @@ public class SupabaseSyncService {
                     String h = m.optString("hlc", "");
                     if (HlcClock.compare(h, maxDmHlc) > 0) maxDmHlc = h;
                     if (!convId.isEmpty() && DatabaseHelper.isDirectConversationParticipant(convId, deviceId)) {
-                        byConv.computeIfAbsent(convId, k -> new JSONArray()).put(m);
+                        byConv.computeIfAbsent(convId, k -> new JSONArray())
+                                .put(MessageCrypto.decryptMessageFromCloud(m, convId, supabaseUrl, anonKey));
                     }
                 }
                 for (Map.Entry<String, JSONArray> entry : byConv.entrySet()) {
@@ -760,7 +764,7 @@ public class SupabaseSyncService {
                     JSONObject m = localMsgs.getJSONObject(i);
                     String h = m.optString("hlc", "");
                     if (ZERO_HLC.equals(msgPushHlc) || HlcClock.compare(h, msgPushHlc) > 0) {
-                        toPushMsgs.add(m);
+                        toPushMsgs.add(MessageCrypto.encryptMessageForCloud(m, gid, supabaseUrl, anonKey));
                         if (HlcClock.compare(h, maxPushedMsgHlc) > 0) maxPushedMsgHlc = h;
                     }
                 }
@@ -782,7 +786,7 @@ public class SupabaseSyncService {
                     JSONObject m = dmMsgs.getJSONObject(i);
                     String h = m.optString("hlc", "");
                     if (ZERO_HLC.equals(dmPushHlc) || HlcClock.compare(h, dmPushHlc) > 0) {
-                        toPushDms.add(m);
+                        toPushDms.add(MessageCrypto.encryptMessageForCloud(m, dmId, supabaseUrl, anonKey));
                         if (HlcClock.compare(h, maxPushedDmHlc) > 0) maxPushedDmHlc = h;
                     }
                 }
