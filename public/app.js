@@ -531,6 +531,7 @@ let chatLiveTickCount = 0;
 function startChatLivePolling() {
   stopChatLivePolling();
   chatLiveTickCount = 0;
+  const pollMs = isNativeApp ? 5000 : 2500;
   chatLivePollTimer = setInterval(() => {
     chatLiveTickCount++;
     if (state.activeView === 'view-chat' && state.activeChatConversationId) {
@@ -538,10 +539,10 @@ function startChatLivePolling() {
     } else if (state.activeView === 'view-group-detail' && state.activeDetailTab === 'chat' && state.activeGroupId) {
       loadMessages(state.activeGroupId);
     }
-    if (chatLiveTickCount % 10 === 0) {
+    if (chatLiveTickCount % 6 === 0) {
       refreshUnreadBadges();
     }
-  }, 1500);
+  }, pollMs);
 }
 
 function stopChatLivePolling() {
@@ -568,15 +569,19 @@ function switchView(viewId, isBack = false) {
   }
 
   state.activeView = viewId;
+  document.body.classList.toggle('view-chat-active', viewId === 'view-chat');
+  document.body.classList.toggle('group-chat-active', viewId === 'view-group-detail' && state.activeDetailTab === 'chat');
+
   const rootViews = ['view-groups', 'view-chat', 'view-activity', 'view-group-detail', 'view-menu'];
   rootViews.forEach((v) => {
     const elem = document.getElementById(v);
     if (elem) {
       if (v === viewId) {
-        elem.style.display = 'block';
+        elem.style.display = v === 'view-chat' ? 'flex' : 'block';
         elem.classList.remove('view-enter');
-        void elem.offsetWidth;
-        elem.classList.add('view-enter');
+        if (v !== 'view-chat') {
+          requestAnimationFrame(() => elem.classList.add('view-enter'));
+        }
       } else {
         elem.style.display = 'none';
       }
@@ -619,7 +624,9 @@ function switchView(viewId, isBack = false) {
     }
   });
 
-  window.scrollTo(0, 0);
+  if (viewId !== 'view-chat') {
+    window.scrollTo(0, 0);
+  }
 }
 
 // -------------------------------------------------------------
@@ -628,13 +635,23 @@ function switchView(viewId, isBack = false) {
 const isNativeApp = typeof window.AndroidBridge !== 'undefined';
 
 if (isNativeApp) {
-  window.onSyncUpdate = function(eventType) {
-    if (eventType === 'DATA_MERGED') {
+  let pendingSyncFlags = { data: false, cloud: false, peer: false };
+  let syncFlushTimer = null;
+
+  function flushNativeSyncUpdates() {
+    syncFlushTimer = null;
+    const flags = { ...pendingSyncFlags };
+    pendingSyncFlags = { data: false, cloud: false, peer: false };
+
+    if (flags.cloud) {
+      loadMongoStatus();
+    }
+    if (flags.data) {
       refreshData();
-      if (state.activeGroupId) {
+      if (state.activeGroupId && state.activeView === 'view-group-detail') {
         loadGroupDetail(state.activeGroupId, false);
       }
-      if (state.activeChatConversationId) {
+      if (state.activeChatConversationId && (state.activeView === 'view-chat' || state.activeDetailTab === 'chat')) {
         loadMessages(state.activeChatConversationId);
       }
       if (state.activeView === 'view-chat') {
@@ -643,14 +660,22 @@ if (isNativeApp) {
       if (state.activeView === 'view-activity') {
         loadActivityFeed();
       }
-    } else if (eventType === 'CLOUD_STATUS_CHANGED') {
-      loadMongoStatus();
-      loadInfo();
-    } else if (eventType && eventType.includes('PEER')) {
+    } else if (flags.peer || flags.cloud) {
       loadInfo();
       if (state.activeView === 'view-chat') {
         renderChatConversationChips(state.activeChatConversationId, false);
       }
+    }
+  }
+
+  window.onSyncUpdate = function(eventType) {
+    if (eventType === 'DATA_MERGED') pendingSyncFlags.data = true;
+    else if (eventType === 'CLOUD_STATUS_CHANGED') pendingSyncFlags.cloud = true;
+    else if (eventType && eventType.includes('PEER')) pendingSyncFlags.peer = true;
+    else pendingSyncFlags.data = true;
+
+    if (!syncFlushTimer) {
+      syncFlushTimer = setTimeout(flushNativeSyncUpdates, 150);
     }
   };
 
@@ -1086,9 +1111,11 @@ async function loadInfo() {
   const info = await fetchApi('/api/info');
   if (info) {
     state.info = info;
-    idbSave('info', { id: 'device_info', ...info });
+    if (!isNativeApp) {
+      idbSave('info', { id: 'device_info', ...info });
+    }
     renderInfo();
-  } else {
+  } else if (!isNativeApp) {
     const cached = await idbGet('info', 'device_info');
     if (cached) {
       state.info = cached;
@@ -1300,22 +1327,36 @@ function renderPeers(peers) {
 // 7. Groups & Balance Overview (INR / ₹)
 // -------------------------------------------------------------
 
+let inFlightRefreshPromise = null;
+
 async function refreshData() {
-  await loadInfo();
-  await loadPendingInvites();
-  const groups = await fetchApi('/api/groups');
-  if (groups) {
-    state.groups = groups;
-    idbSave('groups', { id: 'all_groups', list: groups });
-    renderGroups();
-  } else {
-    const cached = await idbGet('groups', 'all_groups');
-    if (cached && cached.list) {
-      state.groups = cached.list;
-      renderGroups();
+  if (inFlightRefreshPromise) return inFlightRefreshPromise;
+  inFlightRefreshPromise = (async () => {
+    try {
+      const [, , groups] = await Promise.all([
+        loadInfo(),
+        loadPendingInvites(),
+        fetchApi('/api/groups'),
+      ]);
+      if (groups) {
+        state.groups = groups;
+        if (!isNativeApp) {
+          idbSave('groups', { id: 'all_groups', list: groups });
+        }
+        renderGroups();
+      } else if (!isNativeApp) {
+        const cached = await idbGet('groups', 'all_groups');
+        if (cached && cached.list) {
+          state.groups = cached.list;
+          renderGroups();
+        }
+      }
+      refreshUnreadBadges();
+    } finally {
+      inFlightRefreshPromise = null;
     }
-  }
-  refreshUnreadBadges();
+  })();
+  return inFlightRefreshPromise;
 }
 
 let currentActionGroupId = null;
@@ -1639,9 +1680,11 @@ async function loadGroupDetail(groupId, showLoader = true) {
   const data = await fetchApi(`/api/groups/${groupId}`);
   if (data) {
     state.currentGroupData = data;
-    idbSave('groupData', { groupId, ...data });
+    if (!isNativeApp) {
+      idbSave('groupData', { groupId, ...data });
+    }
     renderGroupDetail();
-  } else {
+  } else if (!isNativeApp) {
     const cached = await idbGet('groupData', groupId);
     if (cached) {
       state.currentGroupData = cached;
@@ -3509,11 +3552,15 @@ safeOn(el.btnCopyGroupId, 'click', () => {
 // -------------------------------------------------------------
 
 if (el.expenseSearchInput) {
+  let searchDebounceTimer = null;
   el.expenseSearchInput.addEventListener('input', (e) => {
     state.searchQuery = e.target.value;
-    if (state.currentGroupData) {
-      renderExpensesList(state.currentGroupData.expenses || [], state.currentGroupData.members || []);
-    }
+    if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(() => {
+      if (state.currentGroupData) {
+        renderExpensesList(state.currentGroupData.expenses || [], state.currentGroupData.members || []);
+      }
+    }, 80);
   });
 }
 
@@ -3831,6 +3878,7 @@ function switchDetailTab(targetTab) {
   });
 
   state.activeDetailTab = targetTab;
+  document.body.classList.toggle('group-chat-active', state.activeView === 'view-group-detail' && targetTab === 'chat');
   if (el.tabContentExpenses) el.tabContentExpenses.style.display = targetTab === 'expenses' ? 'block' : 'none';
   if (el.tabContentBalances) el.tabContentBalances.style.display = targetTab === 'balances' ? 'block' : 'none';
   if (el.tabContentMembers) el.tabContentMembers.style.display = targetTab === 'members' ? 'block' : 'none';
@@ -4360,6 +4408,18 @@ async function loadMessages(conversationId, forceScroll = false) {
   renderMessages(list, 'chat-messages-container', forceScroll, targetId);
 }
 
+function formatChatDayLabel(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return '';
+  const today = new Date();
+  if (d.toDateString() === today.toDateString()) return 'Today';
+  const yesterday = new Date(today);
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (d.toDateString() === yesterday.toDateString()) return 'Yesterday';
+  return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
 function renderMessages(messages, containerId = 'main-chat-messages', forceScroll = false, convId = '') {
   const container = document.getElementById(containerId);
   if (!container) return;
@@ -4395,26 +4455,49 @@ function renderMessages(messages, containerId = 'main-chat-messages', forceScrol
   }
 
   const myDeviceId = state.info && state.info.deviceId;
+  let lastDayKey = '';
+  let lastSenderKey = '';
+  const parts = [];
 
-  container.innerHTML = list.map((m) => {
-    const isMine = myDeviceId && m.sender_device_id === myDeviceId;
-    const timeStr = m.timestamp ? new Date(m.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    const isMine = Boolean(myDeviceId && m.sender_device_id === myDeviceId);
+    const senderKey = isMine ? '__ME__' : (m.sender_device_id || m.sender_name || '');
+    const dayObj = m.timestamp ? new Date(m.timestamp) : null;
+    const dayKey = dayObj && !isNaN(dayObj.getTime()) ? dayObj.toDateString() : '';
 
-    return `
-      <div class="chat-bubble ${isMine ? 'mine' : 'peer'}">
-        <div class="chat-sender-name">${escapeHtml(isMine ? 'You' : m.sender_name)}</div>
+    if (dayKey && dayKey !== lastDayKey) {
+      parts.push(`<div class="chat-date-divider">${escapeHtml(formatChatDayLabel(m.timestamp))}</div>`);
+      lastDayKey = dayKey;
+      lastSenderKey = '';
+    }
+
+    const isConsecutive = Boolean(senderKey && senderKey === lastSenderKey);
+    lastSenderKey = senderKey;
+    const timeStr = dayObj && !isNaN(dayObj.getTime())
+      ? dayObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : '';
+
+    parts.push(`
+      <div class="chat-bubble ${isMine ? 'mine' : 'peer'}${isConsecutive ? ' consecutive' : ''}">
+        ${isConsecutive ? '' : `<div class="chat-sender-name">${escapeHtml(isMine ? 'You' : m.sender_name)}</div>`}
         <div class="chat-text">${escapeHtml(m.text)}</div>
         <div class="chat-time">${timeStr}</div>
       </div>
-    `;
-  }).join('');
+    `);
+  }
+
+  container.innerHTML = parts.join('');
 
   if (shouldScrollToBottom) {
-    container.scrollTop = container.scrollHeight;
+    requestAnimationFrame(() => {
+      container.scrollTop = container.scrollHeight;
+      updateChatScrollButton(container);
+    });
   } else {
     container.scrollTop = prevScrollTop;
+    updateChatScrollButton(container);
   }
-  updateChatScrollButton(container);
 }
 
 // Local Clear Chat Handler
@@ -4450,7 +4533,7 @@ function appendOptimisticMessage(containerId, text) {
   if (emptyHint) container.innerHTML = '';
 
   const bubble = document.createElement('div');
-  bubble.className = 'chat-bubble mine';
+  bubble.className = 'chat-bubble mine new-msg';
   const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   bubble.innerHTML = `
     <div class="chat-sender-name">You</div>
@@ -5399,8 +5482,45 @@ window.resetEqualShares = resetEqualShares;
 safeOn(el.btnPerformUpdate, 'click', performAppUpdate);
 safeOn(el.btnHeaderUpdate, 'click', openUpdateModal);
 
+function setupViewportLock() {
+  const vv = window.visualViewport;
+  let baseHeight = vv ? vv.height : window.innerHeight;
+
+  const updateViewportMetrics = () => {
+    const h = vv ? vv.height : window.innerHeight;
+    if (h > baseHeight) baseHeight = h;
+    document.documentElement.style.setProperty('--app-vh', `${Math.round(h)}px`);
+
+    const activeEl = document.activeElement;
+    const isInputFocused = activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA');
+    const isKeyboardOpen = Boolean(isInputFocused && baseHeight - h > 140);
+    document.body.classList.toggle('keyboard-open', isKeyboardOpen);
+
+    if (state.activeView === 'view-chat') {
+      window.scrollTo(0, 0);
+      if (isKeyboardOpen) {
+        const msgBox = document.getElementById('main-chat-messages');
+        if (msgBox) {
+          requestAnimationFrame(() => {
+            msgBox.scrollTop = msgBox.scrollHeight;
+          });
+        }
+      }
+    }
+  };
+
+  if (vv) {
+    vv.addEventListener('resize', updateViewportMetrics);
+  }
+  window.addEventListener('resize', updateViewportMetrics);
+  document.addEventListener('focusin', () => setTimeout(updateViewportMetrics, 60));
+  document.addEventListener('focusout', () => setTimeout(updateViewportMetrics, 80));
+  updateViewportMetrics();
+}
+
 // Initialize on Load
 function initApp() {
+  setupViewportLock();
   attachChatScrollListeners();
   connectWebSocket();
   refreshData();

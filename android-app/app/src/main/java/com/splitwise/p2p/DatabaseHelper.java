@@ -33,6 +33,30 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     }
 
     @Override
+    public void onConfigure(SQLiteDatabase db) {
+        super.onConfigure(db);
+        try {
+            db.enableWriteAheadLogging();
+        } catch (Exception ignored) {}
+    }
+
+    @Override
+    public void onOpen(SQLiteDatabase db) {
+        super.onOpen(db);
+        ensurePerformanceIndexes(db);
+    }
+
+    public void ensurePerformanceIndexes(SQLiteDatabase db) {
+        try {
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_members_group ON members(group_id);");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_expenses_group_del ON expenses(group_id, deleted, hlc);");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_group_ts ON messages(group_id, timestamp);");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_activity_group_ts ON activity_log(group_id, timestamp);");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_recurring_group_due ON recurring_expenses(group_id, next_due_date);");
+        } catch (Exception ignored) {}
+    }
+
+    @Override
     public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE IF NOT EXISTS groups (" +
                 "id TEXT PRIMARY KEY, " +
@@ -140,6 +164,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         ensureGroupColumns(db);
         ensureActivityTable(db);
         ensureChatAndInviteTables(db);
+        ensurePerformanceIndexes(db);
     }
 
     public void ensureGroupColumns(SQLiteDatabase db) {
