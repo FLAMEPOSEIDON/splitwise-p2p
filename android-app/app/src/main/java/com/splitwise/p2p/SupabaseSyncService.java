@@ -650,7 +650,7 @@ public class SupabaseSyncService {
                     String convId = m.optString("group_id", "");
                     String h = m.optString("hlc", "");
                     if (HlcClock.compare(h, maxDmHlc) > 0) maxDmHlc = h;
-                    if (!convId.isEmpty()) {
+                    if (!convId.isEmpty() && DatabaseHelper.isDirectConversationParticipant(convId, deviceId)) {
                         byConv.computeIfAbsent(convId, k -> new JSONArray()).put(m);
                     }
                 }
@@ -776,6 +776,7 @@ public class SupabaseSyncService {
             List<JSONObject> toPushDms = new ArrayList<>();
             String maxPushedDmHlc = dmPushHlc;
             for (String dmId : dmIds) {
+                if (!DatabaseHelper.isDirectConversationParticipant(dmId, deviceId)) continue;
                 JSONArray dmMsgs = db.listMessages(dmId);
                 for (int i = 0; i < dmMsgs.length(); i++) {
                     JSONObject m = dmMsgs.getJSONObject(i);

@@ -44,6 +44,7 @@ public class P2pSyncService {
     private final Set<String> activePeerHosts = Collections.synchronizedSet(new HashSet<>());
     private final Map<String, PeerInfo> discoveredPeers = new ConcurrentHashMap<>();
     private final Set<PrintWriter> activeWriters = Collections.synchronizedSet(new HashSet<>());
+    private final Map<PrintWriter, String> writerToDeviceId = new ConcurrentHashMap<>();
     private final Queue<NsdServiceInfo> resolveQueue = new ConcurrentLinkedQueue<>();
     private final java.util.concurrent.atomic.AtomicBoolean isResolving = new java.util.concurrent.atomic.AtomicBoolean(false);
 
@@ -240,6 +241,7 @@ public class P2pSyncService {
     }
 
     public void broadcastChatMessage(String groupId, JSONObject msg) {
+        if (groupId == null || groupId.isEmpty()) return;
         threadPool.execute(() -> {
             try {
                 JSONObject payload = new JSONObject();
@@ -248,9 +250,20 @@ public class P2pSyncService {
                 payload.put("groupId", groupId);
                 payload.put("message", msg);
                 String line = payload.toString();
+
+                boolean isDm = groupId.startsWith("dm_");
+                Set<String> groupMemberDevIds = isDm ? null : db.getGroupMemberDeviceIds(groupId);
+
                 synchronized (activeWriters) {
                     for (PrintWriter w : activeWriters) {
                         try {
+                            String remoteDevId = writerToDeviceId.get(w);
+                            if (remoteDevId == null || remoteDevId.isEmpty() || remoteDevId.equals(deviceId)) continue;
+                            if (isDm) {
+                                if (!DatabaseHelper.getDirectChatId(deviceId, remoteDevId).equals(groupId)) continue;
+                            } else {
+                                if (groupMemberDevIds == null || !groupMemberDevIds.contains(remoteDevId)) continue;
+                            }
                             w.println(line);
                         } catch (Exception ignored) {}
                     }
@@ -318,7 +331,10 @@ public class P2pSyncService {
         } catch (Exception ignored) {
         } finally {
             if (hostKey != null) activePeerHosts.remove(hostKey);
-            if (writer != null) activeWriters.remove(writer);
+            if (writer != null) {
+                activeWriters.remove(writer);
+                writerToDeviceId.remove(writer);
+            }
             try { socket.close(); } catch (Exception ignored) {}
         }
     }
@@ -340,6 +356,7 @@ public class P2pSyncService {
             String remoteDeviceId = msg.optString("deviceId", "");
             if (remoteDeviceId.equals(deviceId)) return;
             String gid = msg.getString("groupId");
+            if (!db.isDeviceAuthorizedForConversation(gid, deviceId)) return;
             JSONObject chatMsg = msg.getJSONObject("message");
             JSONArray arr = new JSONArray();
             arr.put(chatMsg);
@@ -386,6 +403,7 @@ public class P2pSyncService {
             if (remoteDeviceId.equals(deviceId)) return;
 
             connectedPeers.add(remoteDeviceId);
+            writerToDeviceId.put(writer, remoteDeviceId);
 
             String remoteName = msg.optString("deviceName", null);
             if (remoteName != null && !remoteName.trim().isEmpty()) {
@@ -400,12 +418,20 @@ public class P2pSyncService {
                 }
             }
 
+            JSONArray remoteGroups = msg.getJSONArray("groups");
+            JSONArray myGroups = db.listGroups(deviceId);
+            Set<String> myGroupSet = new HashSet<>();
+            for (int i = 0; i < myGroups.length(); i++) {
+                myGroupSet.add(myGroups.getJSONObject(i).getString("id"));
+            }
+
             JSONObject groupMeta = msg.optJSONObject("groupMeta");
             if (groupMeta != null) {
                 Iterator<String> gKeys = groupMeta.keys();
                 boolean anyUpdated = false;
                 while (gKeys.hasNext()) {
                     String gid = gKeys.next();
+                    if (!myGroupSet.contains(gid)) continue;
                     JSONObject meta = groupMeta.optJSONObject(gid);
                     if (meta != null) {
                         String gName = meta.optString("name", "");
@@ -418,13 +444,6 @@ public class P2pSyncService {
                 if (anyUpdated) {
                     mainHandler.post(() -> listener.onDataMerged(1));
                 }
-            }
-
-            JSONArray remoteGroups = msg.getJSONArray("groups");
-            JSONArray myGroups = db.listGroups(deviceId);
-            Set<String> myGroupSet = new HashSet<>();
-            for (int i = 0; i < myGroups.length(); i++) {
-                myGroupSet.add(myGroups.getJSONObject(i).getString("id"));
             }
 
             List<String> shared = new ArrayList<>();
@@ -539,6 +558,18 @@ public class P2pSyncService {
             while (keys.hasNext()) {
                 String gid = keys.next();
                 try {
+                    if (gid.startsWith("dm_")) {
+                        if (!DatabaseHelper.isDirectConversationParticipant(gid, deviceId)) continue;
+                        JSONObject gData = groupsObj.getJSONObject(gid);
+                        JSONArray messages = gData.optJSONArray("messages");
+                        if (messages != null && messages.length() > 0) {
+                            totalMerged += db.mergeMessagesBatch(hlcClock, gid, messages);
+                        }
+                        db.updateCheckpoint(gid, remoteDeviceId, hlcClock.tick());
+                        continue;
+                    }
+                    if (!db.isDeviceMemberOfGroup(gid, deviceId)) continue;
+
                     JSONObject gData = groupsObj.getJSONObject(gid);
 
                     JSONObject info = gData.optJSONObject("info");

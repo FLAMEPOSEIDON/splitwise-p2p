@@ -1773,6 +1773,72 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         return clearedAt;
     }
 
+    public static boolean isDirectConversationParticipant(String convId, String myDeviceId) {
+        if (convId == null || !convId.startsWith("dm_") || myDeviceId == null || myDeviceId.isEmpty()) {
+            return false;
+        }
+        if (convId.startsWith("dm_" + myDeviceId + "_")) {
+            return convId.length() > ("dm_" + myDeviceId + "_").length();
+        }
+        String suffix = "_" + myDeviceId;
+        return convId.endsWith(suffix) && convId.length() > ("dm_".length() + suffix.length());
+    }
+
+    public boolean isDeviceMemberOfGroup(String groupId, String myDeviceId) {
+        if (groupId == null || groupId.isEmpty() || myDeviceId == null || myDeviceId.isEmpty()) {
+            return false;
+        }
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.rawQuery(
+                "SELECT 1 FROM members WHERE group_id = ? AND device_id = ? LIMIT 1",
+                new String[]{groupId, myDeviceId})) {
+            return c.moveToFirst();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public Set<String> getGroupMemberDeviceIds(String groupId) {
+        Set<String> ids = new HashSet<>();
+        if (groupId == null || groupId.isEmpty()) return ids;
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.rawQuery(
+                "SELECT DISTINCT device_id FROM members WHERE group_id = ?",
+                new String[]{groupId})) {
+            while (c.moveToNext()) {
+                String d = c.getString(0);
+                if (d != null && !d.isEmpty()) ids.add(d);
+            }
+        } catch (Exception ignored) {}
+        return ids;
+    }
+
+    public boolean isDeviceAuthorizedForConversation(String convId, String myDeviceId) {
+        if (convId == null || convId.isEmpty() || myDeviceId == null || myDeviceId.isEmpty()) {
+            return false;
+        }
+        if (convId.startsWith("dm_")) {
+            return isDirectConversationParticipant(convId, myDeviceId);
+        }
+        return isDeviceMemberOfGroup(convId, myDeviceId);
+    }
+
+    public int cleanupForeignDmMessages(String myDeviceId) {
+        if (myDeviceId == null || myDeviceId.isEmpty()) return 0;
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        int removed = 0;
+        try (Cursor c = db.rawQuery("SELECT DISTINCT group_id FROM messages WHERE group_id LIKE 'dm_%'", null)) {
+            while (c.moveToNext()) {
+                String convId = c.getString(0);
+                if (!isDirectConversationParticipant(convId, myDeviceId)) {
+                    removed += db.delete("messages", "group_id = ?", new String[]{convId});
+                }
+            }
+        } catch (Exception ignored) {}
+        return removed;
+    }
+
     public List<String> listDmConversationIds() {
         List<String> ids = new ArrayList<>();
         SQLiteDatabase db = getReadableDatabase();
@@ -2390,23 +2456,29 @@ public class DatabaseHelper extends SQLiteOpenHelper {
 
     public JSONArray listRecentIncomingMessagesForNotif(String myDeviceId, int limit) {
         JSONArray arr = new JSONArray();
+        if (myDeviceId == null || myDeviceId.isEmpty()) return arr;
         SQLiteDatabase db = getReadableDatabase();
         ensureChatAndInviteTables(db);
         String sql = "SELECT m.id, m.group_id, m.sender_device_id, m.sender_name, m.text, m.timestamp, g.name AS group_name " +
                 "FROM messages m LEFT JOIN groups g ON m.group_id = g.id " +
                 "WHERE m.sender_device_id != ? " +
                 "ORDER BY m.timestamp DESC LIMIT ?";
-        try (Cursor c = db.rawQuery(sql, new String[]{myDeviceId != null ? myDeviceId : "", String.valueOf(Math.max(1, limit))})) {
+        try (Cursor c = db.rawQuery(sql, new String[]{myDeviceId, String.valueOf(Math.max(10, limit * 3))})) {
             while (c.moveToNext()) {
+                String gid = c.getString(1);
+                if (!isDeviceAuthorizedForConversation(gid, myDeviceId)) {
+                    continue;
+                }
                 JSONObject obj = new JSONObject();
                 obj.put("id", c.getString(0));
-                obj.put("group_id", c.getString(1));
+                obj.put("group_id", gid);
                 obj.put("sender_device_id", c.getString(2));
                 obj.put("sender_name", c.getString(3));
                 obj.put("text", c.getString(4));
                 obj.put("timestamp", c.getString(5));
                 obj.put("group_name", c.isNull(6) ? "" : c.getString(6));
                 arr.put(obj);
+                if (arr.length() >= Math.max(1, limit)) break;
             }
         } catch (Exception ignored) {}
         return arr;
@@ -2414,17 +2486,22 @@ public class DatabaseHelper extends SQLiteOpenHelper {
 
     public JSONArray listRecentIncomingExpensesForNotif(String myDeviceId, int limit) {
         JSONArray arr = new JSONArray();
+        if (myDeviceId == null || myDeviceId.isEmpty()) return arr;
         SQLiteDatabase db = getReadableDatabase();
         ensureGroupColumns(db);
         String sql = "SELECT e.id, e.group_id, e.description, e.amount, e.paid_by, e.category, e.updated_hlc, g.name AS group_name " +
                 "FROM expenses e LEFT JOIN groups g ON e.group_id = g.id " +
                 "WHERE e.deleted = 0 AND e.created_by_device != ? " +
                 "ORDER BY e.updated_hlc DESC LIMIT ?";
-        try (Cursor c = db.rawQuery(sql, new String[]{myDeviceId != null ? myDeviceId : "", String.valueOf(Math.max(1, limit))})) {
+        try (Cursor c = db.rawQuery(sql, new String[]{myDeviceId, String.valueOf(Math.max(10, limit * 3))})) {
             while (c.moveToNext()) {
+                String gid = c.getString(1);
+                if (!isDeviceMemberOfGroup(gid, myDeviceId)) {
+                    continue;
+                }
                 JSONObject obj = new JSONObject();
                 obj.put("id", c.getString(0));
-                obj.put("group_id", c.getString(1));
+                obj.put("group_id", gid);
                 obj.put("description", c.getString(2));
                 obj.put("amount", c.getDouble(3));
                 obj.put("paid_by", c.getString(4));
@@ -2433,6 +2510,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                 obj.put("group_name", c.isNull(7) ? "" : c.getString(7));
                 obj.put("payer_display", formatPayerNames(c.getString(4)));
                 arr.put(obj);
+                if (arr.length() >= Math.max(1, limit)) break;
             }
         } catch (Exception ignored) {}
         return arr;

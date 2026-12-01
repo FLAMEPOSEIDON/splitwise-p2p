@@ -306,13 +306,25 @@ public class NearbySyncService {
     }
 
     public void broadcastChatMessage(String groupId, JSONObject msg) {
+        if (groupId == null || groupId.isEmpty()) return;
         try {
             JSONObject payload = new JSONObject();
             payload.put("type", "INSTANT_CHAT");
             payload.put("deviceId", deviceId);
             payload.put("groupId", groupId);
             payload.put("message", msg);
+
+            boolean isDm = groupId.startsWith("dm_");
+            Set<String> groupMemberDevIds = isDm ? null : db.getGroupMemberDeviceIds(groupId);
+
             for (String endpointId : connectedEndpoints.keySet()) {
+                String peerDevId = endpointToDeviceId.get(endpointId);
+                if (peerDevId == null || peerDevId.isEmpty() || peerDevId.equals(deviceId)) continue;
+                if (isDm) {
+                    if (!DatabaseHelper.getDirectChatId(deviceId, peerDevId).equals(groupId)) continue;
+                } else {
+                    if (groupMemberDevIds == null || !groupMemberDevIds.contains(peerDevId)) continue;
+                }
                 sendPayload(endpointId, payload);
             }
         } catch (Exception e) {
@@ -414,6 +426,9 @@ public class NearbySyncService {
             String remoteDeviceId = msg.optString("deviceId", "");
             if (remoteDeviceId.equals(deviceId)) return;
             String gid = msg.getString("groupId");
+            if (!db.isDeviceAuthorizedForConversation(gid, deviceId)) {
+                return;
+            }
             JSONObject chatMsg = msg.getJSONObject("message");
             JSONArray arr = new JSONArray();
             arr.put(chatMsg);
@@ -440,12 +455,20 @@ public class NearbySyncService {
                 mainHandler.post(() -> listener.onPeerConnected(endpointId, remoteName.trim()));
             }
 
+            JSONArray remoteGroups = msg.getJSONArray("groups");
+            JSONArray myGroups = db.listGroups(deviceId);
+            Set<String> myGroupSet = new HashSet<>();
+            for (int i = 0; i < myGroups.length(); i++) {
+                myGroupSet.add(myGroups.getJSONObject(i).getString("id"));
+            }
+
             JSONObject groupMeta = msg.optJSONObject("groupMeta");
             if (groupMeta != null) {
                 Iterator<String> gKeys = groupMeta.keys();
                 boolean anyUpdated = false;
                 while (gKeys.hasNext()) {
                     String gid = gKeys.next();
+                    if (!myGroupSet.contains(gid)) continue;
                     JSONObject meta = groupMeta.optJSONObject(gid);
                     if (meta != null) {
                         String gName = meta.optString("name", "");
@@ -458,13 +481,6 @@ public class NearbySyncService {
                 if (anyUpdated) {
                     mainHandler.post(() -> listener.onDataMerged(1));
                 }
-            }
-
-            JSONArray remoteGroups = msg.getJSONArray("groups");
-            JSONArray myGroups = db.listGroups(deviceId);
-            Set<String> myGroupSet = new HashSet<>();
-            for (int i = 0; i < myGroups.length(); i++) {
-                myGroupSet.add(myGroups.getJSONObject(i).getString("id"));
             }
 
             List<String> shared = new ArrayList<>();
@@ -585,6 +601,19 @@ public class NearbySyncService {
     private void handleSyncHeader(JSONObject msg) {
         try {
             String gid = msg.getString("groupId");
+            if (gid.startsWith("dm_")) {
+                if (!DatabaseHelper.isDirectConversationParticipant(gid, deviceId)) return;
+                int merged = 0;
+                JSONArray messages = msg.optJSONArray("messages");
+                if (messages != null && messages.length() > 0) {
+                    merged = db.mergeMessagesBatch(hlcClock, gid, messages);
+                }
+                final int count = merged;
+                mainHandler.post(() -> listener.onDataMerged(count));
+                return;
+            }
+            if (!db.isDeviceMemberOfGroup(gid, deviceId)) return;
+
             JSONObject info = msg.optJSONObject("info");
             if (info != null) {
                 db.upsertGroupInfo(gid, info.optString("name", ""), info.optString("created_by", ""), info.optString("created_at", ""), info.optString("updated_hlc", ""));
@@ -596,11 +625,13 @@ public class NearbySyncService {
                     db.upsertMember(m.optString("id", null), gid, m.getString("name"), m.getString("device_id"), m.optString("joined_at", null));
                 }
             }
+            int merged = 0;
             JSONArray messages = msg.optJSONArray("messages");
             if (messages != null && messages.length() > 0) {
-                db.mergeMessagesBatch(hlcClock, gid, messages);
+                merged = db.mergeMessagesBatch(hlcClock, gid, messages);
             }
-            mainHandler.post(() -> listener.onDataMerged(1));
+            final int count = merged;
+            mainHandler.post(() -> listener.onDataMerged(count));
         } catch (Exception e) {
             Log.e(TAG, "Error handling SYNC_DATA_HEADER", e);
         }
@@ -609,6 +640,7 @@ public class NearbySyncService {
     private void handleSyncChunk(JSONObject msg) {
         try {
             String gid = msg.getString("groupId");
+            if (gid.startsWith("dm_") || !db.isDeviceMemberOfGroup(gid, deviceId)) return;
             String remoteDeviceId = msg.getString("deviceId");
             JSONArray expenses = msg.optJSONArray("expenses");
             int merged = 0;
@@ -632,6 +664,18 @@ public class NearbySyncService {
             Iterator<String> keys = groupsObj.keys();
             while (keys.hasNext()) {
                 String gid = keys.next();
+                if (gid.startsWith("dm_")) {
+                    if (!DatabaseHelper.isDirectConversationParticipant(gid, deviceId)) continue;
+                    JSONObject gData = groupsObj.getJSONObject(gid);
+                    JSONArray messages = gData.optJSONArray("messages");
+                    if (messages != null && messages.length() > 0) {
+                        totalMerged += db.mergeMessagesBatch(hlcClock, gid, messages);
+                    }
+                    db.updateCheckpoint(gid, remoteDeviceId, hlcClock.tick());
+                    continue;
+                }
+                if (!db.isDeviceMemberOfGroup(gid, deviceId)) continue;
+
                 JSONObject gData = groupsObj.getJSONObject(gid);
 
                 JSONObject info = gData.optJSONObject("info");

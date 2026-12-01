@@ -132,6 +132,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         // 3. Database & Sync
         hlcClock = new HlcClock(deviceId);
         dbHelper = DatabaseHelper.getInstance(this);
+        dbHelper.cleanupForeignDmMessages(deviceId);
 
         // Start Wi-Fi Mesh Sync (TCP Socket + NSD mDNS)
         syncService = new P2pSyncService(this, deviceId, deviceName, hlcClock, dbHelper, this);
