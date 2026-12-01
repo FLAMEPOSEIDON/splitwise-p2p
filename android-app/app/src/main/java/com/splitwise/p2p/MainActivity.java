@@ -17,8 +17,10 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.util.Log;
 import android.view.HapticFeedbackConstants;
+import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -148,10 +150,26 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                 .build();
         barcodeScanner = GmsBarcodeScanning.getClient(this, options);
 
-        // 5. Configure Fullscreen Web View
+        // Remove any legacy OTA cache so bundled APK assets always load cleanly
+        try {
+            File otaDir = new File(getFilesDir(), "ota_www");
+            if (otaDir.exists()) {
+                File[] files = otaDir.listFiles();
+                if (files != null) {
+                    for (File f : files) f.delete();
+                }
+                otaDir.delete();
+            }
+        } catch (Exception ignored) {}
+
+        // 5. Configure Fullscreen WebView and load app assets
+        initWebView();
+    }
+
+    private void initWebView() {
+        webViewReady = false;
         webView = new WebView(this);
         webView.setBackgroundColor(0xFF0F172A);
-        webView.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null);
         webView.setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
         webView.setVerticalScrollBarEnabled(false);
         webView.setHorizontalScrollBarEnabled(false);
@@ -244,24 +262,30 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                 webViewReady = true;
                 dispatchPendingNotificationOpen();
             }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                Log.w(TAG, "WebView render process gone (didCrash="
+                        + (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && detail != null ? detail.didCrash() : "unknown")
+                        + "); recreating WebView");
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (view != null) {
+                        ViewGroup parent = (ViewGroup) view.getParent();
+                        if (parent != null) parent.removeView(view);
+                        try { view.destroy(); } catch (Exception ignored) {}
+                    }
+                    webView = null;
+                    webViewReady = false;
+                    initWebView();
+                });
+                return true;
+            }
         });
 
         // Attach Android Native Bridge to JavaScript
         webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
 
-        // Remove any legacy OTA cache so bundled APK assets always load cleanly
-        try {
-            File otaDir = new File(getFilesDir(), "ota_www");
-            if (otaDir.exists()) {
-                File[] files = otaDir.listFiles();
-                if (files != null) {
-                    for (File f : files) f.delete();
-                }
-                otaDir.delete();
-            }
-        } catch (Exception ignored) {}
-
-        // Load bundled native app assets (or updated OTA files if present)
         loadAppContent();
     }
 
@@ -560,6 +584,27 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         isAppInForeground = true;
         isAnyForeground = true;
         WhatsAppNotificationHelper.clearAllAlertsAndStacks(this);
+        if (webView == null) {
+            initWebView();
+        } else {
+            webView.onResume();
+            webView.resumeTimers();
+            if (webViewReady) {
+                webView.post(() -> {
+                    if (webView != null && webViewReady) {
+                        webView.evaluateJavascript(
+                            "(function(){return Boolean(document.body && document.body.children && document.body.children.length > 0);})()",
+                            val -> {
+                                if ("false".equals(val)) {
+                                    Log.w(TAG, "WebView DOM empty on resume; reloading app content");
+                                    loadAppContent();
+                                }
+                            }
+                        );
+                    }
+                });
+            }
+        }
         if (multicastLock != null && !multicastLock.isHeld()) {
             try { multicastLock.acquire(); } catch (Exception ignored) {}
         }
@@ -586,6 +631,9 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         super.onPause();
         isAppInForeground = false;
         isAnyForeground = false;
+        if (webView != null) {
+            webView.onPause();
+        }
         if (supabaseSyncService != null) supabaseSyncService.onAppPause();
     }
 
@@ -594,6 +642,12 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         super.onDestroy();
         isAppInForeground = false;
         isAnyForeground = false;
+        if (webView != null) {
+            ViewGroup parent = (ViewGroup) webView.getParent();
+            if (parent != null) parent.removeView(webView);
+            webView.destroy();
+            webView = null;
+        }
         if (syncService != null) syncService.stop();
         if (nearbySyncService != null) nearbySyncService.stop();
         if (supabaseSyncService != null) supabaseSyncService.shutdown();
@@ -757,7 +811,8 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                     bObj.put(entry.getKey(), entry.getValue());
                 }
                 res.put("balances", bObj);
-                res.put("settlements", dbHelper.simplifyDebts(groupId));
+                res.put("settlements", dbHelper.computePairwiseDebts(groupId));
+                res.put("simplifiedSettlements", dbHelper.simplifyDebts(groupId));
 
                 return res.toString();
             } catch (Exception e) {

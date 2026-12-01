@@ -204,3 +204,161 @@ test('Full JSON backup export and restore round-trips groups, expenses, messages
   assert.ok(restored);
   assert.equal(restored.archived, true);
 });
+
+test('Splitwise pairwise debts do not merge chain debts or involve excluded members', () => {
+  const clock = new HybridLogicalClock('dev_a');
+  const group = expenses.createGroup('Chain Trip', 'dev_a', 'Alice', [
+    { name: 'Bob', deviceId: 'dev_b' },
+    { name: 'Cara', deviceId: 'dev_c' },
+    { name: 'Dan', deviceId: 'dev_d' },
+  ]);
+
+  const byName = Object.fromEntries(expenses.listMembers(group.id).map((m) => [m.name, m.id]));
+
+  // 1. Bob pays ₹2,000 solely for Alice (Dan and Cara excluded -> Alice owes Bob ₹2,000)
+  expenses.addExpense(clock, {
+    groupId: group.id,
+    description: 'Hotel',
+    amount: 2000,
+    paidBy: byName.Bob,
+    splitBetween: [byName.Alice],
+    category: 'General',
+    date: '2026-12-01',
+    deviceId: 'dev_b',
+  });
+
+  // 2. Cara pays ₹1,000 solely for Bob (Dan and Alice excluded -> Bob owes Cara ₹1,000)
+  expenses.addExpense(clock, {
+    groupId: group.id,
+    description: 'Flights',
+    amount: 1000,
+    paidBy: byName.Cara,
+    splitBetween: [byName.Bob],
+    category: 'Transportation',
+    date: '2026-12-01',
+    deviceId: 'dev_c',
+  });
+
+  // 3. Expense shared by A, B, C equally (Dan excluded -> Dan balance must stay 0)
+  expenses.addExpense(clock, {
+    groupId: group.id,
+    description: 'Cab (no Dan)',
+    amount: 300,
+    paidBy: byName.Alice,
+    splitBetween: [byName.Alice, byName.Bob, byName.Cara],
+    category: 'Transportation',
+    date: '2026-12-01',
+    deviceId: 'dev_a',
+  });
+
+  const balances = expenses.computeBalances(group.id);
+  assert.equal(balances[byName.Dan], 0);
+
+  // Pairwise debts remain direct (not pooled across A->B and B->C),
+  // while A->B nets against B->A (₹100 from cab) = A owes B ₹1,900; C owes A ₹100; B owes C ₹1,000.
+  let pairwise = expenses.computePairwiseDebts(group.id);
+  const findPair = (list, fromId, toId) => list.find((s) => s.from === fromId && s.to === toId);
+
+  assert.equal(findPair(pairwise, byName.Alice, byName.Bob)?.amount, 1900);
+  assert.equal(findPair(pairwise, byName.Bob, byName.Cara)?.amount, 1000);
+  assert.equal(findPair(pairwise, byName.Cara, byName.Alice)?.amount, 100);
+  assert.equal(pairwise.some((s) => s.from === byName.Dan || s.to === byName.Dan), false);
+
+  // Simplify debts merges chain into minimal transfers when explicitly requested
+  const simplified = expenses.simplifyDebts(group.id);
+  assert.equal(simplified.length < pairwise.length, true);
+  assert.equal(simplified.some((s) => s.from === byName.Dan || s.to === byName.Dan), false);
+
+  // Partial settlement: Alice pays ₹400 toward Bob (instead of full ₹1,900)
+  expenses.settleDebt(clock, {
+    groupId: group.id,
+    payerMemberId: byName.Alice,
+    receiverMemberId: byName.Bob,
+    amount: 400,
+    deviceId: 'dev_a',
+  });
+
+  pairwise = expenses.computePairwiseDebts(group.id);
+  assert.equal(findPair(pairwise, byName.Alice, byName.Bob)?.amount, 1500);
+  assert.equal(findPair(pairwise, byName.Bob, byName.Cara)?.amount, 1000);
+  assert.equal(findPair(pairwise, byName.Cara, byName.Alice)?.amount, 100);
+  assert.equal(pairwise.some((s) => s.from === byName.Dan || s.to === byName.Dan), false);
+});
+
+test('Multi-payer Wifi + Milk + Maid Food (Nisha excluded) computes exact balances and pairwise debts', () => {
+  const clock = new HybridLogicalClock('dev_chandan');
+  const group = expenses.createGroup('Flat Group', 'dev_chandan', 'Chandan', [
+    { name: 'Nisha', deviceId: 'dev_nisha' },
+    { name: 'Ujjwal', deviceId: 'dev_ujjwal' },
+    { name: 'Fourth', deviceId: 'dev_fourth' },
+  ]);
+
+  const byName = Object.fromEntries(expenses.listMembers(group.id).map((m) => [m.name, m.id]));
+
+  // 1. Wifi ₹1296 paid by Nisha (896) and Chandan (400), split equally among 4 (₹324 each)
+  expenses.addExpense(clock, {
+    groupId: group.id,
+    description: 'Wifi',
+    amount: 1296,
+    paidBy: [
+      { memberId: byName.Chandan, amount: 400 },
+      { memberId: byName.Nisha, amount: 896 },
+    ],
+    splitBetween: [byName.Chandan, byName.Nisha, byName.Ujjwal, byName.Fourth],
+    category: 'General',
+    date: '2026-11-29',
+    deviceId: 'dev_chandan',
+  });
+
+  // 2. Milk and groceries ₹582 paid by Nisha, split equally among 4 (₹145.50 each)
+  expenses.addExpense(clock, {
+    groupId: group.id,
+    description: 'Milk and groceries',
+    amount: 582,
+    paidBy: byName.Nisha,
+    splitBetween: [byName.Chandan, byName.Nisha, byName.Ujjwal, byName.Fourth],
+    category: 'General',
+    date: '2026-11-30',
+    deviceId: 'dev_nisha',
+  });
+
+  // 3. Milk ₹38 paid by Ujjwal, split equally among 4 (₹9.50 each)
+  expenses.addExpense(clock, {
+    groupId: group.id,
+    description: 'Milk',
+    amount: 38,
+    paidBy: byName.Ujjwal,
+    splitBetween: [byName.Chandan, byName.Nisha, byName.Ujjwal, byName.Fourth],
+    category: 'General',
+    date: '2026-12-01',
+    deviceId: 'dev_ujjwal',
+  });
+
+  // 4. Maid Food ₹1400 paid by Ujjwal, Nisha excluded (split among 3: ₹466.67 each)
+  expenses.addExpense(clock, {
+    groupId: group.id,
+    description: 'Maid Food',
+    amount: 1400,
+    paidBy: byName.Ujjwal,
+    splitBetween: [byName.Chandan, byName.Ujjwal, byName.Fourth],
+    category: 'General',
+    date: '2026-12-01',
+    deviceId: 'dev_ujjwal',
+  });
+
+  const balances = expenses.computeBalances(group.id);
+  assert.equal(balances[byName.Chandan], -545.67);
+  assert.equal(balances[byName.Nisha], 999);
+  assert.equal(balances[byName.Ujjwal], 492.33);
+  assert.equal(balances[byName.Fourth], -945.67);
+
+  const pairwise = expenses.computePairwiseDebts(group.id);
+  const findPair = (fromId, toId) => pairwise.find((s) => s.from === fromId && s.to === toId);
+
+  assert.equal(findPair(byName.Chandan, byName.Ujjwal)?.amount, 438.17);
+  assert.equal(findPair(byName.Chandan, byName.Nisha)?.amount, 145.5);
+  assert.equal(findPair(byName.Fourth, byName.Chandan)?.amount, 38);
+  assert.equal(findPair(byName.Fourth, byName.Ujjwal)?.amount, 476.17);
+  assert.equal(findPair(byName.Fourth, byName.Nisha)?.amount, 431.5);
+  assert.equal(findPair(byName.Ujjwal, byName.Nisha)?.amount, 422);
+});

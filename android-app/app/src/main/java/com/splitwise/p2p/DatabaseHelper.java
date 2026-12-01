@@ -929,6 +929,63 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         return arr;
     }
 
+    private boolean populateExpenseMaps(JSONObject exp, Map<String, Double> paidMap, Map<String, Double> shareMap) {
+        try {
+            double amount = exp.getDouble("amount");
+            String paidBy = exp.getString("paid_by");
+            JSONArray split = exp.getJSONArray("split_between");
+            if (split.length() == 0) return false;
+
+            if (paidBy.startsWith("[")) {
+                try {
+                    JSONArray payersArr = new JSONArray(paidBy);
+                    for (int p = 0; p < payersArr.length(); p++) {
+                        JSONObject payerObj = payersArr.getJSONObject(p);
+                        String pId = payerObj.getString("memberId");
+                        double pAmt = payerObj.getDouble("amount");
+                        paidMap.put(pId, paidMap.getOrDefault(pId, 0.0) + pAmt);
+                    }
+                } catch (Exception e) {
+                    paidMap.put(paidBy, paidMap.getOrDefault(paidBy, 0.0) + amount);
+                }
+            } else {
+                paidMap.put(paidBy, paidMap.getOrDefault(paidBy, 0.0) + amount);
+            }
+
+            boolean hasCustomShares = false;
+            for (int j = 0; j < split.length(); j++) {
+                if (split.optJSONObject(j) != null) {
+                    hasCustomShares = true;
+                    break;
+                }
+            }
+
+            if (hasCustomShares) {
+                for (int j = 0; j < split.length(); j++) {
+                    JSONObject item = split.optJSONObject(j);
+                    if (item != null) {
+                        String memId = item.getString("memberId");
+                        double share = item.getDouble("share");
+                        shareMap.put(memId, shareMap.getOrDefault(memId, 0.0) + share);
+                    } else {
+                        String memId = split.getString(j);
+                        double share = amount / split.length();
+                        shareMap.put(memId, shareMap.getOrDefault(memId, 0.0) + share);
+                    }
+                }
+            } else {
+                double share = amount / split.length();
+                for (int j = 0; j < split.length(); j++) {
+                    String memId = split.getString(j);
+                    shareMap.put(memId, shareMap.getOrDefault(memId, 0.0) + share);
+                }
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     public Map<String, Double> computeBalances(String groupId) {
         JSONArray members = listMembers(groupId);
         JSONArray expenses = listExpenses(groupId, false);
@@ -942,55 +999,14 @@ public class DatabaseHelper extends SQLiteOpenHelper {
 
         for (int i = 0; i < expenses.length(); i++) {
             try {
-                JSONObject exp = expenses.getJSONObject(i);
-                double amount = exp.getDouble("amount");
-                String paidBy = exp.getString("paid_by");
-                JSONArray split = exp.getJSONArray("split_between");
-                if (split.length() == 0) continue;
-
-                if (paidBy.startsWith("[")) {
-                    try {
-                        JSONArray payersArr = new JSONArray(paidBy);
-                        for (int p = 0; p < payersArr.length(); p++) {
-                            JSONObject payerObj = payersArr.getJSONObject(p);
-                            String pId = payerObj.getString("memberId");
-                            double pAmt = payerObj.getDouble("amount");
-                            balances.put(pId, balances.getOrDefault(pId, 0.0) + pAmt);
-                        }
-                    } catch (Exception e) {
-                        balances.put(paidBy, balances.getOrDefault(paidBy, 0.0) + amount);
-                    }
-                } else {
-                    balances.put(paidBy, balances.getOrDefault(paidBy, 0.0) + amount);
+                Map<String, Double> paidMap = new HashMap<>();
+                Map<String, Double> shareMap = new HashMap<>();
+                if (!populateExpenseMaps(expenses.getJSONObject(i), paidMap, shareMap)) continue;
+                for (Map.Entry<String, Double> e : paidMap.entrySet()) {
+                    balances.put(e.getKey(), balances.getOrDefault(e.getKey(), 0.0) + e.getValue());
                 }
-
-                boolean hasCustomShares = false;
-                for (int j = 0; j < split.length(); j++) {
-                    if (split.optJSONObject(j) != null) {
-                        hasCustomShares = true;
-                        break;
-                    }
-                }
-
-                if (hasCustomShares) {
-                    for (int j = 0; j < split.length(); j++) {
-                        JSONObject item = split.optJSONObject(j);
-                        if (item != null) {
-                            String memId = item.getString("memberId");
-                            double share = item.getDouble("share");
-                            balances.put(memId, balances.getOrDefault(memId, 0.0) - share);
-                        } else {
-                            String memId = split.getString(j);
-                            double share = amount / split.length();
-                            balances.put(memId, balances.getOrDefault(memId, 0.0) - share);
-                        }
-                    }
-                } else {
-                    double share = amount / split.length();
-                    for (int j = 0; j < split.length(); j++) {
-                        String memId = split.getString(j);
-                        balances.put(memId, balances.getOrDefault(memId, 0.0) - share);
-                    }
+                for (Map.Entry<String, Double> e : shareMap.entrySet()) {
+                    balances.put(e.getKey(), balances.getOrDefault(e.getKey(), 0.0) - e.getValue());
                 }
             } catch (Exception ignored) {}
         }
@@ -999,6 +1015,85 @@ public class DatabaseHelper extends SQLiteOpenHelper {
             entry.setValue(Math.round(entry.getValue() * 100.0) / 100.0);
         }
         return balances;
+    }
+
+    /**
+     * Splitwise-style direct pairwise debts: nets mutual debts between each pair (A <-> B)
+     * directly from participating expenses without pooling unrelated members together.
+     */
+    public JSONArray computePairwiseDebts(String groupId) {
+        JSONArray expenses = listExpenses(groupId, false);
+        // Key is "idA\0idB" with idA < idB; positive value means idA owes idB.
+        Map<String, Double> pairNet = new HashMap<>();
+
+        for (int i = 0; i < expenses.length(); i++) {
+            try {
+                Map<String, Double> paidMap = new HashMap<>();
+                Map<String, Double> shareMap = new HashMap<>();
+                if (!populateExpenseMaps(expenses.getJSONObject(i), paidMap, shareMap)) continue;
+
+                java.util.Set<String> involved = new java.util.HashSet<>(paidMap.keySet());
+                involved.addAll(shareMap.keySet());
+
+                List<String> credIds = new ArrayList<>();
+                List<Double> credAmts = new ArrayList<>();
+                List<String> debtIds = new ArrayList<>();
+                List<Double> debtAmts = new ArrayList<>();
+                double totalCred = 0.0;
+
+                for (String memId : involved) {
+                    double net = paidMap.getOrDefault(memId, 0.0) - shareMap.getOrDefault(memId, 0.0);
+                    if (net > 0.0001) {
+                        credIds.add(memId);
+                        credAmts.add(net);
+                        totalCred += net;
+                    } else if (net < -0.0001) {
+                        debtIds.add(memId);
+                        debtAmts.add(-net);
+                    }
+                }
+
+                if (totalCred <= 0.0001) continue;
+
+                for (int d = 0; d < debtIds.size(); d++) {
+                    String fromId = debtIds.get(d);
+                    double oweAmt = debtAmts.get(d);
+                    for (int c = 0; c < credIds.size(); c++) {
+                        String toId = credIds.get(c);
+                        if (fromId.equals(toId)) continue;
+                        double edgeAmt = oweAmt * (credAmts.get(c) / totalCred);
+                        if (fromId.compareTo(toId) < 0) {
+                            String key = fromId + "\0" + toId;
+                            pairNet.put(key, pairNet.getOrDefault(key, 0.0) + edgeAmt);
+                        } else {
+                            String key = toId + "\0" + fromId;
+                            pairNet.put(key, pairNet.getOrDefault(key, 0.0) - edgeAmt);
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
+        List<JSONObject> list = new ArrayList<>();
+        for (Map.Entry<String, Double> entry : pairNet.entrySet()) {
+            double val = entry.getValue();
+            double rounded = Math.round(Math.abs(val) * 100.0) / 100.0;
+            if (rounded < 0.01) continue;
+            String[] parts = entry.getKey().split("\0", 2);
+            if (parts.length < 2) continue;
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("from", val > 0 ? parts[0] : parts[1]);
+                obj.put("to", val > 0 ? parts[1] : parts[0]);
+                obj.put("amount", rounded);
+                list.add(obj);
+            } catch (Exception ignored) {}
+        }
+
+        list.sort((a, b) -> Double.compare(b.optDouble("amount", 0), a.optDouble("amount", 0)));
+        JSONArray out = new JSONArray();
+        for (JSONObject o : list) out.put(o);
+        return out;
     }
 
     public JSONArray simplifyDebts(String groupId) {

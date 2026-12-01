@@ -279,7 +279,13 @@
 
       <!-- Tab Content: Balances & Settlements -->
       <div id="tab-content-balances" style="display: none;">
-        <h3 style="font-size: 1rem; margin-bottom: 12px; color: var(--text-muted);">Suggested Settlements (Min. Transactions)</h3>
+        <div class="settlements-header-row">
+          <div>
+            <h3 id="settlements-mode-title" style="font-size: 1rem; margin: 0; color: var(--text-muted);">Balances &amp; Direct Settlements</h3>
+            <div id="settlements-mode-subtitle" style="font-size: 0.74rem; color: var(--text-dim); margin-top: 2px;">Exact amounts owed directly between members</div>
+          </div>
+          <button type="button" id="btn-toggle-simplify-debts" class="simplify-toggle-pill" aria-pressed="false">🔀 Simplify Debts: Off</button>
+        </div>
         <div id="settlements-list-container"></div>
 
         <h3 style="font-size: 1rem; margin: 20px 0 12px; color: var(--text-muted);">Individual Balances (₹)</h3>
@@ -775,6 +781,7 @@
             </div>
             <div id="exp-custom-split-inputs"></div>
           </div>
+          <div id="exp-excluded-highlight" class="excluded-highlight-box" style="display: none;"></div>
         </div>
 
         <div class="form-group" id="exp-recurring-wrap" style="margin-bottom: 14px;">
@@ -1018,11 +1025,17 @@
         <h3 class="modal-title">Record Payment</h3>
         <button class="btn-close" data-close="modal-settle-up">&times;</button>
       </div>
-      <div style="background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: var(--radius-sm); padding: 16px; margin-bottom: 16px;">
+      <div style="background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: var(--radius-sm); padding: 14px 16px; margin-bottom: 14px;">
         <div id="settle-summary-text" style="font-size: 1.05rem; font-weight: 700; text-align: center; color: var(--text);">...</div>
+        <div id="settle-owed-hint" style="font-size: 0.78rem; text-align: center; color: var(--text-muted); margin-top: 4px;"></div>
       </div>
 
-      <button class="btn btn-primary btn-block" id="btn-confirm-settle" style="padding: 12px; font-weight: 700; font-size: 0.95rem;">Record as Settled in Ledger</button>
+      <div class="form-group" style="margin-bottom: 16px;">
+        <label class="form-label" for="input-settle-amount">Payment Amount (₹)</label>
+        <input type="number" id="input-settle-amount" class="form-input" step="0.01" min="0.01" placeholder="Enter amount paid (partial or full)">
+      </div>
+
+      <button class="btn btn-primary btn-block" id="btn-confirm-settle" style="padding: 12px; font-weight: 700; font-size: 0.95rem;">Record Payment in Ledger</button>
     </div>
   </div>
 

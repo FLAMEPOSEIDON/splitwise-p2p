@@ -402,7 +402,8 @@ class WebServer {
       const members = expenses.listMembers(groupId);
       const expList = expenses.listExpenses(groupId);
       const balances = expenses.computeBalances(groupId);
-      const settlements = expenses.simplifyDebts(groupId);
+      const settlements = expenses.computePairwiseDebts(groupId);
+      const simplifiedSettlements = expenses.simplifyDebts(groupId);
 
       sendJson(200, {
         group,
@@ -410,6 +411,7 @@ class WebServer {
         expenses: expList,
         balances,
         settlements,
+        simplifiedSettlements,
       });
       return;
     }

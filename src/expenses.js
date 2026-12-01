@@ -447,6 +447,51 @@ function listExpenses(groupId, { includeDeleted = false } = {}) {
  * Compute balances in Indian Rupees (INR / ₹)
  * Supports both equal splits and exact custom shares.
  */
+function extractExpenseFlows(exp) {
+  const split = exp.split_between || [];
+  if (split.length === 0) return null;
+
+  const paidMap = {};
+  let paidByList = null;
+  if (typeof exp.paid_by === 'string' && exp.paid_by.startsWith('[')) {
+    try {
+      paidByList = JSON.parse(exp.paid_by);
+    } catch (_) {}
+  } else if (Array.isArray(exp.paid_by)) {
+    paidByList = exp.paid_by;
+  }
+
+  if (Array.isArray(paidByList)) {
+    for (const p of paidByList) {
+      if (p && p.memberId) {
+        paidMap[p.memberId] = (paidMap[p.memberId] || 0) + (Number(p.amount) || 0);
+      }
+    }
+  } else if (exp.paid_by) {
+    paidMap[exp.paid_by] = (paidMap[exp.paid_by] || 0) + exp.amount;
+  }
+
+  const shareMap = {};
+  const hasCustomShares = split.some(
+    (item) => typeof item === 'object' && item !== null && typeof item.share === 'number'
+  );
+
+  if (hasCustomShares) {
+    for (const item of split) {
+      const memId = typeof item === 'object' ? item.memberId : item;
+      const share = typeof item === 'object' ? item.share : (exp.amount / split.length);
+      shareMap[memId] = (shareMap[memId] || 0) + share;
+    }
+  } else {
+    const share = exp.amount / split.length;
+    for (const memberId of split) {
+      shareMap[memberId] = (shareMap[memberId] || 0) + share;
+    }
+  }
+
+  return { paidMap, shareMap };
+}
+
 function computeBalances(groupId) {
   const members = listMembers(groupId);
   const expenses = listExpenses(groupId);
@@ -455,50 +500,14 @@ function computeBalances(groupId) {
   for (const m of members) balances[m.id] = 0;
 
   for (const exp of expenses) {
-    const split = exp.split_between || [];
-    if (split.length === 0) continue;
+    const flows = extractExpenseFlows(exp);
+    if (!flows) continue;
 
-    // Credit payer(s)
-    let paidByList = null;
-    if (typeof exp.paid_by === 'string' && exp.paid_by.startsWith('[')) {
-      try {
-        paidByList = JSON.parse(exp.paid_by);
-      } catch (_) {}
-    } else if (Array.isArray(exp.paid_by)) {
-      paidByList = exp.paid_by;
+    for (const [id, paid] of Object.entries(flows.paidMap)) {
+      balances[id] = (balances[id] || 0) + paid;
     }
-
-    if (Array.isArray(paidByList)) {
-      for (const p of paidByList) {
-        if (p && p.memberId) {
-          balances[p.memberId] = (balances[p.memberId] || 0) + (Number(p.amount) || 0);
-        }
-      }
-    } else {
-      balances[exp.paid_by] = (balances[exp.paid_by] || 0) + exp.amount;
-    }
-
-    // Check if custom shares are used
-    let hasCustomShares = false;
-    for (const item of split) {
-      if (typeof item === 'object' && item !== null && typeof item.share === 'number') {
-        hasCustomShares = true;
-        break;
-      }
-    }
-
-    if (hasCustomShares) {
-      for (const item of split) {
-        const memId = typeof item === 'object' ? item.memberId : item;
-        const share = typeof item === 'object' ? item.share : (exp.amount / split.length);
-        balances[memId] = (balances[memId] || 0) - share;
-      }
-    } else {
-      // Equal split
-      const share = exp.amount / split.length;
-      for (const memberId of split) {
-        balances[memberId] = (balances[memberId] || 0) - share;
-      }
+    for (const [id, share] of Object.entries(flows.shareMap)) {
+      balances[id] = (balances[id] || 0) - share;
     }
   }
 
@@ -508,6 +517,69 @@ function computeBalances(groupId) {
   }
 
   return balances;
+}
+
+/**
+ * Splitwise-style direct pairwise debts: nets mutual debts between each pair (A <-> B)
+ * directly from participating expenses without pooling unrelated members together.
+ */
+function computePairwiseDebts(groupId) {
+  const expenses = listExpenses(groupId);
+  // Key is `${a}\0${b}` with a < b; positive means a owes b.
+  const pairNet = {};
+
+  for (const exp of expenses) {
+    const flows = extractExpenseFlows(exp);
+    if (!flows) continue;
+
+    const involved = new Set([...Object.keys(flows.paidMap), ...Object.keys(flows.shareMap)]);
+    const creditors = [];
+    const debtors = [];
+    let totalCred = 0;
+
+    for (const memId of involved) {
+      const net = (flows.paidMap[memId] || 0) - (flows.shareMap[memId] || 0);
+      if (net > 0.0001) {
+        creditors.push({ memberId: memId, amount: net });
+        totalCred += net;
+      } else if (net < -0.0001) {
+        debtors.push({ memberId: memId, amount: -net });
+      }
+    }
+
+    if (totalCred <= 0.0001) continue;
+
+    for (const d of debtors) {
+      for (const c of creditors) {
+        if (d.memberId === c.memberId) continue;
+        const edgeAmt = d.amount * (c.amount / totalCred);
+        if (d.memberId < c.memberId) {
+          const key = `${d.memberId}\0${c.memberId}`;
+          pairNet[key] = (pairNet[key] || 0) + edgeAmt;
+        } else {
+          const key = `${c.memberId}\0${d.memberId}`;
+          pairNet[key] = (pairNet[key] || 0) - edgeAmt;
+        }
+      }
+    }
+  }
+
+  const settlements = [];
+  for (const [key, val] of Object.entries(pairNet)) {
+    const rounded = Math.round(Math.abs(val) * 100) / 100;
+    if (rounded < 0.01) continue;
+    const sepIdx = key.indexOf('\0');
+    const idA = key.slice(0, sepIdx);
+    const idB = key.slice(sepIdx + 1);
+    settlements.push({
+      from: val > 0 ? idA : idB,
+      to: val > 0 ? idB : idA,
+      amount: rounded,
+    });
+  }
+
+  settlements.sort((a, b) => b.amount - a.amount);
+  return settlements;
 }
 
 /**
@@ -1366,6 +1438,7 @@ module.exports = {
   settleDebt,
   listExpenses,
   computeBalances,
+  computePairwiseDebts,
   simplifyDebts,
   importSplitwiseCsv,
   exportSplitwiseCsv,

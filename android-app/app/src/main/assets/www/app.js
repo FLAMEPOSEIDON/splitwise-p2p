@@ -40,6 +40,7 @@ const state = {
   supabaseRealtimeWs: null,
   supabaseRealtimeHeartbeat: null,
   supabaseRealtimeKey: null,
+  simplifyDebts: localStorage.getItem('settlemint_simplify_debts') === 'true',
 };
 
 const CATEGORY_ICONS = {
@@ -273,7 +274,13 @@ const el = {
 
   modalSettleUp: document.getElementById('modal-settle-up'),
   settleSummaryText: document.getElementById('settle-summary-text'),
+  settleOwedHint: document.getElementById('settle-owed-hint'),
+  inputSettleAmount: document.getElementById('input-settle-amount'),
   btnConfirmSettle: document.getElementById('btn-confirm-settle'),
+  btnToggleSimplifyDebts: document.getElementById('btn-toggle-simplify-debts'),
+  settlementsModeTitle: document.getElementById('settlements-mode-title'),
+  settlementsModeSubtitle: document.getElementById('settlements-mode-subtitle'),
+  expExcludedHighlight: document.getElementById('exp-excluded-highlight'),
 
   toast: document.getElementById('toast'),
 };
@@ -1673,7 +1680,13 @@ function renderGroupDetail() {
   }
 
   renderExpensesList(data.expenses || [], data.members || []);
-  renderBalancesAndSettlements(data.balances || {}, data.settlements || [], data.members || [], data.expenses || []);
+  renderBalancesAndSettlements(
+    data.balances || {},
+    data.settlements || [],
+    data.members || [],
+    data.expenses || [],
+    data.simplifiedSettlements || null
+  );
   renderMembersList(data.members || [], data.group.id);
   renderGroupQrCode(data.group);
   loadRecurringExpenses(data.group.id);
@@ -1729,11 +1742,19 @@ function renderExpensesList(expenses, members) {
     });
   }
 
+  const myDeviceId = state.info && state.info.deviceId;
+  const myMember = myDeviceId ? (members || []).find((m) => m.device_id === myDeviceId) : null;
+  const myMemberId = myMember ? myMember.id : null;
+
   const expSig = JSON.stringify([
     state.categoryFilter,
     state.searchQuery,
+    myMemberId,
     Object.values(memberMap),
-    activeExpenses.map((e) => `${e.id}|${e.updated_hlc || e.hlc}|${e.amount}|${e.description}|${e.category}|${e.date}`),
+    activeExpenses.map(
+      (e) =>
+        `${e.id}|${e.updated_hlc || e.hlc}|${e.amount}|${e.description}|${e.category}|${e.date}|${JSON.stringify(e.paid_by)}|${JSON.stringify(e.split_between)}`
+    ),
   ]);
   if (el.expensesListContainer.dataset.renderSig === expSig) {
     return;
@@ -1753,11 +1774,12 @@ function renderExpensesList(expenses, members) {
 
   el.expensesListContainer.innerHTML = activeExpenses
     .map((e) => {
+      const { paidMap, shareMap, splitCount } = parseExpenseFlowsJS(e);
       let payerText = '';
       if (typeof e.paid_by === 'string' && e.paid_by.startsWith('[')) {
         try {
           const payers = JSON.parse(e.paid_by);
-          const parts = payers.map(p => `${memberMap[p.memberId] || 'Someone'} (${formatMoney(p.amount)})`);
+          const parts = payers.map((p) => `${memberMap[p.memberId] || 'Someone'} (${formatMoney(p.amount)})`);
           payerText = parts.join(', ');
         } catch (_) {
           payerText = memberMap[e.paid_by] || 'Someone';
@@ -1766,7 +1788,9 @@ function renderExpensesList(expenses, members) {
         payerText = memberMap[e.paid_by] || 'Someone';
       }
 
-      const isPayment = (e.category || '').toLowerCase() === 'payment' || (e.description || '').toLowerCase().startsWith('payment:');
+      const isPayment =
+        (e.category || '').toLowerCase() === 'payment' ||
+        (e.description || '').toLowerCase().startsWith('payment:');
       const cat = isPayment ? 'Payment' : (e.category || 'General');
       const icon = isPayment ? '🤝' : (CATEGORY_ICONS[cat] || '🧾');
       const formattedDate = formatDate(e.date);
@@ -1774,6 +1798,41 @@ function renderExpensesList(expenses, members) {
       const paidSub = isPayment
         ? `Settled ${formatMoney(e.amount)}`
         : `${escapeHtml(payerText)} paid ${formatMoney(e.amount)}`;
+
+      const involvedIds = new Set([
+        ...Object.keys(paidMap).filter((id) => (paidMap[id] || 0) > 0.001),
+        ...Object.keys(shareMap).filter((id) => (shareMap[id] || 0) > 0.001),
+      ]);
+
+      const excludedNames = isPayment && (e.description || '').startsWith('Payment: ') && splitCount <= 1
+        ? []
+        : members.filter((m) => !involvedIds.has(m.id)).map((m) => memberMap[m.id] || m.name);
+
+      let stakeHtml = '';
+      if (!isPayment && splitCount > 0) {
+        let myTag = '';
+        if (myMemberId) {
+          const myNet = Math.round(((paidMap[myMemberId] || 0) - (shareMap[myMemberId] || 0)) * 100) / 100;
+          if (!involvedIds.has(myMemberId)) {
+            myTag = `<span class="expense-stake-pill neutral">You are not involved</span>`;
+          } else if (myNet > 0.01) {
+            myTag = `<span class="expense-stake-pill lent">You get back ${formatMoney(myNet)}</span>`;
+          } else if (myNet < -0.01) {
+            myTag = `<span class="expense-stake-pill owe">You owe ${formatMoney(Math.abs(myNet))}</span>`;
+          }
+        }
+        const splitMeta = `<span class="expense-stake-pill neutral">Split: ${splitCount} ${splitCount === 1 ? 'person' : 'people'}</span>`;
+        stakeHtml = `<div class="expense-stake-row">${myTag}${splitMeta}</div>`;
+      }
+
+      let excludedBadge = '';
+      if (excludedNames.length > 0) {
+        const label =
+          excludedNames.length === 1
+            ? `${excludedNames[0]} is excluded from this payment`
+            : `${excludedNames.join(', ')} are excluded from this payment`;
+        excludedBadge = `<div class="excluded-highlight-pill">🚫 ${escapeHtml(label)}</div>`;
+      }
 
       return `
       <div class="expense-item">
@@ -1786,6 +1845,8 @@ function renderExpensesList(expenses, members) {
               ${formattedDate ? ` • <span class="expense-date">${formattedDate}</span>` : ''}
               <span class="cat-badge">${icon} ${escapeHtml(cat)}</span>
             </div>
+            ${stakeHtml}
+            ${excludedBadge}
           </div>
         </div>
         <div class="expense-right">
@@ -1802,32 +1863,185 @@ function renderExpensesList(expenses, members) {
     .join('');
 }
 
-function renderBalancesAndSettlements(balances, settlements, members, expenses = []) {
+function parseExpenseFlowsJS(exp) {
+  const paidMap = {};
+  const amount = Number(exp.amount) || 0;
+  if (typeof exp.paid_by === 'string' && exp.paid_by.startsWith('[')) {
+    try {
+      JSON.parse(exp.paid_by).forEach((p) => {
+        if (p && p.memberId) {
+          paidMap[p.memberId] = (paidMap[p.memberId] || 0) + (Number(p.amount) || 0);
+        }
+      });
+    } catch (_) {
+      if (exp.paid_by) paidMap[exp.paid_by] = (paidMap[exp.paid_by] || 0) + amount;
+    }
+  } else if (Array.isArray(exp.paid_by)) {
+    exp.paid_by.forEach((p) => {
+      if (p && p.memberId) {
+        paidMap[p.memberId] = (paidMap[p.memberId] || 0) + (Number(p.amount) || 0);
+      }
+    });
+  } else if (exp.paid_by) {
+    paidMap[exp.paid_by] = (paidMap[exp.paid_by] || 0) + amount;
+  }
+
+  const shareMap = {};
+  const split = exp.split_between || [];
+  let splitCount = 0;
+  const hasCustomShares = split.some((item) => typeof item === 'object' && item !== null && typeof item.share === 'number');
+  if (hasCustomShares) {
+    split.forEach((item) => {
+      const memId = typeof item === 'object' ? item.memberId : item;
+      const share = typeof item === 'object' ? (Number(item.share) || 0) : (amount / (split.length || 1));
+      if (memId && share > 0.001) {
+        shareMap[memId] = (shareMap[memId] || 0) + share;
+        splitCount += 1;
+      }
+    });
+  } else if (split.length > 0) {
+    const share = amount / split.length;
+    split.forEach((memId) => {
+      if (memId) {
+        shareMap[memId] = (shareMap[memId] || 0) + share;
+        splitCount += 1;
+      }
+    });
+  }
+  return { paidMap, shareMap, splitCount };
+}
+
+function buildPairwiseBreakdown(fromId, toId, expenses) {
+  const rows = [];
+  for (const exp of (expenses || [])) {
+    if (exp.deleted) continue;
+    const { paidMap, shareMap } = parseExpenseFlowsJS(exp);
+    const involved = new Set([...Object.keys(paidMap), ...Object.keys(shareMap)]);
+    if (!involved.has(fromId) || !involved.has(toId)) continue;
+
+    let totalCred = 0;
+    const netMap = {};
+    for (const mId of involved) {
+      const net = (paidMap[mId] || 0) - (shareMap[mId] || 0);
+      netMap[mId] = net;
+      if (net > 0.0001) totalCred += net;
+    }
+    if (totalCred <= 0.0001) continue;
+
+    let delta = 0;
+    const nFrom = netMap[fromId] || 0;
+    const nTo = netMap[toId] || 0;
+    if (nFrom < -0.0001 && nTo > 0.0001) {
+      delta = (-nFrom) * (nTo / totalCred);
+    } else if (nTo < -0.0001 && nFrom > 0.0001) {
+      delta = -((-nTo) * (nFrom / totalCred));
+    }
+
+    const rounded = Math.round(delta * 100) / 100;
+    if (Math.abs(rounded) >= 0.01) {
+      rows.push({
+        description: exp.description || 'Expense',
+        delta: rounded,
+      });
+    }
+  }
+  return rows;
+}
+
+function toggleSettlementBreakdown(domId) {
+  const box = document.getElementById(domId);
+  if (!box) return;
+  const hidden = box.style.display === 'none';
+  box.style.display = hidden ? 'block' : 'none';
+}
+window.toggleSettlementBreakdown = toggleSettlementBreakdown;
+
+function renderBalancesAndSettlements(balances, settlements, members, expenses = [], simplifiedSettlements = null) {
   const memberMap = buildDisambiguatedMemberMap(members);
+  const myDeviceId = state.info && state.info.deviceId;
+  const myMember = myDeviceId ? (members || []).find((m) => m.device_id === myDeviceId) : null;
+  const myMemberId = myMember ? myMember.id : null;
+
+  const useSimplified = Boolean(state.simplifyDebts && Array.isArray(simplifiedSettlements));
+  const rawSettlements = useSimplified ? simplifiedSettlements : settlements;
+  const activeSettlements = [...(rawSettlements || [])].sort((a, b) => {
+    if (myMemberId) {
+      const aMe = a.from === myMemberId || a.to === myMemberId ? 1 : 0;
+      const bMe = b.from === myMemberId || b.to === myMemberId ? 1 : 0;
+      if (aMe !== bMe) return bMe - aMe;
+    }
+    return (b.amount || 0) - (a.amount || 0);
+  });
+
+  if (el.btnToggleSimplifyDebts) {
+    el.btnToggleSimplifyDebts.classList.toggle('active', useSimplified);
+    el.btnToggleSimplifyDebts.setAttribute('aria-pressed', useSimplified ? 'true' : 'false');
+    el.btnToggleSimplifyDebts.textContent = useSimplified ? '🔀 Simplify Debts: On' : '🔀 Simplify Debts: Off';
+    el.btnToggleSimplifyDebts.style.display = Array.isArray(simplifiedSettlements) ? 'inline-flex' : 'none';
+  }
+  if (el.settlementsModeTitle) {
+    el.settlementsModeTitle.textContent = useSimplified
+      ? 'Simplified Settlements (Min. Transactions)'
+      : 'Balances & Direct Settlements';
+  }
+  if (el.settlementsModeSubtitle) {
+    el.settlementsModeSubtitle.textContent = useSimplified
+      ? 'Balances pooled across members to minimize transfers'
+      : 'Exact amounts owed directly between members';
+  }
 
   // Settlements
-  if (!settlements || settlements.length === 0) {
+  if (!activeSettlements || activeSettlements.length === 0) {
     el.settlementsListContainer.innerHTML = `
       <div style="background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: var(--radius-sm); padding: 14px; text-align: center; color: var(--primary); font-weight: 600; font-size: 0.9rem;">
         🎉 Everyone is all settled up!
       </div>
     `;
   } else {
-    el.settlementsListContainer.innerHTML = settlements
-      .map((s) => {
+    el.settlementsListContainer.innerHTML = activeSettlements
+      .map((s, idx) => {
         const fromName = memberMap[s.from] || s.from;
         const toName = memberMap[s.to] || s.to;
+        const involvesMe = myMemberId && (s.from === myMemberId || s.to === myMemberId);
+        const breakdownId = `settle-breakdown-${idx}`;
+        const rows = !useSimplified ? buildPairwiseBreakdown(s.from, s.to, expenses) : [];
+        const hasBreakdown = rows.length > 0;
+        const breakdownHtml = hasBreakdown
+          ? `
+          <div id="${breakdownId}" class="settlement-breakdown" style="display: none;">
+            ${rows
+              .map((r) => {
+                const signText =
+                  r.delta > 0
+                    ? `<span class="pos">+${formatMoney(r.delta)} (${escapeHtml(fromName)} owes ${escapeHtml(toName)})</span>`
+                    : `<span class="neg">-${formatMoney(Math.abs(r.delta))} (${escapeHtml(toName)} owes ${escapeHtml(fromName)})</span>`;
+                return `
+                  <div class="settlement-breakdown-row">
+                    <span>${escapeHtml(r.description)}</span>
+                    <span>${signText}</span>
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        `
+          : '';
+
         return `
-        <div class="settlement-card">
-          <div class="settlement-flow">
-            <span>${escapeHtml(fromName)}</span>
-            <span class="settlement-arrow">➔</span>
-            <span>${escapeHtml(toName)}</span>
+        <div class="settlement-card-col${involvesMe ? ' involves-me' : ''}">
+          <div class="settlement-card">
+            <div class="settlement-flow">
+              <span>${escapeHtml(fromName)}</span>
+              <span class="settlement-arrow">➔</span>
+              <span>${escapeHtml(toName)}</span>
+              ${hasBreakdown ? `<button type="button" class="btn-why-pill" onclick="toggleSettlementBreakdown('${breakdownId}')">Details ▾</button>` : ''}
+            </div>
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <span style="font-weight: 700; color: var(--cyan);">${formatMoney(s.amount)}</span>
+              <button class="btn btn-primary btn-sm" onclick="promptSettleUp('${s.from}', '${s.to}', ${s.amount}, '${escapeHtml(fromName)}', '${escapeHtml(toName)}')">Settle ₹</button>
+            </div>
           </div>
-          <div style="display: flex; align-items: center; gap: 10px;">
-            <span style="font-weight: 700; color: var(--cyan);">${formatMoney(s.amount)}</span>
-            <button class="btn btn-primary btn-sm" onclick="promptSettleUp('${s.from}', '${s.to}', ${s.amount}, '${escapeHtml(fromName)}', '${escapeHtml(toName)}')">Settle ₹</button>
-          </div>
+          ${breakdownHtml}
         </div>
       `;
       })
@@ -1860,6 +2074,23 @@ function renderBalancesAndSettlements(balances, settlements, members, expenses =
 
   renderCategoryBreakdown(expenses);
 }
+
+safeOn(el.btnToggleSimplifyDebts, 'click', () => {
+  state.simplifyDebts = !state.simplifyDebts;
+  try {
+    localStorage.setItem('settlemint_simplify_debts', String(state.simplifyDebts));
+  } catch (_) {}
+  const data = state.currentGroupData;
+  if (data) {
+    renderBalancesAndSettlements(
+      data.balances || {},
+      data.settlements || [],
+      data.members || [],
+      data.expenses || [],
+      data.simplifiedSettlements || null
+    );
+  }
+});
 
 function renderCategoryBreakdown(expenses) {
   const container = document.getElementById('category-breakdown-container');
@@ -2132,6 +2363,72 @@ function renderGroupQrCode(group) {
 // 9. Add Expense & Custom Share Splitting
 // -------------------------------------------------------------
 
+function updateModalExcludedHighlight() {
+  if (!el.expExcludedHighlight) return;
+  const members = (state.currentGroupData && state.currentGroupData.members) || [];
+  if (members.length <= 1) {
+    el.expExcludedHighlight.style.display = 'none';
+    el.expExcludedHighlight.textContent = '';
+    return;
+  }
+
+  const involvedIds = new Set();
+  if (state.payerMode === 'MULTI') {
+    members.forEach((m) => {
+      const inp = document.getElementById(`multi-payer-${m.id}`);
+      if ((parseFloat(inp ? inp.value : 0) || 0) > 0.001) involvedIds.add(m.id);
+    });
+  } else if (el.expPaidBy && el.expPaidBy.value) {
+    involvedIds.add(el.expPaidBy.value);
+  }
+
+  if (state.splitMode === 'EQUAL') {
+    document.querySelectorAll('input[name="splitMember"]:checked').forEach((cb) => {
+      involvedIds.add(cb.value);
+    });
+  } else {
+    members.forEach((m) => {
+      const inp = document.getElementById(`custom-share-${m.id}`);
+      if ((parseFloat(inp ? inp.value : 0) || 0) > 0.001) involvedIds.add(m.id);
+    });
+  }
+
+  const excludedNames = members.filter((m) => !involvedIds.has(m.id)).map((m) => m.name);
+  if (excludedNames.length === 0) {
+    el.expExcludedHighlight.style.display = 'none';
+    el.expExcludedHighlight.textContent = '';
+  } else {
+    el.expExcludedHighlight.style.display = 'block';
+    el.expExcludedHighlight.textContent =
+      excludedNames.length === 1
+        ? `⚠️ ${excludedNames[0]} is excluded from this payment`
+        : `⚠️ ${excludedNames.join(', ')} are excluded from this payment`;
+  }
+}
+
+function renderExpenseSplitCheckboxes(members, selectedSet = null) {
+  if (!el.expSplitCheckboxes) return;
+  const myDeviceId = state.info && state.info.deviceId;
+  const myDevName = state.info && state.info.deviceName;
+  el.expSplitCheckboxes.innerHTML = (members || [])
+    .map((m) => {
+      const isMe = myDeviceId && m.device_id === myDeviceId;
+      const displayName = isMe && myDevName ? myDevName : m.name;
+      const checked = !selectedSet || selectedSet.has(m.id) ? 'checked' : '';
+      return `
+    <label class="checkbox-label">
+      <input type="checkbox" name="splitMember" value="${m.id}" ${checked}>
+      <span>${escapeHtml(displayName)}${isMe ? ' (You)' : ''}</span>
+    </label>
+  `;
+    })
+    .join('');
+
+  el.expSplitCheckboxes.querySelectorAll('input[name="splitMember"]').forEach((cb) => {
+    cb.addEventListener('change', updateModalExcludedHighlight);
+  });
+}
+
 function setupAddExpenseModal() {
   state.editingExpenseId = null;
   state.payerMode = 'SINGLE';
@@ -2169,22 +2466,9 @@ function setupAddExpenseModal() {
   if (el.multiPayerInputs) el.multiPayerInputs.innerHTML = '';
   updatePayerModeUI();
 
-  el.expSplitCheckboxes.innerHTML = data.members
-    .map(
-      (m) => {
-        const isMe = myDeviceId && m.device_id === myDeviceId;
-        const displayName = isMe && myDevName ? myDevName : m.name;
-        return `
-    <label class="checkbox-label">
-      <input type="checkbox" name="splitMember" value="${m.id}" checked>
-      <span>${escapeHtml(displayName)}${isMe ? ' (You)' : ''}</span>
-    </label>
-  `;
-      }
-    )
-    .join('');
-
+  renderExpenseSplitCheckboxes(data.members);
   updateSplitModeUI();
+  updateModalExcludedHighlight();
   openModal('modal-add-expense');
 }
 
@@ -2253,6 +2537,13 @@ function openEditExpenseModal(expenseId) {
     }
   }
 
+  const positiveSplitIds = new Set(
+    split
+      .filter((s) => (typeof s === 'object' && s !== null ? (Number(s.share) || 0) > 0.001 : Boolean(s)))
+      .map((s) => (typeof s === 'object' ? s.memberId : s))
+  );
+  renderExpenseSplitCheckboxes(data.members || [], positiveSplitIds.size === 0 ? null : positiveSplitIds);
+
   if (isCustom) {
     state.splitMode = 'CUSTOM';
     updateSplitModeUI();
@@ -2266,12 +2557,9 @@ function openEditExpenseModal(expenseId) {
   } else {
     state.splitMode = 'EQUAL';
     updateSplitModeUI();
-    const splitMemberSet = new Set(split.map((s) => (typeof s === 'object' ? s.memberId : s)));
-    document.querySelectorAll('input[name="splitMember"]').forEach((cb) => {
-      cb.checked = splitMemberSet.size === 0 || splitMemberSet.has(cb.value);
-    });
   }
 
+  updateModalExcludedHighlight();
   openModal('modal-add-expense');
 }
 
@@ -2308,10 +2596,14 @@ function updatePayerModeUI() {
         .join('');
 
       el.multiPayerInputs.querySelectorAll('input').forEach((inp) => {
-        inp.addEventListener('input', updatePayerMath);
+        inp.addEventListener('input', () => {
+          updatePayerMath();
+          updateModalExcludedHighlight();
+        });
       });
     }
     updatePayerMath();
+    updateModalExcludedHighlight();
   }
 }
 
@@ -2419,13 +2711,16 @@ function computeResolvedCustomSplits(totalAmount) {
     } else {
       running = Math.round((running + amt) * 100) / 100;
     }
-    out.push({ memberId: members[i].id, share: amt });
+    if (amt > 0.001) {
+      out.push({ memberId: members[i].id, share: amt });
+    }
   }
   return out;
 }
 
 function updateSplitMath() {
   if (state.splitMode === 'EQUAL') return;
+  updateModalExcludedHighlight();
   const total = parseFloat(el.expAmount.value) || 0;
   const inputs = el.expCustomSplitInputs ? el.expCustomSplitInputs.querySelectorAll('input') : [];
   let allocated = 0;
@@ -2543,6 +2838,7 @@ function updateSplitModeUI() {
   if (state.splitMode === 'EQUAL') {
     el.expSplitCheckboxes.style.display = 'grid';
     el.expCustomSplitContainer.style.display = 'none';
+    updateModalExcludedHighlight();
   } else {
     el.expSplitCheckboxes.style.display = 'none';
     el.expCustomSplitContainer.style.display = 'block';
@@ -2590,12 +2886,16 @@ function updateSplitModeUI() {
 safeOn(el.btnPayerSingle, 'click', () => {
   state.payerMode = 'SINGLE';
   updatePayerModeUI();
+  updateModalExcludedHighlight();
 });
 
 safeOn(el.btnPayerMulti, 'click', () => {
   state.payerMode = 'MULTI';
   updatePayerModeUI();
+  updateModalExcludedHighlight();
 });
+
+safeOn(el.expPaidBy, 'change', updateModalExcludedHighlight);
 
 safeOn(el.btnAutoFillPayerRemaining, 'click', autoFillPayerRemaining);
 safeOn(el.btnResetEqualPayers, 'click', resetEqualPayers);
@@ -2733,12 +3033,14 @@ safeOn(el.formAddExpense, 'submit', async (e) => {
   } else {
     const members = (state.currentGroupData && state.currentGroupData.members) || [];
     let allocatedTotal = 0;
-    splitBetween = members.map((m) => {
-      const inp = document.getElementById(`custom-share-${m.id}`);
-      const shareVal = parseFloat(inp ? inp.value : 0) || 0;
-      allocatedTotal += shareVal;
-      return { memberId: m.id, share: shareVal };
-    });
+    splitBetween = members
+      .map((m) => {
+        const inp = document.getElementById(`custom-share-${m.id}`);
+        const shareVal = parseFloat(inp ? inp.value : 0) || 0;
+        allocatedTotal += shareVal;
+        return { memberId: m.id, share: shareVal };
+      })
+      .filter((x) => x.share > 0.001);
 
     allocatedTotal = Math.round(allocatedTotal * 100) / 100;
     const diff = Math.round((amount - allocatedTotal) * 100) / 100;
@@ -2748,13 +3050,19 @@ safeOn(el.formAddExpense, 'submit', async (e) => {
       );
       if (autoAdjust) {
         autoSplitRemaining();
-        splitBetween = members.map((m) => {
-          const inp = document.getElementById(`custom-share-${m.id}`);
-          return { memberId: m.id, share: parseFloat(inp ? inp.value : 0) || 0 };
-        });
+        splitBetween = members
+          .map((m) => {
+            const inp = document.getElementById(`custom-share-${m.id}`);
+            return { memberId: m.id, share: parseFloat(inp ? inp.value : 0) || 0 };
+          })
+          .filter((x) => x.share > 0.001);
       } else {
         return;
       }
+    }
+    if (splitBetween.length === 0) {
+      alert('Please assign a share greater than ₹0 to at least one person.');
+      return;
     }
   }
 
@@ -2806,18 +3114,60 @@ safeOn(el.formAddExpense, 'submit', async (e) => {
   }
 });
 
-// Settle Up Handler (Direct Ledger Settlement — No Broken External Redirects)
-function promptSettleUp(payerId, receiverId, amount, payerName, receiverName) {
-  state.pendingSettlement = { payerId, receiverId, amount };
+function updateSettleModalPreview() {
+  if (!state.pendingSettlement) return;
+  const { maxAmount, payerName, receiverName } = state.pendingSettlement;
+  const typed = el.inputSettleAmount ? parseFloat(el.inputSettleAmount.value) : maxAmount;
+  const displayAmt = !isNaN(typed) && typed > 0 ? typed : 0;
+
   if (el.settleSummaryText) {
-    el.settleSummaryText.textContent = `${payerName} pays ${formatMoney(amount)} to ${receiverName}`;
+    el.settleSummaryText.textContent = `${payerName} pays ${formatMoney(displayAmt)} to ${receiverName}`;
   }
+  if (el.settleOwedHint) {
+    const remaining = Math.round((maxAmount - displayAmt) * 100) / 100;
+    if (remaining > 0.01) {
+      el.settleOwedHint.textContent = `Total owed: ${formatMoney(maxAmount)} • Remaining after payment: ${formatMoney(remaining)}`;
+    } else if (remaining < -0.01) {
+      el.settleOwedHint.textContent = `Total owed: ${formatMoney(maxAmount)} • Exceeds owed balance by ${formatMoney(Math.abs(remaining))}`;
+    } else {
+      el.settleOwedHint.textContent = `Total owed: ${formatMoney(maxAmount)} • Settling in full`;
+    }
+  }
+}
+
+safeOn(el.inputSettleAmount, 'input', updateSettleModalPreview);
+
+// Settle Up Handler (Supports Partial & Full Direct Ledger Settlements)
+function promptSettleUp(payerId, receiverId, amount, payerName, receiverName) {
+  const roundedOwed = Math.round((Number(amount) || 0) * 100) / 100;
+  state.pendingSettlement = { payerId, receiverId, amount: roundedOwed, maxAmount: roundedOwed, payerName, receiverName };
+  if (el.inputSettleAmount) {
+    el.inputSettleAmount.value = roundedOwed.toFixed(2);
+  }
+  updateSettleModalPreview();
   openModal('modal-settle-up');
 }
 
 safeOn(el.btnConfirmSettle, 'click', async () => {
   if (!state.pendingSettlement) return;
-  const { payerId, receiverId, amount } = state.pendingSettlement;
+  const { payerId, receiverId, maxAmount } = state.pendingSettlement;
+  const rawAmt = el.inputSettleAmount ? parseFloat(el.inputSettleAmount.value) : state.pendingSettlement.amount;
+  if (isNaN(rawAmt) || rawAmt <= 0) {
+    showToast('Please enter a valid payment amount greater than ₹0');
+    return;
+  }
+  const payAmount = Math.round(rawAmt * 100) / 100;
+  if (payAmount <= 0) {
+    showToast('Please enter a payment amount greater than ₹0.00');
+    return;
+  }
+  if (maxAmount > 0 && payAmount - maxAmount > 0.01) {
+    const ok = confirm(
+      `${formatMoney(payAmount)} exceeds the current owed balance (${formatMoney(maxAmount)}).\n\nRecord this overpayment anyway?`
+    );
+    if (!ok) return;
+  }
+
   closeModal('modal-settle-up');
 
   const res = await fetchApi(`/api/groups/${state.activeGroupId}/settle`, {
@@ -2825,13 +3175,13 @@ safeOn(el.btnConfirmSettle, 'click', async () => {
     body: JSON.stringify({
       payerMemberId: payerId,
       receiverMemberId: receiverId,
-      amount,
+      amount: payAmount,
     }),
   });
 
   if (res) {
     triggerHaptic();
-    showToast('Settlement recorded in ledger');
+    showToast(`Recorded ${formatMoney(payAmount)} payment in ledger`);
     await loadGroupDetail(state.activeGroupId, false);
     refreshData();
     if (state.activeView === 'view-activity') {
