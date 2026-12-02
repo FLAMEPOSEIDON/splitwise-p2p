@@ -5,16 +5,34 @@ import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.*;
-import java.net.*;
-import java.util.*;
-import java.util.concurrent.*;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Queue;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class P2pSyncService {
+    private static final String TAG = "P2pSyncService";
     public static final String SERVICE_TYPE = "_splitwisep2p._tcp";
     public static final int SYNC_PORT = 47811;
     public static final int UDP_BEACON_PORT = 47812;
@@ -27,9 +45,10 @@ public class P2pSyncService {
 
     private final Context context;
     private final String deviceId;
-    private String deviceName;
+    private volatile String deviceName;
     private final HlcClock hlcClock;
     private final DatabaseHelper db;
+    private final DeviceIdentity identity;
     private final OnSyncListener listener;
     private final Handler mainHandler;
 
@@ -43,10 +62,10 @@ public class P2pSyncService {
     private final Set<String> connectedPeers = Collections.synchronizedSet(new HashSet<>());
     private final Set<String> activePeerHosts = Collections.synchronizedSet(new HashSet<>());
     private final Map<String, PeerInfo> discoveredPeers = new ConcurrentHashMap<>();
-    private final Set<PrintWriter> activeWriters = Collections.synchronizedSet(new HashSet<>());
-    private final Map<PrintWriter, String> writerToDeviceId = new ConcurrentHashMap<>();
+    private final Set<P2pSessionCrypto.EncryptedChannel> activeChannels = Collections.synchronizedSet(new HashSet<>());
+    private final Map<P2pSessionCrypto.EncryptedChannel, Set<String>> channelToSharedGroups = new ConcurrentHashMap<>();
     private final Queue<NsdServiceInfo> resolveQueue = new ConcurrentLinkedQueue<>();
-    private final java.util.concurrent.atomic.AtomicBoolean isResolving = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final AtomicBoolean isResolving = new AtomicBoolean(false);
 
     private volatile boolean running = false;
 
@@ -65,11 +84,12 @@ public class P2pSyncService {
     }
 
     public P2pSyncService(Context context, String deviceId, String deviceName, HlcClock clock, DatabaseHelper db, OnSyncListener listener) {
-        this.context = context;
+        this.context = context.getApplicationContext();
         this.deviceId = deviceId;
         this.deviceName = deviceName;
         this.hlcClock = clock;
         this.db = db;
+        this.identity = DeviceIdentity.getInstance(this.context);
         this.listener = listener;
         this.mainHandler = new Handler(Looper.getMainLooper());
     }
@@ -107,8 +127,14 @@ public class P2pSyncService {
         });
     }
 
+    private String sanitizeBeaconField(String s, String fallback) {
+        if (s == null) return fallback;
+        String clean = s.replaceAll("[:\\r\\n\\t]", " ").trim();
+        return clean.isEmpty() ? fallback : clean;
+    }
+
     private void startUdpBeacon() {
-        // 1. Broadcast presence every 3s on local subnet for sub-second discovery
+        // 1. Broadcast presence every 3s on local subnet for discovery
         threadPool.execute(() -> {
             DatagramSocket sender = null;
             try {
@@ -116,9 +142,11 @@ public class P2pSyncService {
                 sender.setBroadcast(true);
                 while (running) {
                     try {
-                        String payload = "SW_BEACON:" + deviceId + ":" + deviceName + ":" + SYNC_PORT;
-                        byte[] data = payload.getBytes(java.nio.charset.StandardCharsets.UTF_8);
-                        DatagramPacket packet = new DatagramPacket(data, data.length, 
+                        String safeName = sanitizeBeaconField(deviceName, "Peer");
+                        String safeId = sanitizeBeaconField(deviceId, "");
+                        String payload = "SW_BEACON:" + safeId + ":" + safeName + ":" + SYNC_PORT;
+                        byte[] data = payload.getBytes(StandardCharsets.UTF_8);
+                        DatagramPacket packet = new DatagramPacket(data, data.length,
                                 InetAddress.getByName("255.255.255.255"), UDP_BEACON_PORT);
                         sender.send(packet);
                     } catch (Exception ignored) {}
@@ -142,19 +170,22 @@ public class P2pSyncService {
                     try {
                         DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
                         udpSocket.receive(packet);
-                        String str = new String(packet.getData(), 0, packet.getLength(), java.nio.charset.StandardCharsets.UTF_8);
+                        String str = new String(packet.getData(), 0, packet.getLength(), StandardCharsets.UTF_8);
                         if (str.startsWith("SW_BEACON:")) {
                             String[] parts = str.split(":", 4);
                             if (parts.length >= 4) {
-                                String remoteDevId = parts[1];
-                                String remoteDevName = parts[2];
-                                int remotePort = Integer.parseInt(parts[3]);
-                                String remoteHost = packet.getAddress().getHostAddress();
+                                String remoteDevId = parts[1].trim();
+                                String remoteDevName = parts[2].trim();
+                                int remotePort = Integer.parseInt(parts[3].trim());
+                                String remoteHost = packet.getAddress() != null ? packet.getAddress().getHostAddress() : null;
 
-                                if (remoteDevId != null && !remoteDevId.equals(deviceId)) {
-                                    if (!discoveredPeers.containsKey(remoteDevName)) {
-                                        discoveredPeers.put(remoteDevName, new PeerInfo(remoteDevName, remoteHost, remotePort, remoteDevId));
-                                        mainHandler.post(() -> listener.onPeerFound(remoteDevName, remoteHost, remotePort));
+                                if (remoteHost != null && remotePort > 0 && remotePort <= 65535
+                                        && !remoteDevId.isEmpty() && !remoteDevId.equals(deviceId)) {
+                                    String key = "dev:" + remoteDevId;
+                                    if (!discoveredPeers.containsKey(key)) {
+                                        String safeName = remoteDevName.isEmpty() ? "Nearby Peer" : remoteDevName;
+                                        discoveredPeers.put(key, new PeerInfo(safeName, remoteHost, remotePort, remoteDevId));
+                                        mainHandler.post(() -> listener.onPeerFound(safeName, remoteHost, remotePort));
                                     }
                                     connectToPeer(remoteHost, remotePort);
                                 }
@@ -175,7 +206,7 @@ public class P2pSyncService {
         return new ArrayList<>(discoveredPeers.values());
     }
 
-    // --- 1. TCP Server for Mesh Sync ---
+    // --- 1. Encrypted TCP Server for Mesh Sync ---
 
     private void startServer() {
         threadPool.execute(() -> {
@@ -187,7 +218,6 @@ public class P2pSyncService {
                 }
             } catch (Exception e) {
                 if (running) {
-                    // Port might be in use, retry after delay
                     try { Thread.sleep(3000); } catch (Exception ignored) {}
                     if (running) startServer();
                 }
@@ -196,14 +226,15 @@ public class P2pSyncService {
     }
 
     public void connectToPeer(String host, int port) {
-        String key = host + ":" + port;
+        if (host == null || host.trim().isEmpty() || port <= 0 || port > 65535) return;
+        String key = host.trim() + ":" + port;
         if (!activePeerHosts.add(key)) {
             return;
         }
         threadPool.execute(() -> {
             try {
                 Socket socket = new Socket();
-                socket.connect(new InetSocketAddress(host, port), 5000);
+                socket.connect(new InetSocketAddress(host.trim(), port), 5000);
                 handleConnection(socket, true, key);
             } catch (Exception e) {
                 activePeerHosts.remove(key);
@@ -211,33 +242,43 @@ public class P2pSyncService {
         });
     }
 
+    private List<String> getAuthorizedGroupsForChannel(P2pSessionCrypto.EncryptedChannel channel) {
+        List<String> authorized = new ArrayList<>();
+        try {
+            Set<String> negotiated = channelToSharedGroups.get(channel);
+            JSONArray myGroups = db.listGroups(deviceId);
+            for (int i = 0; i < myGroups.length(); i++) {
+                String gid = myGroups.getJSONObject(i).getString("id");
+                boolean isNeg = (negotiated != null && negotiated.contains(gid));
+                boolean isMem = db.getGroupMemberDeviceIds(gid).contains(channel.remoteDeviceId);
+                if (isNeg || isMem) {
+                    authorized.add(gid);
+                }
+            }
+        } catch (Exception ignored) {}
+        return authorized;
+    }
+
     public void broadcastSync() {
         threadPool.execute(() -> {
-            synchronized (activeWriters) {
-                for (PrintWriter w : activeWriters) {
-                    try {
-                        sendAllSyncData(w);
-                        sendHello(w);
-                    } catch (Exception ignored) {}
-                }
+            List<P2pSessionCrypto.EncryptedChannel> snapshot;
+            synchronized (activeChannels) {
+                snapshot = new ArrayList<>(activeChannels);
+            }
+            for (P2pSessionCrypto.EncryptedChannel ch : snapshot) {
+                try {
+                    sendHello(ch);
+                    List<String> sharedGids = getAuthorizedGroupsForChannel(ch);
+                    if (!sharedGids.isEmpty()) {
+                        sendSyncDataForGroups(ch, sharedGids);
+                    }
+                    syncDirectChatWithPeer(ch);
+                } catch (Exception ignored) {}
             }
             for (PeerInfo p : discoveredPeers.values()) {
                 connectToPeer(p.host, p.port);
             }
         });
-    }
-
-    private void sendAllSyncData(PrintWriter writer) {
-        try {
-            JSONArray myGroups = db.listGroups(deviceId);
-            List<String> gids = new ArrayList<>();
-            for (int i = 0; i < myGroups.length(); i++) {
-                gids.add(myGroups.getJSONObject(i).getString("id"));
-            }
-            if (!gids.isEmpty()) {
-                sendSyncDataForGroups(writer, gids);
-            }
-        } catch (Exception ignored) {}
     }
 
     public void broadcastChatMessage(String groupId, JSONObject msg) {
@@ -249,39 +290,53 @@ public class P2pSyncService {
                 payload.put("deviceId", deviceId);
                 payload.put("groupId", groupId);
                 payload.put("message", msg);
-                String line = payload.toString();
 
                 boolean isDm = groupId.startsWith("dm_");
                 Set<String> groupMemberDevIds = isDm ? null : db.getGroupMemberDeviceIds(groupId);
 
-                synchronized (activeWriters) {
-                    for (PrintWriter w : activeWriters) {
-                        try {
-                            String remoteDevId = writerToDeviceId.get(w);
-                            if (remoteDevId == null || remoteDevId.isEmpty() || remoteDevId.equals(deviceId)) continue;
-                            if (isDm) {
-                                if (!DatabaseHelper.getDirectChatId(deviceId, remoteDevId).equals(groupId)) continue;
-                            } else {
-                                if (groupMemberDevIds == null || !groupMemberDevIds.contains(remoteDevId)) continue;
-                            }
-                            w.println(line);
-                        } catch (Exception ignored) {}
-                    }
+                List<P2pSessionCrypto.EncryptedChannel> snapshot;
+                synchronized (activeChannels) {
+                    snapshot = new ArrayList<>(activeChannels);
+                }
+                for (P2pSessionCrypto.EncryptedChannel ch : snapshot) {
+                    try {
+                        String remoteDevId = ch.remoteDeviceId;
+                        if (remoteDevId == null || remoteDevId.isEmpty() || remoteDevId.equals(deviceId)) continue;
+                        if (isDm) {
+                            if (!DatabaseHelper.getDirectChatId(deviceId, remoteDevId).equals(groupId)) continue;
+                        } else {
+                            Set<String> negotiated = channelToSharedGroups.get(ch);
+                            boolean inShared = negotiated != null && negotiated.contains(groupId);
+                            boolean inMembers = groupMemberDevIds != null && groupMemberDevIds.contains(remoteDevId);
+                            if (!inShared && !inMembers) continue;
+                        }
+                        ch.sendJson(payload);
+                    } catch (Exception ignored) {}
                 }
             } catch (Exception ignored) {}
         });
     }
 
     public void broadcastGroupRename(JSONObject packet) {
+        if (packet == null) return;
+        final String groupId = packet.optString("groupId", "");
+        if (groupId.isEmpty()) return;
         threadPool.execute(() -> {
             try {
-                String line = packet.toString();
-                synchronized (activeWriters) {
-                    for (PrintWriter w : activeWriters) {
-                        try {
-                            w.println(line);
-                        } catch (Exception ignored) {}
-                    }
+                Set<String> groupMemberDevIds = db.getGroupMemberDeviceIds(groupId);
+                List<P2pSessionCrypto.EncryptedChannel> snapshot;
+                synchronized (activeChannels) {
+                    snapshot = new ArrayList<>(activeChannels);
+                }
+                for (P2pSessionCrypto.EncryptedChannel ch : snapshot) {
+                    try {
+                        Set<String> negotiated = channelToSharedGroups.get(ch);
+                        boolean inShared = negotiated != null && negotiated.contains(groupId);
+                        boolean inMembers = groupMemberDevIds.contains(ch.remoteDeviceId);
+                        if (inShared || inMembers) {
+                            ch.sendJson(packet);
+                        }
+                    } catch (Exception ignored) {}
                 }
             } catch (Exception ignored) {}
         });
@@ -298,52 +353,58 @@ public class P2pSyncService {
     }
 
     private void handleConnection(Socket socket, boolean isInitiator, String hostKey) {
-        PrintWriter writer = null;
+        P2pSessionCrypto.EncryptedChannel channel = null;
         try {
-            BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream()));
-            writer = new PrintWriter(socket.getOutputStream(), true);
-            activeWriters.add(writer);
+            // Mandatory mutually authenticated, forward-secret ECDH + ECDSA handshake
+            channel = P2pSessionCrypto.performHandshake(socket, isInitiator, deviceId, identity, db);
+            activeChannels.add(channel);
+            connectedPeers.add(channel.remoteDeviceId);
 
-            // Send initial HELLO
-            sendHello(writer);
+            sendHello(channel);
 
-            String line;
-            while (running && (line = reader.readLine()) != null) {
+            JSONObject msg;
+            while (running && (msg = channel.readJson()) != null) {
                 try {
-                    JSONObject msg = new JSONObject(line);
-                    String type = msg.getString("type");
-
+                    String type = msg.optString("type", "");
                     if ("HELLO".equals(type)) {
-                        handleHello(writer, msg, isInitiator);
+                        handleHello(channel, msg);
                     } else if ("SYNC_REQUEST".equals(type)) {
-                        handleSyncRequest(writer, msg);
+                        handleSyncRequest(channel, msg);
                     } else if ("SYNC_DATA".equals(type)) {
-                        handleSyncData(msg);
+                        handleSyncData(channel, msg);
                     } else if ("GROUP_INVITE".equals(type)) {
-                        handleGroupInvite(msg);
+                        handleGroupInvite(channel, msg);
                     } else if ("INSTANT_CHAT".equals(type)) {
-                        handleInstantChat(msg);
+                        handleInstantChat(channel, msg);
                     } else if ("GROUP_RENAME".equals(type)) {
-                        handleGroupRename(msg);
+                        handleGroupRename(channel, msg);
                     }
                 } catch (Exception ignored) {}
             }
+        } catch (SecurityException se) {
+            Log.w(TAG, "Rejected unauthenticated/spoofed LAN peer: " + se.getMessage());
         } catch (Exception ignored) {
         } finally {
             if (hostKey != null) activePeerHosts.remove(hostKey);
-            if (writer != null) {
-                activeWriters.remove(writer);
-                writerToDeviceId.remove(writer);
+            if (channel != null) {
+                activeChannels.remove(channel);
+                channelToSharedGroups.remove(channel);
             }
             try { socket.close(); } catch (Exception ignored) {}
         }
     }
 
-    private void handleGroupRename(JSONObject msg) {
+    private void handleGroupRename(P2pSessionCrypto.EncryptedChannel channel, JSONObject msg) {
         try {
-            String remoteDeviceId = msg.optString("deviceId", "");
+            String remoteDeviceId = channel.remoteDeviceId;
             if (remoteDeviceId.equals(deviceId)) return;
             String gid = msg.getString("groupId");
+            if (!db.isDeviceMemberOfGroup(gid, deviceId)) return;
+            Set<String> negotiated = channelToSharedGroups.get(channel);
+            if (!db.isDeviceMemberOfGroup(gid, remoteDeviceId)
+                    && (negotiated == null || !negotiated.contains(gid))) {
+                return;
+            }
             String newName = msg.getString("name");
             String updatedHlc = msg.optString("updated_hlc", "");
             db.upsertGroupInfo(gid, newName, "", "", updatedHlc);
@@ -351,12 +412,21 @@ public class P2pSyncService {
         } catch (Exception ignored) {}
     }
 
-    private void handleInstantChat(JSONObject msg) {
+    private void handleInstantChat(P2pSessionCrypto.EncryptedChannel channel, JSONObject msg) {
         try {
-            String remoteDeviceId = msg.optString("deviceId", "");
+            String remoteDeviceId = channel.remoteDeviceId;
             if (remoteDeviceId.equals(deviceId)) return;
             String gid = msg.getString("groupId");
             if (!db.isDeviceAuthorizedForConversation(gid, deviceId)) return;
+            if (gid.startsWith("dm_")) {
+                if (!DatabaseHelper.isDirectConversationParticipant(gid, remoteDeviceId)) return;
+            } else {
+                Set<String> negotiated = channelToSharedGroups.get(channel);
+                if (!db.isDeviceMemberOfGroup(gid, remoteDeviceId)
+                        && (negotiated == null || !negotiated.contains(gid))) {
+                    return;
+                }
+            }
             JSONObject chatMsg = msg.getJSONObject("message");
             JSONArray arr = new JSONArray();
             arr.put(chatMsg);
@@ -367,23 +437,31 @@ public class P2pSyncService {
         } catch (Exception ignored) {}
     }
 
-    private void sendHello(PrintWriter writer) {
+    private void sendHello(P2pSessionCrypto.EncryptedChannel channel) {
         try {
             JSONArray groups = db.listGroups(deviceId);
             JSONArray groupIds = new JSONArray();
             JSONObject groupMeta = new JSONObject();
+            Set<String> sharedSet = channelToSharedGroups.get(channel);
+
             for (int i = 0; i < groups.length(); i++) {
                 JSONObject g = groups.getJSONObject(i);
                 String gid = g.getString("id");
                 groupIds.put(gid);
-                String gName = g.optString("name", "");
-                if (!gName.isEmpty() && !gName.equalsIgnoreCase("(syncing...)")) {
-                    JSONObject meta = new JSONObject();
-                    meta.put("name", gName);
-                    meta.put("created_by", g.optString("created_by", ""));
-                    meta.put("created_at", g.optString("created_at", ""));
-                    meta.put("updated_hlc", g.optString("updated_hlc", ""));
-                    groupMeta.put(gid, meta);
+
+                // Only include group metadata for groups this authenticated peer also belongs to
+                boolean peerKnownMember = db.getGroupMemberDeviceIds(gid).contains(channel.remoteDeviceId)
+                        || (sharedSet != null && sharedSet.contains(gid));
+                if (peerKnownMember) {
+                    String gName = g.optString("name", "");
+                    if (!gName.isEmpty() && !gName.equalsIgnoreCase("(syncing...)")) {
+                        JSONObject meta = new JSONObject();
+                        meta.put("name", gName);
+                        meta.put("created_by", g.optString("created_by", ""));
+                        meta.put("created_at", g.optString("created_at", ""));
+                        meta.put("updated_hlc", g.optString("updated_hlc", ""));
+                        groupMeta.put(gid, meta);
+                    }
                 }
             }
 
@@ -393,17 +471,14 @@ public class P2pSyncService {
             hello.put("deviceName", deviceName);
             hello.put("groups", groupIds);
             hello.put("groupMeta", groupMeta);
-            writer.println(hello.toString());
+            channel.sendJson(hello);
         } catch (Exception ignored) {}
     }
 
-    private void handleHello(PrintWriter writer, JSONObject msg, boolean isInitiator) {
+    private void handleHello(P2pSessionCrypto.EncryptedChannel channel, JSONObject msg) {
         try {
-            String remoteDeviceId = msg.getString("deviceId");
+            String remoteDeviceId = channel.remoteDeviceId;
             if (remoteDeviceId.equals(deviceId)) return;
-
-            connectedPeers.add(remoteDeviceId);
-            writerToDeviceId.put(writer, remoteDeviceId);
 
             String remoteName = msg.optString("deviceName", null);
             if (remoteName != null && !remoteName.trim().isEmpty()) {
@@ -447,35 +522,23 @@ public class P2pSyncService {
             }
 
             List<String> shared = new ArrayList<>();
+            Set<String> sharedSet = ConcurrentHashMap.newKeySet();
             for (int i = 0; i < remoteGroups.length(); i++) {
                 String gid = remoteGroups.getString(i);
-                if (myGroupSet.contains(gid)) shared.add(gid);
+                if (myGroupSet.contains(gid)) {
+                    shared.add(gid);
+                    sharedSet.add(gid);
+                }
             }
+            channelToSharedGroups.put(channel, sharedSet);
 
-            if (!isInitiator) {
-                sendHello(writer);
-            }
-
-            // Sync direct 1-on-1 messages with this peer regardless of group membership
-            try {
-                String dmChatId = DatabaseHelper.getDirectChatId(deviceId, remoteDeviceId);
-                JSONObject dmPayload = new JSONObject();
-                dmPayload.put("type", "SYNC_DATA");
-                dmPayload.put("deviceId", deviceId);
-                JSONObject groupsObj = new JSONObject();
-                JSONObject dmData = new JSONObject();
-                dmData.put("messages", db.listMessages(dmChatId));
-                groupsObj.put(dmChatId, dmData);
-                dmPayload.put("groups", groupsObj);
-                writer.println(dmPayload.toString());
-            } catch (Exception ignored) {}
+            // Sync direct 1-on-1 messages strictly for this authenticated peer
+            syncDirectChatWithPeer(channel);
 
             if (shared.isEmpty()) return;
 
-            // Push our data for shared groups immediately
-            sendSyncDataForGroups(writer, shared);
+            sendSyncDataForGroups(channel, shared);
 
-            // Request remote's changes
             JSONObject req = new JSONObject();
             req.put("type", "SYNC_REQUEST");
             req.put("deviceId", deviceId);
@@ -488,12 +551,28 @@ public class P2pSyncService {
             }
             req.put("groups", reqGroups);
             req.put("checkpoints", checkpoints);
-
-            writer.println(req.toString());
+            channel.sendJson(req);
         } catch (Exception ignored) {}
     }
 
-    private void sendSyncDataForGroups(PrintWriter writer, List<String> groupIds) {
+    private void syncDirectChatWithPeer(P2pSessionCrypto.EncryptedChannel channel) {
+        try {
+            String dmChatId = DatabaseHelper.getDirectChatId(deviceId, channel.remoteDeviceId);
+            JSONArray dmMsgs = db.listMessages(dmChatId);
+            if (dmMsgs.length() == 0) return;
+            JSONObject dmPayload = new JSONObject();
+            dmPayload.put("type", "SYNC_DATA");
+            dmPayload.put("deviceId", deviceId);
+            JSONObject groupsObj = new JSONObject();
+            JSONObject dmData = new JSONObject();
+            dmData.put("messages", dmMsgs);
+            groupsObj.put(dmChatId, dmData);
+            dmPayload.put("groups", groupsObj);
+            channel.sendJson(dmPayload);
+        } catch (Exception ignored) {}
+    }
+
+    private void sendSyncDataForGroups(P2pSessionCrypto.EncryptedChannel channel, List<String> groupIds) {
         try {
             JSONObject payload = new JSONObject();
             payload.put("type", "SYNC_DATA");
@@ -509,14 +588,16 @@ public class P2pSyncService {
                 groupsObj.put(gid, gData);
             }
             payload.put("groups", groupsObj);
-            writer.println(payload.toString());
+            channel.sendJson(payload);
         } catch (Exception ignored) {}
     }
 
-    private void handleSyncRequest(PrintWriter writer, JSONObject msg) {
+    private void handleSyncRequest(P2pSessionCrypto.EncryptedChannel channel, JSONObject msg) {
         try {
+            String remoteDeviceId = channel.remoteDeviceId;
             JSONArray reqGroups = msg.getJSONArray("groups");
             JSONObject checkpoints = msg.getJSONObject("checkpoints");
+            Set<String> sharedSet = channelToSharedGroups.get(channel);
 
             JSONObject payload = new JSONObject();
             payload.put("type", "SYNC_DATA");
@@ -525,6 +606,22 @@ public class P2pSyncService {
 
             for (int i = 0; i < reqGroups.length(); i++) {
                 String gid = reqGroups.getString(i);
+                if (gid.startsWith("dm_")) {
+                    if (!DatabaseHelper.isDirectConversationParticipant(gid, remoteDeviceId)
+                            || !DatabaseHelper.isDirectConversationParticipant(gid, deviceId)) {
+                        continue;
+                    }
+                    JSONObject gData = new JSONObject();
+                    gData.put("messages", db.listMessages(gid));
+                    groupsObj.put(gid, gData);
+                    continue;
+                }
+
+                if (!db.isDeviceMemberOfGroup(gid, deviceId)) continue;
+                boolean peerAuthorized = (sharedSet != null && sharedSet.contains(gid))
+                        || db.isDeviceMemberOfGroup(gid, remoteDeviceId);
+                if (!peerAuthorized) continue;
+
                 String since = checkpoints.optString(gid, "000000000000000-0000-0000");
 
                 JSONObject gData = new JSONObject();
@@ -543,14 +640,16 @@ public class P2pSyncService {
                 gData.put("messages", db.listMessages(gid));
                 groupsObj.put(gid, gData);
             }
-            payload.put("groups", groupsObj);
-            writer.println(payload.toString());
+            if (groupsObj.length() > 0) {
+                payload.put("groups", groupsObj);
+                channel.sendJson(payload);
+            }
         } catch (Exception ignored) {}
     }
 
-    private void handleSyncData(JSONObject msg) {
+    private void handleSyncData(P2pSessionCrypto.EncryptedChannel channel, JSONObject msg) {
         try {
-            String remoteDeviceId = msg.getString("deviceId");
+            String remoteDeviceId = channel.remoteDeviceId;
             JSONObject groupsObj = msg.getJSONObject("groups");
             int totalMerged = 0;
 
@@ -559,7 +658,10 @@ public class P2pSyncService {
                 String gid = keys.next();
                 try {
                     if (gid.startsWith("dm_")) {
-                        if (!DatabaseHelper.isDirectConversationParticipant(gid, deviceId)) continue;
+                        if (!DatabaseHelper.isDirectConversationParticipant(gid, deviceId)
+                                || !DatabaseHelper.isDirectConversationParticipant(gid, remoteDeviceId)) {
+                            continue;
+                        }
                         JSONObject gData = groupsObj.getJSONObject(gid);
                         JSONArray messages = gData.optJSONArray("messages");
                         if (messages != null && messages.length() > 0) {
@@ -604,7 +706,7 @@ public class P2pSyncService {
         } catch (Exception ignored) {}
     }
 
-    private void handleGroupInvite(JSONObject msg) {
+    private void handleGroupInvite(P2pSessionCrypto.EncryptedChannel channel, JSONObject msg) {
         try {
             String targetDeviceId = msg.optString("targetDeviceId", "");
             if (!targetDeviceId.isEmpty() && !targetDeviceId.equals(deviceId)) {
@@ -613,7 +715,7 @@ public class P2pSyncService {
             String gid = msg.getString("groupId");
             String gName = msg.getString("groupName");
             String invName = msg.getString("inviterName");
-            String invDevId = msg.getString("inviterDeviceId");
+            String invDevId = channel.remoteDeviceId;
             db.addPendingInvite(gid, gName, invName, invDevId);
             mainHandler.post(() -> listener.onDataMerged(1));
         } catch (Exception ignored) {}
@@ -629,13 +731,18 @@ public class P2pSyncService {
                 inv.put("inviterName", deviceName);
                 inv.put("inviterDeviceId", deviceId);
                 inv.put("targetDeviceId", targetDeviceId != null ? targetDeviceId : "");
-                String jsonStr = inv.toString();
-                synchronized (activeWriters) {
-                    for (PrintWriter w : activeWriters) {
-                        try {
-                            w.println(jsonStr);
-                        } catch (Exception ignored) {}
-                    }
+                List<P2pSessionCrypto.EncryptedChannel> snapshot;
+                synchronized (activeChannels) {
+                    snapshot = new ArrayList<>(activeChannels);
+                }
+                for (P2pSessionCrypto.EncryptedChannel ch : snapshot) {
+                    try {
+                        if (targetDeviceId != null && !targetDeviceId.trim().isEmpty()
+                                && !ch.remoteDeviceId.equals(targetDeviceId.trim())) {
+                            continue;
+                        }
+                        ch.sendJson(inv);
+                    } catch (Exception ignored) {}
                 }
             } catch (Exception ignored) {}
         });
@@ -647,7 +754,6 @@ public class P2pSyncService {
         nsdManager = (NsdManager) context.getSystemService(Context.NSD_SERVICE);
         if (nsdManager == null) return;
 
-        // Register local service
         NsdServiceInfo serviceInfo = new NsdServiceInfo();
         serviceInfo.setServiceName("Splitwise-" + deviceName.replaceAll("[^a-zA-Z0-9]", "") + "-" + deviceId);
         serviceInfo.setServiceType(SERVICE_TYPE);
@@ -668,7 +774,6 @@ public class P2pSyncService {
             nsdManager.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, registrationListener);
         } catch (Exception ignored) {}
 
-        // Start discovery for peers
         discoveryListener = new NsdManager.DiscoveryListener() {
             @Override
             public void onDiscoveryStarted(String regType) {}
@@ -677,9 +782,7 @@ public class P2pSyncService {
             public void onServiceFound(NsdServiceInfo service) {
                 String type = service.getServiceType();
                 if (type != null && type.contains("splitwisep2p")) {
-                    // Ignore self service
                     if (service.getServiceName() != null && service.getServiceName().contains(deviceId)) return;
-
                     resolveQueue.add(service);
                     processNextResolve();
                 }
@@ -727,10 +830,9 @@ public class P2pSyncService {
                         int port = serviceInfo.getPort();
                         String name = serviceInfo.getServiceName();
 
-                        discoveredPeers.put(name, new PeerInfo(name, host, port, name));
+                        discoveredPeers.put(name, new PeerInfo(name, host, port, ""));
                         mainHandler.post(() -> listener.onPeerFound(name, host, port));
 
-                        // Automatically connect and sync with peer!
                         connectToPeer(host, port);
                     } finally {
                         isResolving.set(false);

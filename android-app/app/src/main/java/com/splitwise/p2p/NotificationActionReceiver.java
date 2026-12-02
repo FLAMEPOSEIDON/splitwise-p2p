@@ -45,6 +45,9 @@ public class NotificationActionReceiver extends BroadcastReceiver {
                     String myDeviceId = prefs.getString("deviceId", "local");
                     String myDeviceName = prefs.getString("deviceName", "Me");
                     DatabaseHelper dbHelper = DatabaseHelper.getInstance(context);
+                    if (!dbHelper.isDeviceAuthorizedForConversation(convId, myDeviceId)) {
+                        return;
+                    }
                     HlcClock clock = new HlcClock(myDeviceId);
 
                     dbHelper.addMessage(clock, convId, myDeviceId, myDeviceName, replyText);

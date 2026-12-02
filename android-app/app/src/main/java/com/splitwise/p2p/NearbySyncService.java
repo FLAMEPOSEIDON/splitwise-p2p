@@ -55,6 +55,7 @@ public class NearbySyncService {
     private String deviceName;
     private final HlcClock hlcClock;
     private final DatabaseHelper db;
+    private final DeviceIdentity identity;
     private final OnNearbySyncListener listener;
     private final Handler mainHandler;
     private final ConnectionsClient connectionsClient;
@@ -62,6 +63,8 @@ public class NearbySyncService {
     private final Map<String, String> discoveredEndpoints = new ConcurrentHashMap<>();
     private final Map<String, String> connectedEndpoints = new ConcurrentHashMap<>();
     private final Map<String, String> endpointToDeviceId = new ConcurrentHashMap<>();
+    private final Map<String, Set<String>> endpointToSharedGroups = new ConcurrentHashMap<>();
+    private final Map<String, Boolean> endpointAuthenticated = new ConcurrentHashMap<>();
     private final Set<String> pendingConnections = Collections.synchronizedSet(new HashSet<>());
 
     private volatile boolean isRunning = false;
@@ -72,6 +75,7 @@ public class NearbySyncService {
         this.deviceName = deviceName;
         this.hlcClock = clock;
         this.db = db;
+        this.identity = DeviceIdentity.getInstance(this.context);
         this.listener = listener;
         this.mainHandler = new Handler(Looper.getMainLooper());
         this.connectionsClient = Nearby.getConnectionsClient(this.context);
@@ -109,6 +113,9 @@ public class NearbySyncService {
         }
         discoveredEndpoints.clear();
         connectedEndpoints.clear();
+        endpointToDeviceId.clear();
+        endpointToSharedGroups.clear();
+        endpointAuthenticated.clear();
         pendingConnections.clear();
     }
 
@@ -256,6 +263,9 @@ public class NearbySyncService {
         public void onDisconnected(String endpointId) {
             Log.d(TAG, "Nearby disconnected from " + endpointId);
             connectedEndpoints.remove(endpointId);
+            endpointToDeviceId.remove(endpointId);
+            endpointToSharedGroups.remove(endpointId);
+            endpointAuthenticated.remove(endpointId);
             pendingConnections.remove(endpointId);
             mainHandler.post(() -> listener.onPeerDisconnected(endpointId));
         }
@@ -276,32 +286,50 @@ public class NearbySyncService {
         public void onPayloadTransferUpdate(String endpointId, PayloadTransferUpdate update) {}
     };
 
+    private List<String> getAuthorizedGroupsForEndpoint(String endpointId, String peerDevId) {
+        List<String> authorized = new ArrayList<>();
+        if (peerDevId == null || peerDevId.isEmpty()) return authorized;
+        try {
+            Set<String> negotiated = endpointToSharedGroups.get(endpointId);
+            JSONArray myGroups = db.listGroups(deviceId);
+            for (int i = 0; i < myGroups.length(); i++) {
+                String gid = myGroups.getJSONObject(i).getString("id");
+                boolean isNeg = (negotiated != null && negotiated.contains(gid));
+                boolean isMem = db.getGroupMemberDeviceIds(gid).contains(peerDevId);
+                if (isNeg || isMem) {
+                    authorized.add(gid);
+                }
+            }
+        } catch (Exception ignored) {}
+        return authorized;
+    }
+
     public void broadcastSync() {
         for (String endpointId : connectedEndpoints.keySet()) {
             sendHello(endpointId);
-            try {
-                JSONArray myGroups = db.listGroups(deviceId);
-                List<String> gids = new ArrayList<>();
-                for (int i = 0; i < myGroups.length(); i++) {
-                    gids.add(myGroups.getJSONObject(i).getString("id"));
-                }
-                if (!gids.isEmpty()) {
-                    sendSyncDataForGroups(endpointId, gids);
-                }
-            } catch (Exception ignored) {}
-
+            if (!Boolean.TRUE.equals(endpointAuthenticated.get(endpointId))) {
+                continue;
+            }
             String peerDevId = endpointToDeviceId.get(endpointId);
-            if (peerDevId != null && !peerDevId.isEmpty()) {
-                try {
-                    String dmChatId = DatabaseHelper.getDirectChatId(deviceId, peerDevId);
+            if (peerDevId == null || peerDevId.isEmpty()) continue;
+
+            List<String> gids = getAuthorizedGroupsForEndpoint(endpointId, peerDevId);
+            if (!gids.isEmpty()) {
+                sendSyncDataForGroups(endpointId, gids);
+            }
+
+            try {
+                String dmChatId = DatabaseHelper.getDirectChatId(deviceId, peerDevId);
+                JSONArray dmMsgs = db.listMessages(dmChatId);
+                if (dmMsgs.length() > 0) {
                     JSONObject dmHeader = new JSONObject();
                     dmHeader.put("type", "SYNC_DATA_HEADER");
                     dmHeader.put("deviceId", deviceId);
                     dmHeader.put("groupId", dmChatId);
-                    dmHeader.put("messages", db.listMessages(dmChatId));
+                    dmHeader.put("messages", dmMsgs);
                     sendPayload(endpointId, dmHeader);
-                } catch (Exception ignored) {}
-            }
+                }
+            } catch (Exception ignored) {}
         }
     }
 
@@ -318,12 +346,16 @@ public class NearbySyncService {
             Set<String> groupMemberDevIds = isDm ? null : db.getGroupMemberDeviceIds(groupId);
 
             for (String endpointId : connectedEndpoints.keySet()) {
+                if (!Boolean.TRUE.equals(endpointAuthenticated.get(endpointId))) continue;
                 String peerDevId = endpointToDeviceId.get(endpointId);
                 if (peerDevId == null || peerDevId.isEmpty() || peerDevId.equals(deviceId)) continue;
                 if (isDm) {
                     if (!DatabaseHelper.getDirectChatId(deviceId, peerDevId).equals(groupId)) continue;
                 } else {
-                    if (groupMemberDevIds == null || !groupMemberDevIds.contains(peerDevId)) continue;
+                    Set<String> negotiated = endpointToSharedGroups.get(endpointId);
+                    boolean inShared = negotiated != null && negotiated.contains(groupId);
+                    boolean inMembers = groupMemberDevIds != null && groupMemberDevIds.contains(peerDevId);
+                    if (!inShared && !inMembers) continue;
                 }
                 sendPayload(endpointId, payload);
             }
@@ -333,8 +365,18 @@ public class NearbySyncService {
     }
 
     public void broadcastGroupRename(JSONObject packet) {
+        if (packet == null) return;
+        String groupId = packet.optString("groupId", "");
+        if (groupId.isEmpty()) return;
+        Set<String> groupMemberDevIds = db.getGroupMemberDeviceIds(groupId);
         for (String endpointId : connectedEndpoints.keySet()) {
-            sendPayload(endpointId, packet);
+            if (!Boolean.TRUE.equals(endpointAuthenticated.get(endpointId))) continue;
+            String peerDevId = endpointToDeviceId.get(endpointId);
+            if (peerDevId == null || peerDevId.isEmpty()) continue;
+            Set<String> negotiated = endpointToSharedGroups.get(endpointId);
+            if (groupMemberDevIds.contains(peerDevId) || (negotiated != null && negotiated.contains(groupId))) {
+                sendPayload(endpointId, packet);
+            }
         }
     }
 
@@ -352,25 +394,37 @@ public class NearbySyncService {
             JSONArray groups = db.listGroups(deviceId);
             JSONArray groupIds = new JSONArray();
             JSONObject groupMeta = new JSONObject();
+            String peerDevId = endpointToDeviceId.get(endpointId);
+            Set<String> sharedSet = endpointToSharedGroups.get(endpointId);
+
             for (int i = 0; i < groups.length(); i++) {
                 JSONObject g = groups.getJSONObject(i);
                 String gid = g.getString("id");
                 groupIds.put(gid);
-                String gName = g.optString("name", "");
-                if (!gName.isEmpty() && !gName.equalsIgnoreCase("(syncing...)")) {
-                    JSONObject meta = new JSONObject();
-                    meta.put("name", gName);
-                    meta.put("created_by", g.optString("created_by", ""));
-                    meta.put("created_at", g.optString("created_at", ""));
-                    meta.put("updated_hlc", g.optString("updated_hlc", ""));
-                    groupMeta.put(gid, meta);
+
+                boolean peerKnown = (peerDevId != null && db.getGroupMemberDeviceIds(gid).contains(peerDevId))
+                        || (sharedSet != null && sharedSet.contains(gid));
+                if (peerKnown) {
+                    String gName = g.optString("name", "");
+                    if (!gName.isEmpty() && !gName.equalsIgnoreCase("(syncing...)")) {
+                        JSONObject meta = new JSONObject();
+                        meta.put("name", gName);
+                        meta.put("created_by", g.optString("created_by", ""));
+                        meta.put("created_at", g.optString("created_at", ""));
+                        meta.put("updated_hlc", g.optString("updated_hlc", ""));
+                        groupMeta.put(gid, meta);
+                    }
                 }
             }
 
+            long ts = System.currentTimeMillis();
             JSONObject hello = new JSONObject();
             hello.put("type", "HELLO");
             hello.put("deviceId", deviceId);
             hello.put("deviceName", deviceName);
+            hello.put("idPub", identity.getPublicKeyBase64());
+            hello.put("ts", ts);
+            hello.put("sig", identity.signBase64(("NB_HELLO|" + deviceId + "|" + ts).getBytes(StandardCharsets.UTF_8)));
             hello.put("groups", groupIds);
             hello.put("groupMeta", groupMeta);
 
@@ -387,31 +441,44 @@ public class NearbySyncService {
 
             if ("HELLO".equals(type)) {
                 handleHello(endpointId, msg);
-            } else if ("SYNC_REQUEST".equals(type)) {
+                return;
+            }
+            if (!Boolean.TRUE.equals(endpointAuthenticated.get(endpointId))) {
+                Log.w(TAG, "Dropped unauthenticated Nearby packet of type " + type);
+                return;
+            }
+
+            if ("SYNC_REQUEST".equals(type)) {
                 handleSyncRequest(endpointId, msg);
             } else if ("SYNC_DATA".equals(type)) {
-                handleSyncData(msg);
+                handleSyncData(endpointId, msg);
             } else if ("SYNC_DATA_HEADER".equals(type)) {
-                handleSyncHeader(msg);
+                handleSyncHeader(endpointId, msg);
             } else if ("SYNC_DATA_CHUNK".equals(type)) {
-                handleSyncChunk(msg);
+                handleSyncChunk(endpointId, msg);
             } else if ("GROUP_INVITE".equals(type)) {
-                handleGroupInvite(msg);
+                handleGroupInvite(endpointId, msg);
             } else if ("INSTANT_CHAT".equals(type)) {
-                handleInstantChat(msg);
+                handleInstantChat(endpointId, msg);
             } else if ("GROUP_RENAME".equals(type)) {
-                handleGroupRename(msg);
+                handleGroupRename(endpointId, msg);
             }
         } catch (Exception e) {
             Log.e(TAG, "Error parsing nearby message", e);
         }
     }
 
-    private void handleGroupRename(JSONObject msg) {
+    private void handleGroupRename(String endpointId, JSONObject msg) {
         try {
-            String remoteDeviceId = msg.optString("deviceId", "");
-            if (remoteDeviceId.equals(deviceId)) return;
+            String remoteDeviceId = endpointToDeviceId.get(endpointId);
+            if (remoteDeviceId == null || remoteDeviceId.equals(deviceId)) return;
             String gid = msg.getString("groupId");
+            if (!db.isDeviceMemberOfGroup(gid, deviceId)) return;
+            Set<String> negotiated = endpointToSharedGroups.get(endpointId);
+            if (!db.isDeviceMemberOfGroup(gid, remoteDeviceId)
+                    && (negotiated == null || !negotiated.contains(gid))) {
+                return;
+            }
             String newName = msg.getString("name");
             String updatedHlc = msg.optString("updated_hlc", "");
             db.upsertGroupInfo(gid, newName, "", "", updatedHlc);
@@ -421,13 +488,22 @@ public class NearbySyncService {
         }
     }
 
-    private void handleInstantChat(JSONObject msg) {
+    private void handleInstantChat(String endpointId, JSONObject msg) {
         try {
-            String remoteDeviceId = msg.optString("deviceId", "");
-            if (remoteDeviceId.equals(deviceId)) return;
+            String remoteDeviceId = endpointToDeviceId.get(endpointId);
+            if (remoteDeviceId == null || remoteDeviceId.equals(deviceId)) return;
             String gid = msg.getString("groupId");
             if (!db.isDeviceAuthorizedForConversation(gid, deviceId)) {
                 return;
+            }
+            if (gid.startsWith("dm_")) {
+                if (!DatabaseHelper.isDirectConversationParticipant(gid, remoteDeviceId)) return;
+            } else {
+                Set<String> negotiated = endpointToSharedGroups.get(endpointId);
+                if (!db.isDeviceMemberOfGroup(gid, remoteDeviceId)
+                        && (negotiated == null || !negotiated.contains(gid))) {
+                    return;
+                }
             }
             JSONObject chatMsg = msg.getJSONObject("message");
             JSONArray arr = new JSONArray();
@@ -444,8 +520,25 @@ public class NearbySyncService {
     private void handleHello(String endpointId, JSONObject msg) {
         try {
             String remoteDeviceId = msg.getString("deviceId");
+            if (remoteDeviceId.equals(deviceId) || remoteDeviceId.trim().isEmpty()) return;
+
+            String idPub = msg.optString("idPub", "");
+            String sig = msg.optString("sig", "");
+            long ts = msg.optLong("ts", 0L);
+            if (idPub.isEmpty() || sig.isEmpty() || Math.abs(System.currentTimeMillis() - ts) > 300_000L) {
+                Log.w(TAG, "Rejected Nearby HELLO missing valid signature/timestamp from " + remoteDeviceId);
+                connectionsClient.disconnectFromEndpoint(endpointId);
+                return;
+            }
+            byte[] signedData = ("NB_HELLO|" + remoteDeviceId + "|" + ts).getBytes(StandardCharsets.UTF_8);
+            if (!DeviceIdentity.verifySignature(idPub, signedData, sig) || !db.pinOrVerifyPeerPublicKey(remoteDeviceId, idPub)) {
+                Log.w(TAG, "Rejected spoofed Nearby identity for " + remoteDeviceId);
+                connectionsClient.disconnectFromEndpoint(endpointId);
+                return;
+            }
+
             endpointToDeviceId.put(endpointId, remoteDeviceId);
-            if (remoteDeviceId.equals(deviceId)) return;
+            endpointAuthenticated.put(endpointId, Boolean.TRUE);
 
             String remoteName = msg.optString("deviceName", null);
             if (remoteName != null && !remoteName.trim().isEmpty()) {
@@ -484,12 +577,15 @@ public class NearbySyncService {
             }
 
             List<String> shared = new ArrayList<>();
+            Set<String> sharedSet = ConcurrentHashMap.newKeySet();
             for (int i = 0; i < remoteGroups.length(); i++) {
                 String gid = remoteGroups.getString(i);
                 if (myGroupSet.contains(gid)) {
                     shared.add(gid);
+                    sharedSet.add(gid);
                 }
             }
+            endpointToSharedGroups.put(endpointId, sharedSet);
 
             // Sync direct 1-on-1 messages with this peer regardless of group membership
             try {
@@ -567,11 +663,33 @@ public class NearbySyncService {
 
     private void handleSyncRequest(String endpointId, JSONObject msg) {
         try {
+            String remoteDeviceId = endpointToDeviceId.get(endpointId);
+            if (remoteDeviceId == null || remoteDeviceId.isEmpty()) return;
+            Set<String> sharedSet = endpointToSharedGroups.get(endpointId);
             JSONArray reqGroups = msg.getJSONArray("groups");
             JSONObject checkpoints = msg.getJSONObject("checkpoints");
 
             for (int i = 0; i < reqGroups.length(); i++) {
                 String gid = reqGroups.getString(i);
+                if (gid.startsWith("dm_")) {
+                    if (!DatabaseHelper.isDirectConversationParticipant(gid, remoteDeviceId)
+                            || !DatabaseHelper.isDirectConversationParticipant(gid, deviceId)) {
+                        continue;
+                    }
+                    JSONObject dmHeader = new JSONObject();
+                    dmHeader.put("type", "SYNC_DATA_HEADER");
+                    dmHeader.put("deviceId", deviceId);
+                    dmHeader.put("groupId", gid);
+                    dmHeader.put("messages", db.listMessages(gid));
+                    sendPayload(endpointId, dmHeader);
+                    continue;
+                }
+
+                if (!db.isDeviceMemberOfGroup(gid, deviceId)) continue;
+                boolean peerAuthorized = (sharedSet != null && sharedSet.contains(gid))
+                        || db.isDeviceMemberOfGroup(gid, remoteDeviceId);
+                if (!peerAuthorized) continue;
+
                 String since = checkpoints.optString(gid, "000000000000000-0000-0000");
 
                 JSONObject header = new JSONObject();
@@ -598,11 +716,16 @@ public class NearbySyncService {
         }
     }
 
-    private void handleSyncHeader(JSONObject msg) {
+    private void handleSyncHeader(String endpointId, JSONObject msg) {
         try {
+            String remoteDeviceId = endpointToDeviceId.get(endpointId);
+            if (remoteDeviceId == null || remoteDeviceId.isEmpty()) return;
             String gid = msg.getString("groupId");
             if (gid.startsWith("dm_")) {
-                if (!DatabaseHelper.isDirectConversationParticipant(gid, deviceId)) return;
+                if (!DatabaseHelper.isDirectConversationParticipant(gid, deviceId)
+                        || !DatabaseHelper.isDirectConversationParticipant(gid, remoteDeviceId)) {
+                    return;
+                }
                 int merged = 0;
                 JSONArray messages = msg.optJSONArray("messages");
                 if (messages != null && messages.length() > 0) {
@@ -637,11 +760,12 @@ public class NearbySyncService {
         }
     }
 
-    private void handleSyncChunk(JSONObject msg) {
+    private void handleSyncChunk(String endpointId, JSONObject msg) {
         try {
+            String remoteDeviceId = endpointToDeviceId.get(endpointId);
+            if (remoteDeviceId == null || remoteDeviceId.isEmpty()) return;
             String gid = msg.getString("groupId");
             if (gid.startsWith("dm_") || !db.isDeviceMemberOfGroup(gid, deviceId)) return;
-            String remoteDeviceId = msg.getString("deviceId");
             JSONArray expenses = msg.optJSONArray("expenses");
             int merged = 0;
             if (expenses != null && expenses.length() > 0) {
@@ -655,9 +779,10 @@ public class NearbySyncService {
         }
     }
 
-    private void handleSyncData(JSONObject msg) {
+    private void handleSyncData(String endpointId, JSONObject msg) {
         try {
-            String remoteDeviceId = msg.getString("deviceId");
+            String remoteDeviceId = endpointToDeviceId.get(endpointId);
+            if (remoteDeviceId == null || remoteDeviceId.isEmpty()) return;
             JSONObject groupsObj = msg.getJSONObject("groups");
             int totalMerged = 0;
 
@@ -665,7 +790,10 @@ public class NearbySyncService {
             while (keys.hasNext()) {
                 String gid = keys.next();
                 if (gid.startsWith("dm_")) {
-                    if (!DatabaseHelper.isDirectConversationParticipant(gid, deviceId)) continue;
+                    if (!DatabaseHelper.isDirectConversationParticipant(gid, deviceId)
+                            || !DatabaseHelper.isDirectConversationParticipant(gid, remoteDeviceId)) {
+                        continue;
+                    }
                     JSONObject gData = groupsObj.getJSONObject(gid);
                     JSONArray messages = gData.optJSONArray("messages");
                     if (messages != null && messages.length() > 0) {
@@ -709,8 +837,10 @@ public class NearbySyncService {
         }
     }
 
-    private void handleGroupInvite(JSONObject msg) {
+    private void handleGroupInvite(String endpointId, JSONObject msg) {
         try {
+            String remoteDeviceId = endpointToDeviceId.get(endpointId);
+            if (remoteDeviceId == null || remoteDeviceId.isEmpty()) return;
             String targetDeviceId = msg.optString("targetDeviceId", "");
             if (!targetDeviceId.isEmpty() && !targetDeviceId.equals(deviceId)) {
                 return;
@@ -718,8 +848,7 @@ public class NearbySyncService {
             String gid = msg.getString("groupId");
             String gName = msg.getString("groupName");
             String invName = msg.getString("inviterName");
-            String invDevId = msg.getString("inviterDeviceId");
-            db.addPendingInvite(gid, gName, invName, invDevId);
+            db.addPendingInvite(gid, gName, invName, remoteDeviceId);
             mainHandler.post(() -> listener.onDataMerged(1));
         } catch (Exception e) {
             Log.e(TAG, "Error handling GROUP_INVITE", e);
@@ -736,6 +865,12 @@ public class NearbySyncService {
             inv.put("inviterDeviceId", deviceId);
             inv.put("targetDeviceId", targetDeviceId != null ? targetDeviceId : "");
             for (String endpointId : connectedEndpoints.keySet()) {
+                if (!Boolean.TRUE.equals(endpointAuthenticated.get(endpointId))) continue;
+                String peerDevId = endpointToDeviceId.get(endpointId);
+                if (targetDeviceId != null && !targetDeviceId.trim().isEmpty()
+                        && !targetDeviceId.trim().equals(peerDevId)) {
+                    continue;
+                }
                 sendPayload(endpointId, inv);
             }
         } catch (Exception e) {

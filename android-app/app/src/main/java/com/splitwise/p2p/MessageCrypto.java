@@ -15,19 +15,24 @@ import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Authenticated AES-256-GCM encryption for chat messages uploaded to Supabase.
+ * Authenticated AES-256-GCM encryption for chat messages and expense descriptions
+ * uploaded to Supabase.
  *
- * Ciphertext format stored in the existing Supabase `messages.text` column:
- *   e2ee:v1:<base64_12byte_iv>:<base64_ciphertext_and_16byte_gcm_tag>
+ * Supports two ciphertext versions:
+ *  - e2ee:v2:<iv_b64>:<ct_b64> — Per-pair ECDH P-256 E2EE for paired 1-on-1 DMs
+ *    (even other peers with the same Supabase anonKey cannot decrypt these).
+ *  - e2ee:v1:<iv_b64>:<ct_b64> — HKDF-SHA256 key derived from Supabase project config
+ *    and conversation ID (for group chats, expenses, and unpaired remote DMs).
  *
- * Uses HKDF-SHA256 keyed by the shared Supabase project config and conversation ID,
- * and binds (group_id, message id, sender_device_id) as AES-GCM AAD so ciphertexts
+ * Binds (group_id, record id, creator/sender device_id) as AES-GCM AAD so ciphertexts
  * cannot be transplanted across conversations or spoofed under another sender.
  */
 public final class MessageCrypto {
     private static final String TAG = "MessageCrypto";
     public static final String PREFIX_V1 = "e2ee:v1:";
-    private static final byte[] HKDF_SALT = "splitwise-p2p:e2ee:v1".getBytes(StandardCharsets.UTF_8);
+    public static final String PREFIX_V2 = "e2ee:v2:";
+    private static final byte[] HKDF_SALT_V1 = "splitwise-p2p:e2ee:v1".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] HKDF_SALT_V2 = "splitwise-p2p:ecdh-dm:v2".getBytes(StandardCharsets.UTF_8);
     private static final int GCM_TAG_BITS = 128;
     private static final int IV_BYTES = 12;
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
@@ -35,7 +40,7 @@ public final class MessageCrypto {
     private MessageCrypto() {}
 
     public static boolean isEncrypted(String text) {
-        return text != null && text.startsWith(PREFIX_V1);
+        return text != null && (text.startsWith(PREFIX_V1) || text.startsWith(PREFIX_V2));
     }
 
     public static String encryptText(
@@ -46,14 +51,41 @@ public final class MessageCrypto {
             String senderDeviceId,
             String plaintext
     ) throws Exception {
+        return encryptTextWithIdentity(supabaseUrl, anonKey, convId, msgId, senderDeviceId, plaintext, null, null);
+    }
+
+    public static String encryptTextWithIdentity(
+            String supabaseUrl,
+            String anonKey,
+            String convId,
+            String msgId,
+            String senderDeviceId,
+            String plaintext,
+            DeviceIdentity identity,
+            String peerPublicKeyB64
+    ) throws Exception {
         if (plaintext == null) plaintext = "";
         if (isEncrypted(plaintext)) {
             return plaintext;
         }
-        SecretKeySpec key = deriveConversationKey(supabaseUrl, anonKey, convId);
+
+        String prefix = PREFIX_V1;
+        SecretKeySpec key = null;
+        if (convId != null && convId.startsWith("dm_") && identity != null
+                && peerPublicKeyB64 != null && !peerPublicKeyB64.trim().isEmpty()) {
+            key = deriveEcdhDmKey(identity, peerPublicKeyB64, convId);
+            if (key != null) {
+                prefix = PREFIX_V2;
+            }
+        }
+        if (key == null) {
+            key = deriveConversationKey(supabaseUrl, anonKey, convId);
+            prefix = PREFIX_V1;
+        }
         if (key == null) {
             throw new IllegalStateException("Cannot derive encryption key without Supabase config and conversation ID");
         }
+
         byte[] iv = new byte[IV_BYTES];
         SECURE_RANDOM.nextBytes(iv);
 
@@ -62,7 +94,7 @@ public final class MessageCrypto {
         cipher.updateAAD(buildAad(convId, msgId, senderDeviceId));
 
         byte[] ciphertext = cipher.doFinal(plaintext.getBytes(StandardCharsets.UTF_8));
-        return PREFIX_V1
+        return prefix
                 + Base64.encodeToString(iv, Base64.NO_WRAP)
                 + ":"
                 + Base64.encodeToString(ciphertext, Base64.NO_WRAP);
@@ -76,13 +108,27 @@ public final class MessageCrypto {
             String senderDeviceId,
             String storedText
     ) {
+        return decryptTextWithIdentity(supabaseUrl, anonKey, convId, msgId, senderDeviceId, storedText, null, null);
+    }
+
+    public static String decryptTextWithIdentity(
+            String supabaseUrl,
+            String anonKey,
+            String convId,
+            String msgId,
+            String senderDeviceId,
+            String storedText,
+            DeviceIdentity identity,
+            String peerPublicKeyB64
+    ) {
         if (storedText == null) return "";
         if (!isEncrypted(storedText)) {
-            // Backward compatibility with legacy plaintext messages uploaded before E2EE
             return storedText;
         }
+        final boolean isV2 = storedText.startsWith(PREFIX_V2);
+        final String prefix = isV2 ? PREFIX_V2 : PREFIX_V1;
         try {
-            String payload = storedText.substring(PREFIX_V1.length());
+            String payload = storedText.substring(prefix.length());
             int sep = payload.indexOf(':');
             if (sep <= 0 || sep >= payload.length() - 1) {
                 return "[Encrypted message]";
@@ -93,7 +139,9 @@ public final class MessageCrypto {
                 return "[Encrypted message]";
             }
 
-            SecretKeySpec key = deriveConversationKey(supabaseUrl, anonKey, convId);
+            SecretKeySpec key = isV2
+                    ? deriveEcdhDmKey(identity, peerPublicKeyB64, convId)
+                    : deriveConversationKey(supabaseUrl, anonKey, convId);
             if (key == null) {
                 return "[Encrypted message]";
             }
@@ -105,7 +153,7 @@ public final class MessageCrypto {
             byte[] plainBytes = cipher.doFinal(ciphertext);
             return new String(plainBytes, StandardCharsets.UTF_8);
         } catch (Exception e) {
-            Log.w(TAG, "Failed to decrypt message " + msgId + ": " + e.getMessage());
+            Log.w(TAG, "Failed to decrypt record " + msgId + ": " + e.getMessage());
             return "[Encrypted message]";
         }
     }
@@ -114,7 +162,9 @@ public final class MessageCrypto {
             JSONObject src,
             String fallbackConvId,
             String supabaseUrl,
-            String anonKey
+            String anonKey,
+            DeviceIdentity identity,
+            String peerPublicKeyB64
     ) throws Exception {
         JSONObject copy = new JSONObject(src.toString());
         String convId = copy.optString("group_id", fallbackConvId);
@@ -122,7 +172,7 @@ public final class MessageCrypto {
         String msgId = copy.optString("id", "");
         String senderDevId = copy.optString("sender_device_id", "");
         String plain = copy.optString("text", "");
-        copy.put("text", encryptText(supabaseUrl, anonKey, convId, msgId, senderDevId, plain));
+        copy.put("text", encryptTextWithIdentity(supabaseUrl, anonKey, convId, msgId, senderDevId, plain, identity, peerPublicKeyB64));
         return copy;
     }
 
@@ -130,7 +180,9 @@ public final class MessageCrypto {
             JSONObject src,
             String fallbackConvId,
             String supabaseUrl,
-            String anonKey
+            String anonKey,
+            DeviceIdentity identity,
+            String peerPublicKeyB64
     ) {
         try {
             JSONObject copy = new JSONObject(src.toString());
@@ -139,10 +191,58 @@ public final class MessageCrypto {
             String msgId = copy.optString("id", "");
             String senderDevId = copy.optString("sender_device_id", "");
             String rawText = copy.optString("text", "");
-            copy.put("text", decryptText(supabaseUrl, anonKey, convId, msgId, senderDevId, rawText));
+            copy.put("text", decryptTextWithIdentity(supabaseUrl, anonKey, convId, msgId, senderDevId, rawText, identity, peerPublicKeyB64));
             return copy;
         } catch (Exception e) {
             return src;
+        }
+    }
+
+    public static JSONObject encryptExpenseForCloud(
+            JSONObject row,
+            String groupId,
+            String supabaseUrl,
+            String anonKey
+    ) throws Exception {
+        JSONObject copy = new JSONObject(row.toString());
+        String expId = copy.optString("id", "");
+        String creatorDev = copy.optString("created_by_device", "");
+        String desc = copy.optString("description", "");
+        copy.put("description", encryptText(supabaseUrl, anonKey, groupId, "exp:" + expId, creatorDev, desc));
+        return copy;
+    }
+
+    public static JSONObject decryptExpenseFromCloud(
+            JSONObject row,
+            String groupId,
+            String supabaseUrl,
+            String anonKey
+    ) {
+        try {
+            JSONObject copy = new JSONObject(row.toString());
+            String expId = copy.optString("id", "");
+            String creatorDev = copy.optString("created_by_device", "");
+            String rawDesc = copy.optString("description", "");
+            copy.put("description", decryptText(supabaseUrl, anonKey, groupId, "exp:" + expId, creatorDev, rawDesc));
+            return copy;
+        } catch (Exception e) {
+            return row;
+        }
+    }
+
+    private static SecretKeySpec deriveEcdhDmKey(DeviceIdentity identity, String peerPublicKeyB64, String convId) {
+        if (identity == null || peerPublicKeyB64 == null || peerPublicKeyB64.trim().isEmpty()
+                || convId == null || convId.trim().isEmpty()) {
+            return null;
+        }
+        try {
+            byte[] shared = identity.deriveEcdhSharedSecret(peerPublicKeyB64);
+            byte[] prk = hmacSha256(HKDF_SALT_V2, shared);
+            byte[] info = ("dm:" + convId.trim() + "\u0001").getBytes(StandardCharsets.UTF_8);
+            byte[] okm = hmacSha256(prk, info);
+            return new SecretKeySpec(okm, "AES");
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -155,7 +255,7 @@ public final class MessageCrypto {
         }
         try {
             byte[] ikm = (normUrl + "\0" + cleanKey).getBytes(StandardCharsets.UTF_8);
-            byte[] prk = hmacSha256(HKDF_SALT, ikm);
+            byte[] prk = hmacSha256(HKDF_SALT_V1, ikm);
             byte[] info = ("conv:" + cleanConv + "\u0001").getBytes(StandardCharsets.UTF_8);
             byte[] okm = hmacSha256(prk, info);
             return new SecretKeySpec(okm, "AES");

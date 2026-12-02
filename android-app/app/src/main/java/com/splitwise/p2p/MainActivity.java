@@ -68,6 +68,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TimeZone;
 import java.util.UUID;
 
@@ -121,7 +122,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         deviceName = prefs.getString(PREF_DEVICE_NAME, null);
 
         if (deviceId == null) {
-            deviceId = UUID.randomUUID().toString().substring(0, 8);
+            deviceId = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
             deviceName = "Android User " + deviceId.substring(0, 4);
             prefs.edit()
                     .putString(PREF_DEVICE_ID, deviceId)
@@ -129,7 +130,8 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                     .apply();
         }
 
-        // 3. Database & Sync
+        // 3. Cryptographic Identity, Database & Sync
+        DeviceIdentity.getInstance(this);
         hlcClock = new HlcClock(deviceId);
         dbHelper = DatabaseHelper.getInstance(this);
         dbHelper.cleanupForeignDmMessages(deviceId);
@@ -181,9 +183,9 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
         settings.setAllowFileAccess(true);
-        settings.setAllowContentAccess(true);
-        settings.setAllowFileAccessFromFileURLs(true);
-        settings.setAllowUniversalAccessFromFileURLs(true);
+        settings.setAllowContentAccess(false);
+        settings.setAllowFileAccessFromFileURLs(false);
+        settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
 
         webView.setWebChromeClient(new WebChromeClient() {
@@ -191,7 +193,24 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
             public void onPermissionRequest(final PermissionRequest request) {
                 runOnUiThread(() -> {
                     try {
-                        request.grant(request.getResources());
+                        Uri origin = request.getOrigin();
+                        boolean trustedOrigin = (origin == null || "file".equalsIgnoreCase(origin.getScheme()));
+                        if (!trustedOrigin) {
+                            request.deny();
+                            return;
+                        }
+                        List<String> allowed = new ArrayList<>();
+                        for (String res : request.getResources()) {
+                            if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)
+                                    || PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
+                                allowed.add(res);
+                            }
+                        }
+                        if (!allowed.isEmpty()) {
+                            request.grant(allowed.toArray(new String[0]));
+                        } else {
+                            request.deny();
+                        }
                     } catch (Exception ignored) {}
                 });
             }
@@ -517,7 +536,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     private void notifyWebView(String event) {
         runOnUiThread(() -> {
             if (webView != null) {
-                webView.evaluateJavascript("if (window.onSyncUpdate) window.onSyncUpdate('" + event + "');", null);
+                webView.evaluateJavascript("if (window.onSyncUpdate) window.onSyncUpdate(" + JSONObject.quote(event) + ");", null);
             }
         });
     }
@@ -784,7 +803,12 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                 notifyWebView("DATA_MERGED");
                 return res.toString();
             } catch (Exception e) {
-                return "{\"success\": false, \"error\": \"" + e.getMessage() + "\"}";
+                JSONObject err = new JSONObject();
+                try {
+                    err.put("success", false);
+                    err.put("error", e.getMessage() != null ? e.getMessage() : "Error renaming group");
+                } catch (Exception ignored) {}
+                return err.toString();
             }
         }
 
@@ -1132,6 +1156,25 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
             return u;
         }
 
+        private boolean isSafeCloudHttpsUrl(String url) {
+            if (url == null || url.trim().isEmpty()) return false;
+            try {
+                URL u = new URL(url.trim());
+                if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
+                String host = u.getHost();
+                if (host == null || host.trim().isEmpty()) return false;
+                String h = host.toLowerCase(Locale.US);
+                if (h.equals("localhost") || h.startsWith("127.") || h.startsWith("10.")
+                        || h.startsWith("192.168.") || h.startsWith("169.254.")
+                        || h.equals("::1") || h.matches("^172\\.(1[6-9]|2[0-9]|3[0-1])\\..*")) {
+                    return false;
+                }
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
         private void handleScannedCode(String raw) {
             new Thread(() -> {
                 try {
@@ -1170,10 +1213,15 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                         groupId = raw.trim();
                     }
 
+                    if (port <= 0 || port > 65535) {
+                        port = P2pSyncService.SYNC_PORT;
+                    }
+
                     boolean cloudConfiguredJustNow = false;
                     boolean cloudSuccess = false;
                     String cloudErr = "";
                     if (sbUrl != null && !sbUrl.isEmpty() && sbKey != null && !sbKey.isEmpty()
+                            && isSafeCloudHttpsUrl(sbUrl)
                             && supabaseSyncService != null
                             && (isExplicitCloudQr || !supabaseSyncService.isEnabled())) {
                         JSONObject cfgRes = supabaseSyncService.saveAndTestConfig(true, sbUrl, sbKey);
@@ -1255,7 +1303,12 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                 broadcastAllSyncs();
                 return res.toString();
             } catch (Exception e) {
-                return "{\"success\": false, \"error\": \"" + e.getMessage() + "\"}";
+                JSONObject err = new JSONObject();
+                try {
+                    err.put("success", false);
+                    err.put("error", e.getMessage() != null ? e.getMessage() : "Error renaming group");
+                } catch (Exception ignored) {}
+                return err.toString();
             }
         }
 
@@ -1412,7 +1465,11 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                 JSONObject rec = dbHelper.addRecurringExpense(groupId, desc, amount, paidBy, splitArr, category, frequency, firstDueDate);
                 return rec.toString();
             } catch (Exception e) {
-                return "{\"error\":\"" + e.getMessage() + "\"}";
+                JSONObject err = new JSONObject();
+                try {
+                    err.put("error", e.getMessage() != null ? e.getMessage() : "Error adding recurring expense");
+                } catch (Exception ignored) {}
+                return err.toString();
             }
         }
 
@@ -1451,47 +1508,114 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
             }
         }
 
+        private boolean isAllowedApkUpdateHost(String host) {
+            if (host == null) return false;
+            String h = host.toLowerCase(Locale.US);
+            return h.equals("github.com")
+                    || h.equals("api.github.com")
+                    || h.equals("objects.githubusercontent.com")
+                    || h.equals("release-assets.githubusercontent.com")
+                    || h.equals("github-releases.githubusercontent.com");
+        }
+
         private InputStream openStreamWithRedirects(String initialUrl) throws Exception {
             String currentUrl = initialUrl;
             for (int i = 0; i < 6; i++) {
                 URL u = new URL(currentUrl);
+                if (!"https".equalsIgnoreCase(u.getProtocol()) || !isAllowedApkUpdateHost(u.getHost())) {
+                    throw new SecurityException("Blocked untrusted update URL host: " + u.getHost());
+                }
                 HttpURLConnection conn = (HttpURLConnection) u.openConnection();
                 conn.setConnectTimeout(15000);
                 conn.setReadTimeout(30000);
-                conn.setInstanceFollowRedirects(true);
+                conn.setInstanceFollowRedirects(false);
                 conn.setRequestProperty("User-Agent", "SplitwiseP2P-Android");
-                conn.setRequestProperty("Accept", currentUrl.contains("api.github.com") ? "application/vnd.github.v3.raw" : "*/*");
-                String pat = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("github_pat", null);
-                if (pat != null && !pat.trim().isEmpty()) {
-                    conn.setRequestProperty("Authorization", "Bearer " + pat.trim());
+                String host = u.getHost().toLowerCase(Locale.US);
+                conn.setRequestProperty("Accept", "api.github.com".equals(host) ? "application/vnd.github.v3.raw" : "*/*");
+                if ("api.github.com".equals(host) || "github.com".equals(host)) {
+                    String pat = SecurePrefs.getSecret(MainActivity.this, "github_pat");
+                    if (pat != null && !pat.trim().isEmpty()) {
+                        conn.setRequestProperty("Authorization", "Bearer " + pat.trim());
+                    }
                 }
                 int code = conn.getResponseCode();
-                if (code == HttpURLConnection.HTTP_MOVED_PERM || code == HttpURLConnection.HTTP_MOVED_TEMP || code == 307 || code == 308) {
+                if (code == HttpURLConnection.HTTP_MOVED_PERM || code == HttpURLConnection.HTTP_MOVED_TEMP
+                        || code == 303 || code == 307 || code == 308) {
                     String loc = conn.getHeaderField("Location");
+                    conn.disconnect();
                     if (loc != null && !loc.isEmpty()) {
-                        currentUrl = loc;
+                        currentUrl = new URL(u, loc).toString();
                         continue;
                     }
                 }
                 if (code >= 200 && code < 300) {
                     return conn.getInputStream();
                 }
+                conn.disconnect();
                 throw new Exception("HTTP " + code + " from " + currentUrl);
             }
             throw new Exception("Too many redirects for " + initialUrl);
         }
 
+        private boolean verifyApkMatchesInstalledApp(File apkFile) {
+            try {
+                PackageManager pm = getPackageManager();
+                int flags = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
+                        ? (PackageManager.GET_SIGNING_CERTIFICATES | PackageManager.GET_SIGNATURES)
+                        : PackageManager.GET_SIGNATURES;
+                android.content.pm.PackageInfo archiveInfo = pm.getPackageArchiveInfo(apkFile.getAbsolutePath(), flags);
+                android.content.pm.PackageInfo selfInfo = pm.getPackageInfo(getPackageName(), flags);
+                if (archiveInfo == null || !getPackageName().equals(archiveInfo.packageName)) {
+                    return false;
+                }
+                Set<String> selfDigests = getCertSha256Set(selfInfo);
+                Set<String> apkDigests = getCertSha256Set(archiveInfo);
+                if (selfDigests.isEmpty() || apkDigests.isEmpty()) return false;
+                for (String d : apkDigests) {
+                    if (selfDigests.contains(d)) return true;
+                }
+                return false;
+            } catch (Exception e) {
+                Log.w(TAG, "APK signature check failed: " + e.getMessage());
+                return false;
+            }
+        }
+
+        @SuppressWarnings("deprecation")
+        private Set<String> getCertSha256Set(android.content.pm.PackageInfo pInfo) {
+            Set<String> digests = new java.util.HashSet<>();
+            try {
+                android.content.pm.Signature[] sigs = null;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && pInfo.signingInfo != null) {
+                    sigs = pInfo.signingInfo.hasMultipleSigners()
+                            ? pInfo.signingInfo.getApkContentsSigners()
+                            : pInfo.signingInfo.getSigningCertificateHistory();
+                }
+                if ((sigs == null || sigs.length == 0) && pInfo.signatures != null) {
+                    sigs = pInfo.signatures;
+                }
+                if (sigs != null) {
+                    java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                    for (android.content.pm.Signature s : sigs) {
+                        byte[] h = md.digest(s.toByteArray());
+                        StringBuilder sb = new StringBuilder();
+                        for (byte b : h) sb.append(String.format(Locale.US, "%02x", b));
+                        digests.add(sb.toString());
+                    }
+                }
+            } catch (Exception ignored) {}
+            return digests;
+        }
+
         @JavascriptInterface
         public void setGitHubToken(String token) {
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-                    .edit()
-                    .putString("github_pat", token != null ? token.trim() : "")
-                    .apply();
+            SecurePrefs.putSecret(MainActivity.this, "github_pat", token != null ? token.trim() : "");
         }
 
         @JavascriptInterface
         public String getGitHubToken() {
-            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("github_pat", "");
+            String tok = SecurePrefs.getSecret(MainActivity.this, "github_pat");
+            return tok != null ? tok : "";
         }
 
         @JavascriptInterface
@@ -1524,6 +1648,10 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
 
                     if (!apkFile.exists() || apkFile.length() < 100000) {
                         throw new Exception("Downloaded APK is too small or incomplete");
+                    }
+                    if (!verifyApkMatchesInstalledApp(apkFile)) {
+                        apkFile.delete();
+                        throw new SecurityException("APK package or signing certificate mismatch");
                     }
 
                     runOnUiThread(() -> {

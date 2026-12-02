@@ -1306,7 +1306,7 @@ function renderPeers(peers) {
         </div>
       </div>
       <div class="peer-actions-col">
-        <button class="btn-peer-chat" onclick="startDirectChatWithPeer('${escapeHtml(p.deviceId || '')}', '${escapeHtml(displayName)}')" title="Chat with ${escapeHtml(displayName)}">
+        <button class="btn-peer-chat" data-peer-device-id="${escapeHtml(p.deviceId || '')}" data-peer-name="${escapeHtml(displayName)}" title="Chat with ${escapeHtml(displayName)}">
           💬 Chat
         </button>
       </div>
@@ -1314,6 +1314,16 @@ function renderPeers(peers) {
   `;
     })
     .join('');
+
+  if (!el.peersListContainer.dataset.delegatedBound) {
+    el.peersListContainer.dataset.delegatedBound = '1';
+    el.peersListContainer.addEventListener('click', (e) => {
+      const btn = e.target.closest('.btn-peer-chat');
+      if (btn) {
+        startDirectChatWithPeer(btn.dataset.peerDeviceId || '', btn.dataset.peerName || '');
+      }
+    });
+  }
 }
 
 // -------------------------------------------------------------
@@ -4990,13 +5000,22 @@ async function loadActivityFeed() {
 
 function renderActivityGroupChips() {
   if (!el.activityGroupFilterChips) return;
-  let html = `<div class="filter-chip ${state.activeActivityGroupFilter === 'ALL' ? 'active' : ''}" onclick="filterActivityByGroup('ALL')">All Groups</div>`;
+  let html = `<div class="filter-chip ${state.activeActivityGroupFilter === 'ALL' ? 'active' : ''}" data-activity-group-id="ALL">All Groups</div>`;
 
   for (const g of state.groups) {
     const isActive = state.activeActivityGroupFilter === g.id;
-    html += `<div class="filter-chip ${isActive ? 'active' : ''}" onclick="filterActivityByGroup('${g.id}')">${escapeHtml(g.name)}</div>`;
+    html += `<div class="filter-chip ${isActive ? 'active' : ''}" data-activity-group-id="${escapeHtml(g.id)}">${escapeHtml(g.name)}</div>`;
   }
   el.activityGroupFilterChips.innerHTML = html;
+  if (!el.activityGroupFilterChips.dataset.delegatedBound) {
+    el.activityGroupFilterChips.dataset.delegatedBound = '1';
+    el.activityGroupFilterChips.addEventListener('click', (e) => {
+      const chip = e.target.closest('.filter-chip[data-activity-group-id]');
+      if (chip) {
+        filterActivityByGroup(chip.dataset.activityGroupId || 'ALL');
+      }
+    });
+  }
 }
 
 function filterActivityByGroup(gid) {
@@ -5071,12 +5090,12 @@ function renderActivityFeed(activities) {
 
     const relTime = formatRelativeTime(act.timestamp);
     const amountHtml = act.amount
-      ? `<div class="activity-amount">${act.amount}</div>`
+      ? `<div class="activity-amount">${escapeHtml(act.amount)}</div>`
       : '';
 
     html += `
-      <div class="activity-item" onclick="openGroupDetail('${act.groupId}')">
-        <div class="activity-icon-col">${act.icon || '🧾'}</div>
+      <div class="activity-item" data-group-id="${escapeHtml(act.groupId || '')}">
+        <div class="activity-icon-col">${escapeHtml(act.icon || '🧾')}</div>
         <div class="activity-content">
           <div class="activity-title">${escapeHtml(act.title)}</div>
           <div class="activity-subtitle">${escapeHtml(act.subtitle)}</div>
@@ -5092,6 +5111,15 @@ function renderActivityFeed(activities) {
   }
 
   el.activityListContainer.innerHTML = html;
+  if (!el.activityListContainer.dataset.delegatedBound) {
+    el.activityListContainer.dataset.delegatedBound = '1';
+    el.activityListContainer.addEventListener('click', (e) => {
+      const item = e.target.closest('.activity-item[data-group-id]');
+      if (item && item.dataset.groupId) {
+        openGroupDetail(item.dataset.groupId);
+      }
+    });
+  }
 }
 
 // -------------------------------------------------------------

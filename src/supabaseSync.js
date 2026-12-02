@@ -11,6 +11,13 @@ const http = require('node:http');
 const https = require('node:https');
 const { compareHLC } = require('./hlc');
 const expenses = require('./expenses');
+const {
+  isDirectConversationParticipant,
+  encryptMessageForCloud,
+  decryptMessageFromCloud,
+  encryptExpenseForCloud,
+  decryptExpenseFromCloud,
+} = require('./messageCrypto');
 
 const CONFIG_PATH = path.join(__dirname, '..', 'data', 'supabase_config.json');
 
@@ -108,8 +115,8 @@ class SupabaseSyncManager {
 
     const cleanUrl = this._normalizeUrl(url);
     const cleanKey = (anonKey || '').trim();
-    if (!cleanUrl || !cleanUrl.startsWith('http') || !cleanKey) {
-      return { success: false, error: 'Valid Supabase Project URL (https://...) and Anon Key are required.' };
+    if (!cleanUrl || !cleanUrl.startsWith('https://') || !cleanKey) {
+      return { success: false, error: 'Valid HTTPS Supabase Project URL (https://...) and Anon Key are required.' };
     }
 
     this.config.enabled = true;
@@ -208,11 +215,12 @@ class SupabaseSyncManager {
             );
             if (!Array.isArray(expRows) || expRows.length === 0) break;
 
-            for (const row of expRows) {
+            const decExpRows = expRows.map((row) => {
               const u = row.updated_hlc || row.hlc || '';
               if (compareHLC(u, maxPullHlc) > 0) maxPullHlc = u;
-            }
-            totalMerged += expenses.mergeExpensesBatch(gid, expRows, this.hlcClock);
+              return decryptExpenseFromCloud(row, gid, baseUrl, this.config.anonKey);
+            });
+            totalMerged += expenses.mergeExpensesBatch(gid, decExpRows, this.hlcClock);
             expenses.updateSyncCheckpoint(gid, CP_PULL, maxPullHlc);
             if (expRows.length < 500) moreExp = false;
           }
@@ -226,10 +234,11 @@ class SupabaseSyncManager {
             );
             if (!Array.isArray(msgRows) || msgRows.length === 0) break;
 
-            for (const m of msgRows) {
+            const decMsgRows = msgRows.map((m) => {
               if (compareHLC(m.hlc || '', maxMsgHlc) > 0) maxMsgHlc = m.hlc;
-            }
-            totalMerged += expenses.mergeMessagesBatch(gid, msgRows, this.hlcClock);
+              return decryptMessageFromCloud(m, gid, baseUrl, this.config.anonKey);
+            });
+            totalMerged += expenses.mergeMessagesBatch(gid, decMsgRows, this.hlcClock);
             expenses.updateSyncCheckpoint(gid, CP_MSG_PULL, maxMsgHlc);
             if (msgRows.length < 500) moreMsg = false;
           }
@@ -250,9 +259,9 @@ class SupabaseSyncManager {
         const grouped = {};
         for (const m of dmRows) {
           if (compareHLC(m.hlc || '', maxDmHlc) > 0) maxDmHlc = m.hlc;
-          if (m.group_id) {
+          if (m.group_id && isDirectConversationParticipant(m.group_id, this.deviceId)) {
             if (!grouped[m.group_id]) grouped[m.group_id] = [];
-            grouped[m.group_id].push(m);
+            grouped[m.group_id].push(decryptMessageFromCloud(m, m.group_id, baseUrl, this.config.anonKey));
           }
         }
         for (const [cid, list] of Object.entries(grouped)) {
@@ -292,7 +301,7 @@ class SupabaseSyncManager {
         for (const exp of localExps) {
           const u = exp.updated_hlc || exp.hlc || '';
           if (pushHlc === ZERO_HLC || compareHLC(u, pushHlc) > 0) {
-            toPushExp.push({
+            toPushExp.push(encryptExpenseForCloud({
               id: exp.id,
               group_id: gid,
               description: exp.description,
@@ -305,7 +314,7 @@ class SupabaseSyncManager {
               hlc: exp.hlc || u,
               deleted: exp.deleted ? 1 : 0,
               updated_hlc: u,
-            });
+            }, gid, baseUrl, this.config.anonKey));
             if (compareHLC(u, maxPushedHlc) > 0) maxPushedHlc = u;
           }
         }
@@ -322,7 +331,7 @@ class SupabaseSyncManager {
         let maxPushedMsgHlc = msgPushHlc;
         for (const m of localMsgs) {
           if (msgPushHlc === ZERO_HLC || compareHLC(m.hlc || '', msgPushHlc) > 0) {
-            toPushMsgs.push(m);
+            toPushMsgs.push(encryptMessageForCloud(m, gid, baseUrl, this.config.anonKey));
             if (compareHLC(m.hlc || '', maxPushedMsgHlc) > 0) maxPushedMsgHlc = m.hlc;
           }
         }
@@ -338,10 +347,11 @@ class SupabaseSyncManager {
       const toPushDms = [];
       let maxPushedDmHlc = dmPushHlc;
       for (const dmId of dmIds) {
+        if (!isDirectConversationParticipant(dmId, this.deviceId)) continue;
         const dmMsgs = expenses.listMessages(dmId);
         for (const m of dmMsgs) {
           if (dmPushHlc === ZERO_HLC || compareHLC(m.hlc || '', dmPushHlc) > 0) {
-            toPushDms.push(m);
+            toPushDms.push(encryptMessageForCloud(m, dmId, baseUrl, this.config.anonKey));
             if (compareHLC(m.hlc || '', maxPushedDmHlc) > 0) maxPushedDmHlc = m.hlc;
           }
         }

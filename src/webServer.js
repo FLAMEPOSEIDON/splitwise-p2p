@@ -188,18 +188,43 @@ class WebServer {
     });
   }
 
+  _isAllowedOrigin(origin) {
+    if (!origin) return false;
+    try {
+      const u = new URL(origin);
+      const h = u.hostname.toLowerCase();
+      if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return true;
+      return getLocalIPs().includes(h);
+    } catch {
+      return false;
+    }
+  }
+
   _handleRequest(req, res, isHttps) {
     const parsed = url.parse(req.url, true);
     const pathname = parsed.pathname;
 
-    // CORS Headers for local network discovery & testing
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+
+    const reqOrigin = req.headers.origin;
+    if (reqOrigin && this._isAllowedOrigin(reqOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    }
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
+      return;
+    }
+
+    if (!isHttps && pathname.startsWith('/api/')) {
+      res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'HTTPS is required for API endpoints' }));
       return;
     }
 
@@ -243,11 +268,20 @@ class WebServer {
     };
 
     const parseBody = (callback) => {
+      const MAX_BODY_BYTES = 5 * 1024 * 1024;
       let body = '';
+      let aborted = false;
       req.on('data', (chunk) => {
+        if (aborted) return;
         body += chunk;
+        if (Buffer.byteLength(body, 'utf8') > MAX_BODY_BYTES) {
+          aborted = true;
+          req.destroy();
+          callback(new Error('Request body too large'));
+        }
       });
       req.on('end', () => {
+        if (aborted) return;
         try {
           const parsed = body ? JSON.parse(body) : {};
           callback(null, parsed);
@@ -895,8 +929,14 @@ class WebServer {
 
   _handleStaticFile(req, res, pathname) {
     let filePath = pathname === '/' ? '/index.html' : pathname;
+    const publicRoot = path.resolve(PUBLIC_DIR);
     const safePath = path.normalize(filePath).replace(/^(\.\.[\/\\])+/, '');
-    const fullPath = path.join(PUBLIC_DIR, safePath);
+    const fullPath = path.resolve(path.join(publicRoot, safePath));
+    if (fullPath !== publicRoot && !fullPath.startsWith(publicRoot + path.sep)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('Forbidden');
+      return;
+    }
 
     if (!fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
       // Fallback to index.html for SPA client-side routing

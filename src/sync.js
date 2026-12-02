@@ -144,8 +144,11 @@ class Sync {
    * have in common, then request their data for those groups.
    */
   _onHello(ws, msg) {
+    if (!msg.deviceId || !Array.isArray(msg.groups)) return;
     const myGroups = new Set(listGroups().map((g) => g.id));
     const sharedGroupIds = msg.groups.filter((gid) => myGroups.has(gid));
+    ws._peerDeviceId = msg.deviceId;
+    ws._authorizedGroupIds = new Set(sharedGroupIds);
 
     // Reply with our HELLO too, in case this peer connected to us
     // (not the other way around).
@@ -175,10 +178,12 @@ class Sync {
    * Peer asked us for everything since certain checkpoints. Send it.
    */
   _onSyncRequest(ws, msg) {
+    if (!ws._authorizedGroupIds || !Array.isArray(msg.groups)) return;
     const payload = { type: 'SYNC_DATA', deviceId: this.deviceId, groups: {} };
 
     for (const groupId of msg.groups) {
-      const since = msg.checkpoints[groupId] || '000000000000000-0000-0000';
+      if (!ws._authorizedGroupIds.has(groupId)) continue;
+      const since = (msg.checkpoints && msg.checkpoints[groupId]) || '000000000000000-0000-0000';
 
       const members = listMembers(groupId);
       const expenses = listExpenses(groupId, { includeDeleted: true }).filter(
@@ -196,9 +201,11 @@ class Sync {
    * Received actual data from a peer — merge it into our local DB.
    */
   _onSyncData(ws, msg) {
+    if (!ws._authorizedGroupIds || !msg.groups) return;
     let mergedCount = 0;
 
     for (const [groupId, data] of Object.entries(msg.groups)) {
+      if (!ws._authorizedGroupIds.has(groupId)) continue;
       const localGroup = getGroup(groupId);
       if (localGroup && localGroup.name === '(syncing...)' && data.info) {
         updateGroupInfo(groupId, data.info.name, data.info.created_by, data.info.created_at);

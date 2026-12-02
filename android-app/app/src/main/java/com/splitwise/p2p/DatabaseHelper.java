@@ -150,6 +150,11 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                     "frequency TEXT NOT NULL, " +
                     "next_due_date TEXT NOT NULL, " +
                     "created_at TEXT NOT NULL);");
+            db.execSQL("CREATE TABLE IF NOT EXISTS trusted_peers (" +
+                    "device_id TEXT PRIMARY KEY, " +
+                    "public_key TEXT NOT NULL, " +
+                    "first_seen_at TEXT NOT NULL, " +
+                    "last_seen_at TEXT NOT NULL);");
         } catch (Exception ignored) {}
     }
 
@@ -1782,6 +1787,66 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         }
         String suffix = "_" + myDeviceId;
         return convId.endsWith(suffix) && convId.length() > ("dm_".length() + suffix.length());
+    }
+
+    public static String extractOtherDmParticipant(String convId, String myDeviceId) {
+        if (!isDirectConversationParticipant(convId, myDeviceId)) return null;
+        String prefix = "dm_" + myDeviceId + "_";
+        if (convId.startsWith(prefix)) {
+            return convId.substring(prefix.length());
+        }
+        String suffix = "_" + myDeviceId;
+        return convId.substring(3, convId.length() - suffix.length());
+    }
+
+    public synchronized boolean pinOrVerifyPeerPublicKey(String remoteDeviceId, String publicKeyBase64) {
+        if (remoteDeviceId == null || remoteDeviceId.trim().isEmpty()
+                || publicKeyBase64 == null || publicKeyBase64.trim().isEmpty()) {
+            return false;
+        }
+        if (DeviceIdentity.parseP256PublicKey(publicKeyBase64) == null) {
+            return false;
+        }
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        String now = nowIso();
+        try (Cursor c = db.rawQuery(
+                "SELECT public_key FROM trusted_peers WHERE device_id = ?",
+                new String[]{remoteDeviceId.trim()})) {
+            if (c.moveToFirst()) {
+                String existing = c.getString(0);
+                if (!publicKeyBase64.trim().equals(existing)) {
+                    return false;
+                }
+                ContentValues cv = new ContentValues();
+                cv.put("last_seen_at", now);
+                db.update("trusted_peers", cv, "device_id = ?", new String[]{remoteDeviceId.trim()});
+                return true;
+            }
+        } catch (Exception e) {
+            return false;
+        }
+        ContentValues cv = new ContentValues();
+        cv.put("device_id", remoteDeviceId.trim());
+        cv.put("public_key", publicKeyBase64.trim());
+        cv.put("first_seen_at", now);
+        cv.put("last_seen_at", now);
+        db.insertWithOnConflict("trusted_peers", null, cv, SQLiteDatabase.CONFLICT_IGNORE);
+        return true;
+    }
+
+    public String getTrustedPeerPublicKey(String remoteDeviceId) {
+        if (remoteDeviceId == null || remoteDeviceId.trim().isEmpty()) return null;
+        SQLiteDatabase db = getReadableDatabase();
+        ensureChatAndInviteTables(db);
+        try (Cursor c = db.rawQuery(
+                "SELECT public_key FROM trusted_peers WHERE device_id = ?",
+                new String[]{remoteDeviceId.trim()})) {
+            if (c.moveToFirst()) {
+                return c.getString(0);
+            }
+        } catch (Exception ignored) {}
+        return null;
     }
 
     public boolean isDeviceMemberOfGroup(String groupId, String myDeviceId) {
