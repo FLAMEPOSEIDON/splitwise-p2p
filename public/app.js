@@ -2470,6 +2470,100 @@ function openTotalMonthPickerModal() {
   openModal('modal-total-month-picker');
 }
 
+function openMonthBillsModal(ym) {
+  const titleEl = document.getElementById('month-bills-modal-title');
+  const summaryEl = document.getElementById('month-bills-summary-row');
+  const listEl = document.getElementById('month-bills-list');
+  if (!titleEl || !summaryEl || !listEl || !state.currentGroupData) return;
+
+  const data = state.currentGroupData;
+  const members = data.members || [];
+  const memberMap = buildDisambiguatedMemberMap(members);
+  const myDeviceId = state.info && state.info.deviceId;
+  const myMember = myDeviceId ? members.find((m) => m.device_id === myDeviceId) : null;
+  const myMemberId = myMember ? myMember.id : null;
+
+  const { monthMap } = buildGroupMonthlyAnalytics(data.expenses || [], members, myMemberId);
+  const bucket = monthMap.get(ym);
+  const spend = bucket ? Math.round(bucket.totalSpend * 100) / 100 : 0;
+  const share = bucket ? Math.round(bucket.yourShare * 100) / 100 : 0;
+  const bills = bucket ? [...bucket.expenses] : [];
+
+  bills.sort((a, b) => {
+    const da = String(a.date || a.timestamp || '');
+    const db = String(b.date || b.timestamp || '');
+    return db.localeCompare(da);
+  });
+
+  const periodTitle = formatMonthLongYear(ym);
+  titleEl.textContent = `🧾 ${periodTitle} Bills`;
+  summaryEl.innerHTML = `
+    <div class="month-bill-pill">
+      <div class="month-bill-pill-label">Total spent</div>
+      <div class="month-bill-pill-val">${formatMoney(spend)}</div>
+    </div>
+    <div class="month-bill-pill">
+      <div class="month-bill-pill-label">Your share</div>
+      <div class="month-bill-pill-val">${formatMoney(share)}</div>
+    </div>
+    <div class="month-bill-pill" style="flex: 0.7 1 70px;">
+      <div class="month-bill-pill-label">Bills</div>
+      <div class="month-bill-pill-val">${bills.length}</div>
+    </div>
+  `;
+
+  if (bills.length === 0) {
+    listEl.innerHTML = `
+      <div class="empty-state" style="padding: 24px 12px;">
+        <div class="empty-state-icon" style="font-size: 2.2rem;">📭</div>
+        <h3 style="font-size: 1rem;">No Bills in ${escapeHtml(periodTitle)}</h3>
+        <p style="font-size: 0.82rem; margin-bottom: 0;">No expenses were recorded for this month.</p>
+      </div>
+    `;
+  } else {
+    listEl.innerHTML = bills
+      .map((e) => {
+        const cat = e.category || 'General';
+        const icon = CATEGORY_ICONS[cat] || '🧾';
+        const dLabel = e.date ? formatDate(e.date) : '';
+        let paidByName = '';
+        if (typeof e.paid_by === 'string' && e.paid_by.startsWith('[')) {
+          paidByName = 'Multiple people';
+        } else if (e.paid_by) {
+          paidByName = memberMap[e.paid_by] || '';
+        }
+        const metaParts = [cat];
+        if (paidByName) metaParts.push(`Paid by ${paidByName}`);
+        if (dLabel) metaParts.push(dLabel);
+        return `
+          <div class="recurring-row-card" data-month-bill-id="${escapeHtml(e.id)}" style="cursor: pointer;">
+            <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+              <span style="font-size: 1.08rem; flex-shrink: 0;">${icon}</span>
+              <div style="min-width: 0;">
+                <div style="font-size: 0.88rem; font-weight: 700; overflow-wrap: anywhere;">${escapeHtml(e.description || 'Expense')}</div>
+                <div style="font-size: 0.72rem; color: var(--text-muted);">${escapeHtml(metaParts.join(' • '))}</div>
+              </div>
+            </div>
+            <span style="font-size: 0.9rem; font-weight: 700; color: var(--text); white-space: nowrap; font-variant-numeric: tabular-nums;">${formatMoney(e.amount)}</span>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  if (!listEl.dataset.delegatedBound) {
+    listEl.dataset.delegatedBound = '1';
+    listEl.addEventListener('click', (ev) => {
+      const row = ev.target.closest('[data-month-bill-id]');
+      if (!row || !row.dataset.monthBillId) return;
+      closeModal('modal-month-bills');
+      openEditExpenseModal(row.dataset.monthBillId);
+    });
+  }
+
+  openModal('modal-month-bills');
+}
+
 (function bindTotalPickerModalEvents() {
   const yearPillsEl = document.getElementById('total-picker-year-pills');
   const monthGridEl = document.getElementById('total-picker-month-grid');
@@ -2777,14 +2871,10 @@ function renderTotalTab(expenses, members, balances) {
       const clickedYm = btn.dataset.totalBarYm;
       if (!clickedYm) return;
       triggerHaptic();
-      // Clicking the already active bar opens the full year/month history picker popup
-      if (!isAllMode && clickedYm === selYm) {
-        openTotalMonthPickerModal();
-        return;
-      }
       state.totalPeriodMode = 'MONTH';
       state.totalSelectedYearMonth = clickedYm;
       renderTotalTab(expenses, members, balances);
+      openMonthBillsModal(clickedYm);
     });
   });
 

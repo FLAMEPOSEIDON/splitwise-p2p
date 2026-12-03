@@ -3515,3 +3515,46 @@ body.group-chat-active.keyboard-open .bottom-nav {
     font-size: 0.79rem;
   }
 }
+
+/* Monthly Bills Modal (Bar Click Drilldown) */
+.month-bills-modal-content {
+  max-width: 480px;
+}
+
+.month-bills-summary-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.month-bill-pill {
+  flex: 1 1 110px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+}
+
+.month-bill-pill-label {
+  font-size: 0.7rem;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+}
+
+.month-bill-pill-val {
+  font-size: 0.96rem;
+  font-weight: 800;
+  color: var(--cyan);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.month-bills-list {
+  max-height: 55vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
