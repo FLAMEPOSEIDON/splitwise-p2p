@@ -2698,31 +2698,6 @@ function renderTotalTab(expenses, members, balances) {
   const nextDisabled = isAllMode || selYm >= maxNavigableYm;
   const dockMonthLabel = isAllMode ? formatMonthLongYear(maxNavigableYm) : formatMonthLongYear(selYm);
 
-  const sortedPeriodExpenses = [...spendExpenses].sort((a, b) => {
-    const da = String(a.date || a.timestamp || '');
-    const db = String(b.date || b.timestamp || '');
-    return db.localeCompare(da);
-  });
-  const periodBillsHtml = sortedPeriodExpenses
-    .map((e) => {
-      const cat = e.category || 'General';
-      const icon = CATEGORY_ICONS[cat] || '🧾';
-      const dLabel = e.date ? formatDate(e.date) : '';
-      return `
-        <div class="recurring-row-card" data-total-exp-id="${escapeHtml(e.id)}" style="cursor: pointer;">
-          <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
-            <span style="font-size: 1.05rem; flex-shrink: 0;">${icon}</span>
-            <div style="min-width: 0;">
-              <div style="font-size: 0.86rem; font-weight: 700; overflow-wrap: anywhere;">${escapeHtml(e.description || 'Expense')}</div>
-              <div style="font-size: 0.72rem; color: var(--text-muted);">${escapeHtml(cat)}${dLabel ? ` • ${escapeHtml(dLabel)}` : ''}</div>
-            </div>
-          </div>
-          <span style="font-size: 0.88rem; font-weight: 700; color: var(--text); white-space: nowrap; font-variant-numeric: tabular-nums;">${formatMoney(e.amount)}</span>
-        </div>
-      `;
-    })
-    .join('');
-
   container.innerHTML = `
     <div class="total-spend-hero">
       <div class="total-spend-group-title">${escapeHtml(groupName)}</div>
@@ -2779,16 +2754,6 @@ function renderTotalTab(expenses, members, balances) {
           <h4 style="font-size: 0.92rem; margin: 0;">👥 Member Spend &amp; Share</h4>
         </div>
         ${memberRowsHtml}
-      </div>
-    ` : ''}
-
-    ${sortedPeriodExpenses.length > 0 ? `
-      <div class="category-breakdown-card" style="margin-top: 0; margin-bottom: 14px;">
-        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;">
-          <h4 style="font-size: 0.92rem; margin: 0;">🧾 ${escapeHtml(isAllMode ? 'All Expenses' : `Bills in ${formatMonthLongYear(selYm)}`)}</h4>
-          <span style="font-size: 0.72rem; color: var(--text-dim);">${sortedPeriodExpenses.length} total</span>
-        </div>
-        ${periodBillsHtml}
       </div>
     ` : ''}
 
@@ -2868,13 +2833,6 @@ function renderTotalTab(expenses, members, balances) {
       openTotalMonthPickerModal();
     });
   }
-  container.querySelectorAll('[data-total-exp-id]').forEach((row) => {
-    row.addEventListener('click', () => {
-      if (row.dataset.totalExpId) {
-        openEditExpenseModal(row.dataset.totalExpId);
-      }
-    });
-  });
 }
 
 async function loadRecurringExpenses(groupId) {
