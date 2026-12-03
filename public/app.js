@@ -2170,13 +2170,13 @@ function renderBalancesAndSettlements(balances, settlements, members, expenses =
                             <div class="member-debt-text">${labelHtml}</div>
                             ${
                               hasBreakdown
-                                ? `<button type="button" class="btn-why-pill" aria-expanded="${isBreakdownOpen ? 'true' : 'false'}" onclick="event.stopPropagation(); toggleSettlementBreakdown('${breakdownId}', '${escapeHtml(breakdownKey)}', this)">${isBreakdownOpen ? 'Hide ▴' : 'Why? ▾'}</button>`
+                                ? `<button type="button" class="btn-why-pill" aria-expanded="${isBreakdownOpen ? 'true' : 'false'}" data-breakdown-id="${escapeHtml(breakdownId)}" data-breakdown-key="${escapeHtml(breakdownKey)}">${isBreakdownOpen ? 'Hide ▴' : 'Why? ▾'}</button>`
                                 : ''
                             }
                           </div>
                           <div class="member-debt-actions">
                             <span class="member-debt-amount">${formatMoney(s.amount)}</span>
-                            <button type="button" class="btn btn-primary btn-sm" onclick="event.stopPropagation(); promptSettleUp('${s.from}', '${s.to}', ${s.amount}, '${escapeHtml(fromName)}', '${escapeHtml(toName)}')">Settle ₹</button>
+                            <button type="button" class="btn btn-primary btn-sm btn-settle-row" data-settle-from="${escapeHtml(s.from)}" data-settle-to="${escapeHtml(s.to)}" data-settle-amt="${s.amount}" data-settle-from-name="${escapeHtml(fromName)}" data-settle-to-name="${escapeHtml(toName)}">Settle ₹</button>
                           </div>
                         </div>
                         ${breakdownHtml}
@@ -2205,6 +2205,29 @@ function renderBalancesAndSettlements(balances, settlements, members, expenses =
         })
         .join('');
     }
+  }
+
+  if (el.settlementsListContainer && !el.settlementsListContainer.dataset.delegatedBound) {
+    el.settlementsListContainer.dataset.delegatedBound = '1';
+    el.settlementsListContainer.addEventListener('click', (e) => {
+      const whyBtn = e.target.closest('.btn-why-pill[data-breakdown-id]');
+      if (whyBtn) {
+        e.stopPropagation();
+        toggleSettlementBreakdown(whyBtn.dataset.breakdownId || '', whyBtn.dataset.breakdownKey || '', whyBtn);
+        return;
+      }
+      const settleBtn = e.target.closest('.btn-settle-row[data-settle-from]');
+      if (settleBtn) {
+        e.stopPropagation();
+        promptSettleUp(
+          settleBtn.dataset.settleFrom || '',
+          settleBtn.dataset.settleTo || '',
+          parseFloat(settleBtn.dataset.settleAmt) || 0,
+          settleBtn.dataset.settleFromName || '',
+          settleBtn.dataset.settleToName || ''
+        );
+      }
+    });
   }
 
   if (el.balancesListContainer) {
@@ -2672,8 +2695,33 @@ function renderTotalTab(expenses, members, balances) {
     })
     .join('');
 
-  const nextDisabled = !isAllMode && selYm >= maxNavigableYm;
+  const nextDisabled = isAllMode || selYm >= maxNavigableYm;
   const dockMonthLabel = isAllMode ? formatMonthLongYear(maxNavigableYm) : formatMonthLongYear(selYm);
+
+  const sortedPeriodExpenses = [...spendExpenses].sort((a, b) => {
+    const da = String(a.date || a.timestamp || '');
+    const db = String(b.date || b.timestamp || '');
+    return db.localeCompare(da);
+  });
+  const periodBillsHtml = sortedPeriodExpenses
+    .map((e) => {
+      const cat = e.category || 'General';
+      const icon = CATEGORY_ICONS[cat] || '🧾';
+      const dLabel = e.date ? formatDate(e.date) : '';
+      return `
+        <div class="recurring-row-card" data-total-exp-id="${escapeHtml(e.id)}" style="cursor: pointer;">
+          <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+            <span style="font-size: 1.05rem; flex-shrink: 0;">${icon}</span>
+            <div style="min-width: 0;">
+              <div style="font-size: 0.86rem; font-weight: 700; overflow-wrap: anywhere;">${escapeHtml(e.description || 'Expense')}</div>
+              <div style="font-size: 0.72rem; color: var(--text-muted);">${escapeHtml(cat)}${dLabel ? ` • ${escapeHtml(dLabel)}` : ''}</div>
+            </div>
+          </div>
+          <span style="font-size: 0.88rem; font-weight: 700; color: var(--text); white-space: nowrap; font-variant-numeric: tabular-nums;">${formatMoney(e.amount)}</span>
+        </div>
+      `;
+    })
+    .join('');
 
   container.innerHTML = `
     <div class="total-spend-hero">
@@ -2731,6 +2779,16 @@ function renderTotalTab(expenses, members, balances) {
           <h4 style="font-size: 0.92rem; margin: 0;">👥 Member Spend &amp; Share</h4>
         </div>
         ${memberRowsHtml}
+      </div>
+    ` : ''}
+
+    ${sortedPeriodExpenses.length > 0 ? `
+      <div class="category-breakdown-card" style="margin-top: 0; margin-bottom: 14px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;">
+          <h4 style="font-size: 0.92rem; margin: 0;">🧾 ${escapeHtml(isAllMode ? 'All Expenses' : `Bills in ${formatMonthLongYear(selYm)}`)}</h4>
+          <span style="font-size: 0.72rem; color: var(--text-dim);">${sortedPeriodExpenses.length} total</span>
+        </div>
+        ${periodBillsHtml}
       </div>
     ` : ''}
 
@@ -2810,6 +2868,13 @@ function renderTotalTab(expenses, members, balances) {
       openTotalMonthPickerModal();
     });
   }
+  container.querySelectorAll('[data-total-exp-id]').forEach((row) => {
+    row.addEventListener('click', () => {
+      if (row.dataset.totalExpId) {
+        openEditExpenseModal(row.dataset.totalExpId);
+      }
+    });
+  });
 }
 
 async function loadRecurringExpenses(groupId) {
@@ -2829,11 +2894,20 @@ async function loadRecurringExpenses(groupId) {
             <div style="font-size: 0.88rem; font-weight: 700;">${escapeHtml(r.description)} • ${formatMoney(r.amount)}</div>
             <div style="font-size: 0.75rem; color: var(--text-muted);">${r.frequency === 'WEEKLY' ? 'Weekly' : 'Monthly'} • Next: ${formatDate(r.next_due_date)}</div>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="deleteRecurringSchedule('${escapeHtml(r.id)}', '${escapeHtml(groupId)}')" style="color: var(--rose); padding: 4px 8px;">✕</button>
+          <button type="button" class="btn btn-secondary btn-sm btn-del-recurring" data-rec-id="${escapeHtml(r.id)}" data-group-id="${escapeHtml(groupId)}" style="color: var(--rose); padding: 4px 8px;">✕</button>
         </div>
       `).join('')}
     </div>
   `;
+  if (!container.dataset.delegatedBound) {
+    container.dataset.delegatedBound = '1';
+    container.addEventListener('click', (e) => {
+      const btn = e.target.closest('.btn-del-recurring');
+      if (btn) {
+        deleteRecurringSchedule(btn.dataset.recId || '', btn.dataset.groupId || '');
+      }
+    });
+  }
 }
 
 window.deleteRecurringSchedule = async function(recId, groupId) {
@@ -2890,12 +2964,22 @@ function renderMembersList(members, groupId) {
           <div style="font-size: 0.75rem; color: var(--text-dim); font-family: monospace;">Device: ${(m.device_id || 'local').slice(0, 8)}${isPlaceholder ? ' • offline slot' : ''}</div>
         </div>
       </div>
-      ${isPlaceholder ? `<button type="button" class="btn btn-secondary btn-sm" onclick="claimExistingMember('${groupId}', '${m.id}', '${escapeHtml(m.name)}')" style="font-size: 0.72rem; padding: 4px 8px;">🔗 This is me</button>` : ''}
+      ${isPlaceholder ? `<button type="button" class="btn btn-secondary btn-sm btn-claim-member" data-group-id="${escapeHtml(groupId)}" data-member-id="${escapeHtml(m.id)}" data-member-name="${escapeHtml(m.name)}" style="font-size: 0.72rem; padding: 4px 8px;">🔗 This is me</button>` : ''}
     </div>
   `;
       }
     )
     .join('');
+
+  if (!el.membersListContainer.dataset.delegatedBound) {
+    el.membersListContainer.dataset.delegatedBound = '1';
+    el.membersListContainer.addEventListener('click', (e) => {
+      const btn = e.target.closest('.btn-claim-member');
+      if (btn) {
+        claimExistingMember(btn.dataset.groupId || '', btn.dataset.memberId || '', btn.dataset.memberName || '');
+      }
+    });
+  }
 
   // Discovered nearby friends to invite to group
   const nearbyContainer = document.getElementById('group-nearby-invite-list');
@@ -2923,12 +3007,21 @@ function renderMembersList(members, groupId) {
                 <div style="font-size: 0.72rem; color: var(--text-dim);">${escapeHtml(p.type || 'Quick Share')}</div>
               </div>
             </div>
-            <button class="btn btn-primary btn-sm" onclick="sendInviteToPeer('${groupId}', '${escapeHtml(p.deviceId || '')}', '${escapeHtml(pName)}')">
+            <button class="btn btn-primary btn-sm btn-invite-peer" data-group-id="${escapeHtml(groupId)}" data-peer-device-id="${escapeHtml(p.deviceId || '')}" data-peer-name="${escapeHtml(pName)}">
               ➕ Add to Group
             </button>
           </div>
         `;
       }).join('');
+    }
+    if (!nearbyContainer.dataset.delegatedBound) {
+      nearbyContainer.dataset.delegatedBound = '1';
+      nearbyContainer.addEventListener('click', (e) => {
+        const btn = e.target.closest('.btn-invite-peer');
+        if (btn) {
+          sendInviteToPeer(btn.dataset.groupId || '', btn.dataset.peerDeviceId || '', btn.dataset.peerName || '');
+        }
+      });
     }
   }
 }
@@ -4601,7 +4694,7 @@ function renderChatConversationChips(selectedConvId, autoSelect = true) {
       <div class="chat-conv-chip ${isSelected ? 'active' : ''}" 
            data-conv-id="${escapeHtml(g.id)}" 
            data-conv-type="GROUP"
-           onclick="selectChatConversation('${escapeHtml(g.id)}', 'GROUP', '${escapeHtml(g.name)}')">
+           data-conv-title="${escapeHtml(g.name)}">
         <span>👥</span>
         <span>${escapeHtml(g.name)}</span>
         ${badge}
@@ -4623,7 +4716,7 @@ function renderChatConversationChips(selectedConvId, autoSelect = true) {
       <div class="chat-conv-chip ${isSelected ? 'active' : ''}" 
            data-conv-id="${escapeHtml(dmId)}" 
            data-conv-type="DIRECT"
-           onclick="selectChatConversation('${escapeHtml(dmId)}', 'DIRECT', '${escapeHtml(pName)}')">
+           data-conv-title="${escapeHtml(pName)}">
         <span class="${dotClass}"></span>
         <span>${tagIcon}</span>
         <span>${escapeHtml(pName)}</span>
@@ -4633,6 +4726,15 @@ function renderChatConversationChips(selectedConvId, autoSelect = true) {
   });
 
   chipsContainer.innerHTML = html;
+  if (!chipsContainer.dataset.delegatedBound) {
+    chipsContainer.dataset.delegatedBound = '1';
+    chipsContainer.addEventListener('click', (e) => {
+      const chip = e.target.closest('.chat-conv-chip[data-conv-id]');
+      if (chip) {
+        selectChatConversation(chip.dataset.convId || '', chip.dataset.convType || 'GROUP', chip.dataset.convTitle || '');
+      }
+    });
+  }
 
   if (!autoSelect) {
     updateActiveDirectChatHeaderStatus();
