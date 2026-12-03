@@ -1205,6 +1205,25 @@
     </div>
   </div>
 
+  <!-- MODAL: Totals Month & Year History Picker -->
+  <div class="modal-overlay" id="modal-total-month-picker">
+    <div class="modal-content total-cal-modal-content">
+      <div class="modal-header">
+        <h3 class="modal-title" id="total-picker-title">📅 Spending History</h3>
+        <button class="btn-close" data-close="modal-total-month-picker">&times;</button>
+      </div>
+      <div class="total-cal-year-bar">
+        <button type="button" class="btn-cal-year-nav" id="btn-total-picker-prev-year" aria-label="Previous year">‹</button>
+        <div class="total-cal-year-pills" id="total-picker-year-pills"></div>
+        <button type="button" class="btn-cal-year-nav" id="btn-total-picker-next-year" aria-label="Next year">›</button>
+      </div>
+      <div class="total-cal-month-grid" id="total-picker-month-grid"></div>
+      <div class="total-cal-footer">
+        <button type="button" class="btn btn-secondary btn-sm btn-block" id="btn-total-picker-all-time">All time (All Data)</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification -->
   <div class="toast" id="toast">Update saved</div>
 

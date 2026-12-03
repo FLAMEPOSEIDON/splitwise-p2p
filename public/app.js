@@ -43,6 +43,9 @@ const state = {
   simplifyDebts: localStorage.getItem('settlemint_simplify_debts') === 'true',
   expandedMemberIds: new Set(),
   expandedBreakdownKeys: new Set(),
+  totalPeriodMode: 'MONTH', // 'MONTH' or 'ALL'
+  totalSelectedYearMonth: '',
+  totalPickerYear: new Date().getFullYear(),
 };
 
 const CATEGORY_ICONS = {
@@ -1662,6 +1665,9 @@ async function openGroupDetail(groupId) {
   state.activeGroupId = groupId;
   state.categoryFilter = 'ALL';
   state.searchQuery = '';
+  state.totalPeriodMode = 'MONTH';
+  state.totalSelectedYearMonth = getCurrentYearMonth();
+  state.totalPickerYear = new Date().getFullYear();
   if (el.expenseSearchInput) el.expenseSearchInput.value = '';
 
   document.querySelectorAll('.filter-chip').forEach((c) => {
@@ -2273,21 +2279,275 @@ function renderCategoryBreakdown(expenses) {
   `;
 }
 
+function getCurrentYearMonth() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function getExpenseYearMonth(exp) {
+  const raw = String((exp && (exp.date || exp.timestamp)) || '').trim();
+  const m = raw.match(/^(\d{4})-(\d{2})/);
+  if (m) return `${m[1]}-${m[2]}`;
+  if (raw) {
+    const d = new Date(raw);
+    if (!isNaN(d.getTime())) {
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    }
+  }
+  return '';
+}
+
+function shiftYearMonth(ym, deltaMonths) {
+  const [yStr, mStr] = String(ym || getCurrentYearMonth()).split('-');
+  const y = parseInt(yStr, 10) || new Date().getFullYear();
+  const m = (parseInt(mStr, 10) || 1) - 1;
+  const d = new Date(y, m + deltaMonths, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function formatMonthShort(ym, includeYear = false) {
+  const [yStr, mStr] = String(ym || '').split('-');
+  const mIdx = (parseInt(mStr, 10) || 1) - 1;
+  const labels = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEPT', 'OCT', 'NOV', 'DEC'];
+  const lbl = labels[mIdx] || 'MON';
+  return includeYear && yStr ? `${lbl} '${yStr.slice(2)}` : lbl;
+}
+
+function formatMonthLongYear(ym) {
+  const [yStr, mStr] = String(ym || getCurrentYearMonth()).split('-');
+  const mIdx = (parseInt(mStr, 10) || 1) - 1;
+  const names = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  return `${names[mIdx] || 'Month'} ${yStr}`;
+}
+
+function formatCompactCurrency(val) {
+  const n = Number(val) || 0;
+  if (n <= 0) return '₹0';
+  if (n >= 100000) return `₹${(n / 100000).toFixed(1).replace(/\.0$/, '')}L`;
+  if (n >= 1000) return `₹${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  return `₹${Math.round(n)}`;
+}
+
+function buildGroupMonthlyAnalytics(expenses, members, myMemberId) {
+  const monthMap = new Map();
+  const nonDeleted = (expenses || []).filter((e) => !e.deleted);
+  let earliestYm = '';
+  let latestYm = '';
+
+  const ensureBucket = (ym) => {
+    if (!monthMap.has(ym)) {
+      monthMap.set(ym, {
+        ym,
+        totalSpend: 0,
+        yourShare: 0,
+        yourPaid: 0,
+        totalSettled: 0,
+        spendCount: 0,
+        catTotals: {},
+        memberPaid: {},
+        memberShare: {},
+        expenses: [],
+        largestExp: null,
+      });
+    }
+    return monthMap.get(ym);
+  };
+
+  for (const e of nonDeleted) {
+    const ym = getExpenseYearMonth(e) || getCurrentYearMonth();
+    if (!earliestYm || ym < earliestYm) earliestYm = ym;
+    if (!latestYm || ym > latestYm) latestYm = ym;
+    const bucket = ensureBucket(ym);
+
+    const amt = Number(e.amount) || 0;
+    const isPayment =
+      (e.category || '').toLowerCase() === 'payment' ||
+      (e.description || '').toLowerCase().startsWith('payment:');
+    if (isPayment) {
+      bucket.totalSettled += amt;
+      continue;
+    }
+
+    bucket.spendCount += 1;
+    bucket.totalSpend += amt;
+    bucket.expenses.push(e);
+    if (!bucket.largestExp || amt > (Number(bucket.largestExp.amount) || 0)) {
+      bucket.largestExp = e;
+    }
+
+    const cat = e.category || 'General';
+    bucket.catTotals[cat] = (bucket.catTotals[cat] || 0) + amt;
+
+    const { paidMap, shareMap } = parseExpenseFlowsJS(e);
+    for (const [mId, p] of Object.entries(paidMap)) {
+      const v = Number(p) || 0;
+      bucket.memberPaid[mId] = (bucket.memberPaid[mId] || 0) + v;
+      if (myMemberId && mId === myMemberId) bucket.yourPaid += v;
+    }
+    for (const [mId, s] of Object.entries(shareMap)) {
+      const v = Number(s) || 0;
+      bucket.memberShare[mId] = (bucket.memberShare[mId] || 0) + v;
+      if (myMemberId && mId === myMemberId) bucket.yourShare += v;
+    }
+  }
+
+  return { monthMap, earliestYm, latestYm };
+}
+
+function renderTotalMonthPickerModal() {
+  const yearPillsEl = document.getElementById('total-picker-year-pills');
+  const monthGridEl = document.getElementById('total-picker-month-grid');
+  if (!yearPillsEl || !monthGridEl || !state.currentGroupData) return;
+
+  const data = state.currentGroupData;
+  const members = data.members || [];
+  const myDeviceId = state.info && state.info.deviceId;
+  const myMember = myDeviceId ? members.find((m) => m.device_id === myDeviceId) : null;
+  const myMemberId = myMember ? myMember.id : null;
+  const { monthMap, earliestYm, latestYm } = buildGroupMonthlyAnalytics(data.expenses || [], members, myMemberId);
+
+  const curYear = new Date().getFullYear();
+  const minYear = earliestYm ? Math.min(curYear, parseInt(earliestYm.slice(0, 4), 10) || curYear) : curYear;
+  const maxYear = latestYm ? Math.max(curYear, parseInt(latestYm.slice(0, 4), 10) || curYear) : curYear;
+  if (!state.totalPickerYear || state.totalPickerYear < minYear || state.totalPickerYear > maxYear) {
+    state.totalPickerYear = state.totalSelectedYearMonth
+      ? (parseInt(state.totalSelectedYearMonth.slice(0, 4), 10) || curYear)
+      : curYear;
+  }
+
+  const years = [];
+  for (let y = minYear; y <= maxYear; y++) years.push(y);
+  yearPillsEl.innerHTML = years
+    .map((y) => `<button type="button" class="cal-year-pill ${y === state.totalPickerYear ? 'active' : ''}" data-cal-year="${y}">${y}</button>`)
+    .join('');
+
+  const shortMonths = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  monthGridEl.innerHTML = shortMonths
+    .map((mName, idx) => {
+      const ym = `${state.totalPickerYear}-${String(idx + 1).padStart(2, '0')}`;
+      const bucket = monthMap.get(ym);
+      const spend = bucket ? Math.round(bucket.totalSpend * 100) / 100 : 0;
+      const isSelected = state.totalPeriodMode === 'MONTH' && state.totalSelectedYearMonth === ym;
+      return `
+        <button type="button" class="cal-month-cell ${spend > 0 ? 'has-data' : ''} ${isSelected ? 'active' : ''}" data-cal-ym="${ym}">
+          <span class="cal-month-name">${mName}</span>
+          <span class="cal-month-amt">${spend > 0 ? formatCompactCurrency(spend) : '—'}</span>
+        </button>
+      `;
+    })
+    .join('');
+}
+
+function openTotalMonthPickerModal() {
+  const curYear = new Date().getFullYear();
+  state.totalPickerYear = state.totalSelectedYearMonth
+    ? (parseInt(state.totalSelectedYearMonth.slice(0, 4), 10) || curYear)
+    : curYear;
+  renderTotalMonthPickerModal();
+  openModal('modal-total-month-picker');
+}
+
+(function bindTotalPickerModalEvents() {
+  const yearPillsEl = document.getElementById('total-picker-year-pills');
+  const monthGridEl = document.getElementById('total-picker-month-grid');
+  const prevYearBtn = document.getElementById('btn-total-picker-prev-year');
+  const nextYearBtn = document.getElementById('btn-total-picker-next-year');
+  const allTimeBtn = document.getElementById('btn-total-picker-all-time');
+
+  if (yearPillsEl) {
+    yearPillsEl.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-cal-year]');
+      if (!btn) return;
+      state.totalPickerYear = parseInt(btn.dataset.calYear, 10);
+      renderTotalMonthPickerModal();
+    });
+  }
+  if (prevYearBtn) {
+    prevYearBtn.addEventListener('click', () => {
+      state.totalPickerYear = (state.totalPickerYear || new Date().getFullYear()) - 1;
+      renderTotalMonthPickerModal();
+    });
+  }
+  if (nextYearBtn) {
+    nextYearBtn.addEventListener('click', () => {
+      state.totalPickerYear = (state.totalPickerYear || new Date().getFullYear()) + 1;
+      renderTotalMonthPickerModal();
+    });
+  }
+  if (monthGridEl) {
+    monthGridEl.addEventListener('click', (e) => {
+      const cell = e.target.closest('[data-cal-ym]');
+      if (!cell || !state.currentGroupData) return;
+      state.totalPeriodMode = 'MONTH';
+      state.totalSelectedYearMonth = cell.dataset.calYm;
+      closeModal('modal-total-month-picker');
+      triggerHaptic();
+      renderTotalTab(
+        state.currentGroupData.expenses || [],
+        state.currentGroupData.members || [],
+        state.currentGroupData.balances || {}
+      );
+    });
+  }
+  if (allTimeBtn) {
+    allTimeBtn.addEventListener('click', () => {
+      if (!state.currentGroupData) return;
+      state.totalPeriodMode = 'ALL';
+      closeModal('modal-total-month-picker');
+      triggerHaptic();
+      renderTotalTab(
+        state.currentGroupData.expenses || [],
+        state.currentGroupData.members || [],
+        state.currentGroupData.balances || {}
+      );
+    });
+  }
+})();
+
 function renderTotalTab(expenses, members, balances) {
   const container = el.totalTabContainer || document.getElementById('total-tab-container');
   if (!container) return;
 
+  const groupName = (state.currentGroupData && state.currentGroupData.group && state.currentGroupData.group.name) || 'Group';
   const memberMap = buildDisambiguatedMemberMap(members || []);
   const myDeviceId = state.info && state.info.deviceId;
   const myMember = myDeviceId ? (members || []).find((m) => m.device_id === myDeviceId) : null;
   const myMemberId = myMember ? myMember.id : null;
 
-  const nonDeleted = (expenses || []).filter((e) => !e.deleted);
-  const spendExpenses = [];
+  const currentYm = getCurrentYearMonth();
+  if (!state.totalSelectedYearMonth) {
+    state.totalSelectedYearMonth = currentYm;
+  }
+
+  const { monthMap, earliestYm, latestYm } = buildGroupMonthlyAnalytics(expenses, members, myMemberId);
+  const maxNavigableYm = (latestYm && latestYm > currentYm) ? latestYm : currentYm;
+  const selYm = state.totalSelectedYearMonth;
+  const isAllMode = state.totalPeriodMode === 'ALL';
+
+  // Build months shown in the vertical bar chart
+  const barMonths = [];
+  if (isAllMode) {
+    const startYm = earliestYm && earliestYm < shiftYearMonth(maxNavigableYm, -2)
+      ? earliestYm
+      : shiftYearMonth(maxNavigableYm, -2);
+    let cursor = startYm;
+    let guard = 0;
+    while (cursor <= maxNavigableYm && guard < 120) {
+      barMonths.push(cursor);
+      cursor = shiftYearMonth(cursor, 1);
+      guard++;
+    }
+  } else {
+    barMonths.push(shiftYearMonth(selYm, -2), shiftYearMonth(selYm, -1), selYm);
+  }
+
+  // Aggregate metrics for active selection (selected month OR all time)
   let totalSpend = 0;
+  let yourShare = 0;
+  let yourPaid = 0;
   let totalSettled = 0;
   let largestExp = null;
-
+  const spendExpenses = [];
   const catTotals = {};
   const memberPaid = {};
   const memberShare = {};
@@ -2296,98 +2556,88 @@ function renderTotalTab(expenses, members, balances) {
     memberShare[m.id] = 0;
   });
 
-  for (const e of nonDeleted) {
-    const isPayment =
-      (e.category || '').toLowerCase() === 'payment' ||
-      (e.description || '').toLowerCase().startsWith('payment:');
-    const amt = Number(e.amount) || 0;
-    if (isPayment) {
-      totalSettled += amt;
-      continue;
-    }
+  const activeBuckets = isAllMode
+    ? Array.from(monthMap.values())
+    : (monthMap.get(selYm) ? [monthMap.get(selYm)] : []);
 
-    spendExpenses.push(e);
-    totalSpend += amt;
-    if (!largestExp || amt > (Number(largestExp.amount) || 0)) {
-      largestExp = e;
+  for (const b of activeBuckets) {
+    totalSpend += b.totalSpend;
+    yourShare += b.yourShare;
+    yourPaid += b.yourPaid;
+    totalSettled += b.totalSettled;
+    spendExpenses.push(...b.expenses);
+    if (b.largestExp && (!largestExp || Number(b.largestExp.amount) > Number(largestExp.amount))) {
+      largestExp = b.largestExp;
     }
-
-    const cat = e.category || 'General';
-    catTotals[cat] = (catTotals[cat] || 0) + amt;
-
-    const { paidMap, shareMap } = parseExpenseFlowsJS(e);
-    for (const [mId, p] of Object.entries(paidMap)) {
-      memberPaid[mId] = (memberPaid[mId] || 0) + (Number(p) || 0);
+    for (const [cat, val] of Object.entries(b.catTotals)) {
+      catTotals[cat] = (catTotals[cat] || 0) + val;
     }
-    for (const [mId, s] of Object.entries(shareMap)) {
-      memberShare[mId] = (memberShare[mId] || 0) + (Number(s) || 0);
+    for (const [mId, val] of Object.entries(b.memberPaid)) {
+      memberPaid[mId] = (memberPaid[mId] || 0) + val;
+    }
+    for (const [mId, val] of Object.entries(b.memberShare)) {
+      memberShare[mId] = (memberShare[mId] || 0) + val;
     }
   }
 
   totalSpend = Math.round(totalSpend * 100) / 100;
+  yourShare = Math.round(yourShare * 100) / 100;
+  yourPaid = Math.round(yourPaid * 100) / 100;
   totalSettled = Math.round(totalSettled * 100) / 100;
+  const sharePct = totalSpend > 0 ? Math.round((yourShare / totalSpend) * 100) : 0;
 
-  if (spendExpenses.length === 0 && totalSettled <= 0) {
-    container.innerHTML = `
-      <div class="empty-state">
-        <div class="empty-state-icon">📊</div>
-        <h3>No Spending Data Yet</h3>
-        <p>Add expenses to see charts, Total Spend, Your Share, and complete group stats.</p>
-      </div>
-    `;
-    return;
+  let maxBarSpend = 0;
+  for (const ym of barMonths) {
+    const sp = monthMap.get(ym)?.totalSpend || 0;
+    if (sp > maxBarSpend) maxBarSpend = sp;
   }
 
-  const yourShare = myMemberId ? Math.round((memberShare[myMemberId] || 0) * 100) / 100 : 0;
-  const yourPaid = myMemberId ? Math.round((memberPaid[myMemberId] || 0) * 100) / 100 : 0;
-  const yourNet = myMemberId && balances && balances[myMemberId] !== undefined
-    ? balances[myMemberId]
-    : Math.round((yourPaid - yourShare) * 100) / 100;
+  const firstBarYear = barMonths[0] ? barMonths[0].slice(0, 4) : '';
+  const multiYearInBars = barMonths.some((ym) => ym.slice(0, 4) !== firstBarYear);
+
+  const barsHtml = barMonths
+    .map((ym) => {
+      const b = monthMap.get(ym);
+      const sp = b ? b.totalSpend : 0;
+      const sh = b ? b.yourShare : 0;
+      const outerPx = (maxBarSpend > 0 && sp > 0) ? Math.max(14, Math.round((sp / maxBarSpend) * 144)) : 0;
+      const innerPx = (sp > 0 && sh > 0) ? Math.min(outerPx, Math.max(8, Math.round((sh / sp) * outerPx))) : 0;
+      const isSelectedBar = (!isAllMode && ym === selYm) || (isAllMode && ym === maxNavigableYm);
+      const amtHint = sp > 0 ? formatCompactCurrency(sp) : '';
+      return `
+        <button type="button" class="total-bar-col ${isSelectedBar ? 'active' : ''}" data-total-bar-ym="${escapeHtml(ym)}">
+          <span class="total-bar-amt">${escapeHtml(amtHint)}</span>
+          <div class="total-bar-track-vert">
+            <div class="total-bar-outer" style="height: ${outerPx}px;">
+              <div class="total-bar-inner" style="height: ${innerPx}px;"></div>
+            </div>
+          </div>
+          <span class="total-bar-label">${escapeHtml(formatMonthShort(ym, multiYearInBars))}</span>
+        </button>
+      `;
+    })
+    .join('');
+
+  const periodHeading = isAllMode
+    ? 'All time group spending'
+    : `${formatMonthLongYear(selYm)} group spending`;
 
   const sortedCats = Object.entries(catTotals).sort((a, b) => b[1] - a[1]);
-  const palette = ['#10b981', '#06b6d4', '#3b82f6', '#f59e0b', '#ec4899', '#8b5cf6', '#94a3b8'];
-
-  // Build SVG Donut arcs (radius 54, circumference = 2 * pi * 54 ≈ 339.292)
-  const radius = 54;
-  const circ = 2 * Math.PI * radius;
-  let offsetAcc = 0;
-  const donutSegments = [];
-  const legendRows = [];
-
-  if (sortedCats.length > 0 && totalSpend > 0) {
-    sortedCats.forEach(([cat, amt], idx) => {
-      const color = palette[idx % palette.length];
-      const frac = amt / totalSpend;
-      const segLen = Math.max(2, frac * circ);
-      const dashArray = `${segLen.toFixed(2)} ${(circ - segLen).toFixed(2)}`;
-      const dashOffset = (-offsetAcc).toFixed(2);
-      offsetAcc += frac * circ;
-
-      donutSegments.push(
-        `<circle cx="75" cy="75" r="${radius}" fill="transparent" stroke="${color}" stroke-width="20" stroke-dasharray="${dashArray}" stroke-dashoffset="${dashOffset}" stroke-linecap="butt" />`
-      );
-
-      const pct = Math.round(frac * 100);
+  const catRowsHtml = sortedCats
+    .map(([cat, amt]) => {
+      const pct = totalSpend > 0 ? Math.min(100, Math.round((amt / totalSpend) * 100)) : 0;
       const icon = CATEGORY_ICONS[cat] || '🧾';
-      legendRows.push(`
-        <div class="total-legend-row">
-          <div class="total-legend-left">
-            <span class="total-legend-dot" style="background: ${color};"></span>
-            <span class="total-legend-name">${icon} ${escapeHtml(cat)}</span>
+      return `
+        <div class="cat-breakdown-row">
+          <div class="cat-breakdown-meta">
+            <span>${icon} ${escapeHtml(cat)}</span>
+            <span style="font-weight: 700;">${formatMoney(amt)} (${pct}%)</span>
           </div>
-          <span class="total-legend-val">${formatMoney(amt)} (${pct}%)</span>
+          <div class="cat-bar-track"><div class="cat-bar-fill" style="width: ${pct}%;"></div></div>
         </div>
-      `);
-    });
-  } else {
-    donutSegments.push(
-      `<circle cx="75" cy="75" r="${radius}" fill="transparent" stroke="#334155" stroke-width="20" />`
-    );
-  }
-
-  let yourNetSummary = 'Settled up';
-  if (yourNet > 0.01) yourNetSummary = `Gets back ${formatMoney(yourNet)}`;
-  else if (yourNet < -0.01) yourNetSummary = `Owes ${formatMoney(Math.abs(yourNet))}`;
+      `;
+    })
+    .join('');
 
   const sortedMembers = [...(members || [])].sort((a, b) => (memberShare[b.id] || 0) - (memberShare[a.id] || 0));
   const memberRowsHtml = sortedMembers
@@ -2395,8 +2645,8 @@ function renderTotalTab(expenses, members, balances) {
       const name = memberMap[m.id] || m.name;
       const paid = Math.round((memberPaid[m.id] || 0) * 100) / 100;
       const share = Math.round((memberShare[m.id] || 0) * 100) / 100;
-      const net = balances && balances[m.id] !== undefined ? balances[m.id] : Math.round((paid - share) * 100) / 100;
-      const sharePct = totalSpend > 0 ? Math.min(100, Math.round((share / totalSpend) * 100)) : 0;
+      const net = Math.round((paid - share) * 100) / 100;
+      const memPct = totalSpend > 0 ? Math.min(100, Math.round((share / totalSpend) * 100)) : 0;
       let netColor = 'var(--text-dim)';
       let netTxt = 'Settled';
       if (net > 0.01) {
@@ -2414,69 +2664,152 @@ function renderTotalTab(expenses, members, balances) {
           </div>
           <div class="total-member-meta">
             <span>Paid: ${formatMoney(paid)}</span>
-            <span>Share: ${formatMoney(share)} (${sharePct}%)</span>
+            <span>Share: ${formatMoney(share)} (${memPct}%)</span>
           </div>
-          <div class="cat-bar-track"><div class="cat-bar-fill" style="width: ${sharePct}%;"></div></div>
+          <div class="cat-bar-track"><div class="cat-bar-fill" style="width: ${memPct}%;"></div></div>
         </div>
       `;
     })
     .join('');
 
-  const allDates = spendExpenses.map((e) => e.date).filter(Boolean).sort();
-  const dateRangeLabel =
-    allDates.length > 1 && allDates[0] !== allDates[allDates.length - 1]
-      ? `${formatDate(allDates[0])} – ${formatDate(allDates[allDates.length - 1])}`
-      : (allDates[0] ? formatDate(allDates[0]) : 'All time');
+  const nextDisabled = !isAllMode && selYm >= maxNavigableYm;
+  const dockMonthLabel = isAllMode ? formatMonthLongYear(maxNavigableYm) : formatMonthLongYear(selYm);
 
   container.innerHTML = `
-    <div class="total-chart-card">
-      <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px;">
-        <h4 style="font-size: 0.95rem; margin: 0;">📊 Group Spending Graph</h4>
-        <span style="font-size: 0.74rem; color: var(--text-dim);">${escapeHtml(dateRangeLabel)}</span>
-      </div>
-      <div class="total-chart-wrap">
-        <div class="total-donut-box">
-          <svg viewBox="0 0 150 150" width="148" height="148" style="transform: rotate(-90deg);">
-            <circle cx="75" cy="75" r="${radius}" fill="transparent" stroke="rgba(255,255,255,0.06)" stroke-width="20" />
-            ${donutSegments.join('')}
-          </svg>
-          <div class="total-donut-center">
-            <span class="total-donut-label">Total</span>
-            <span class="total-donut-val">${formatMoney(totalSpend)}</span>
-          </div>
+    <div class="total-spend-hero">
+      <div class="total-spend-group-title">${escapeHtml(groupName)}</div>
+      <div class="total-spend-period-sub">${escapeHtml(periodHeading)}</div>
+    </div>
+
+    <div class="total-barchart-card">
+      <div class="total-barchart-stage">
+        <div class="total-barchart-grid">
+          <div class="total-grid-line"></div>
+          <div class="total-grid-line"></div>
+          <div class="total-grid-line"></div>
+          <div class="total-grid-line baseline"></div>
         </div>
-        <div class="total-legend-list">
-          ${legendRows.join('') || '<div style="font-size: 0.8rem; color: var(--text-dim);">No category expenses yet</div>'}
+        <div class="total-bars-scroll ${barMonths.length > 3 ? 'scrollable-history' : ''}" id="total-bars-scroll">
+          ${barsHtml}
         </div>
       </div>
     </div>
 
-    <div class="total-stat-stack">
-      <div class="total-stat-card">
-        <div>
-          <div class="total-stat-title">Total Spend</div>
-          <div class="total-stat-sub">${spendExpenses.length} ${spendExpenses.length === 1 ? 'expense' : 'expenses'}${totalSettled > 0 ? ` • Settled payments: ${formatMoney(totalSettled)}` : ''}</div>
+    <div class="total-metrics-clean">
+      <div>
+        <div class="total-metric-block-label">Total spent</div>
+        <div class="total-metric-val-row">
+          <span class="total-metric-pill-dot spent"></span>
+          <span class="total-metric-amount">${formatMoney(totalSpend)}</span>
         </div>
-        <div class="total-stat-value">${formatMoney(totalSpend)}</div>
+        <div class="total-metric-sub">${spendExpenses.length} ${spendExpenses.length === 1 ? 'expense' : 'expenses'}${totalSettled > 0 ? ` • Settled payments: ${formatMoney(totalSettled)}` : ''}</div>
       </div>
 
-      <div class="total-stat-card highlight-share">
-        <div>
-          <div class="total-stat-title">Your Share</div>
-          <div class="total-stat-sub">You paid ${formatMoney(yourPaid)} • ${yourNetSummary}</div>
+      <div>
+        <div class="total-metric-block-label">Your share</div>
+        <div class="total-metric-val-row">
+          <span class="total-metric-pill-dot share"></span>
+          <span class="total-metric-amount">${formatMoney(yourShare)}</span>
         </div>
-        <div class="total-stat-value">${formatMoney(yourShare)}</div>
+        <div class="total-metric-sub">${sharePct}% of total group spending${myMemberId ? ` • You paid ${formatMoney(yourPaid)}` : ''}</div>
       </div>
     </div>
 
-    <div class="category-breakdown-card" style="margin-top: 0; margin-bottom: 14px;">
-      <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;">
-        <h4 style="font-size: 0.92rem; margin: 0;">👥 Member Spend &amp; Share</h4>
-        ${largestExp ? `<span style="font-size: 0.72rem; color: var(--text-dim);">Top bill: ${escapeHtml(largestExp.description)} (${formatMoney(largestExp.amount)})</span>` : ''}
+    ${sortedCats.length > 0 ? `
+      <div class="category-breakdown-card" style="margin-top: 0; margin-bottom: 14px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px;">
+          <h4 style="font-size: 0.92rem; margin: 0;">📊 Category Breakdown</h4>
+          ${largestExp ? `<span style="font-size: 0.72rem; color: var(--text-dim);">Top: ${escapeHtml(largestExp.description)} (${formatMoney(largestExp.amount)})</span>` : ''}
+        </div>
+        ${catRowsHtml}
       </div>
-      ${memberRowsHtml}
+    ` : ''}
+
+    ${sortedMembers.length > 0 && spendExpenses.length > 0 ? `
+      <div class="category-breakdown-card" style="margin-top: 0; margin-bottom: 14px;">
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px;">
+          <h4 style="font-size: 0.92rem; margin: 0;">👥 Member Spend &amp; Share</h4>
+        </div>
+        ${memberRowsHtml}
+      </div>
+    ` : ''}
+
+    <div class="total-floating-dock" data-no-swipe="true">
+      <button type="button" class="total-dock-alltime ${isAllMode ? 'active' : ''}" id="btn-total-all-time">All time</button>
+      <div class="total-dock-pager ${isAllMode ? 'all-mode' : ''}">
+        <button type="button" class="total-dock-arrow" id="btn-total-prev-month" aria-label="Previous month">‹</button>
+        <button type="button" class="total-dock-month-btn" id="btn-total-open-picker">${escapeHtml(dockMonthLabel)} ▾</button>
+        <button type="button" class="total-dock-arrow" id="btn-total-next-month" ${nextDisabled ? 'disabled' : ''} aria-label="Next month">›</button>
+      </div>
     </div>
   `;
+
+  if (barMonths.length > 3) {
+    const scrollEl = document.getElementById('total-bars-scroll');
+    if (scrollEl) scrollEl.scrollLeft = scrollEl.scrollWidth;
+  }
+
+  container.querySelectorAll('[data-total-bar-ym]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const clickedYm = btn.dataset.totalBarYm;
+      if (!clickedYm) return;
+      triggerHaptic();
+      // Clicking the already active bar opens the full year/month history picker popup
+      if (!isAllMode && clickedYm === selYm) {
+        openTotalMonthPickerModal();
+        return;
+      }
+      state.totalPeriodMode = 'MONTH';
+      state.totalSelectedYearMonth = clickedYm;
+      renderTotalTab(expenses, members, balances);
+    });
+  });
+
+  const btnAll = document.getElementById('btn-total-all-time');
+  const btnPrev = document.getElementById('btn-total-prev-month');
+  const btnNext = document.getElementById('btn-total-next-month');
+  const btnPicker = document.getElementById('btn-total-open-picker');
+
+  if (btnAll) {
+    btnAll.addEventListener('click', () => {
+      triggerHaptic();
+      if (state.totalPeriodMode === 'ALL') {
+        state.totalPeriodMode = 'MONTH';
+        state.totalSelectedYearMonth = maxNavigableYm;
+      } else {
+        state.totalPeriodMode = 'ALL';
+      }
+      renderTotalTab(expenses, members, balances);
+    });
+  }
+  if (btnPrev) {
+    btnPrev.addEventListener('click', () => {
+      triggerHaptic();
+      if (state.totalPeriodMode === 'ALL') {
+        state.totalPeriodMode = 'MONTH';
+        state.totalSelectedYearMonth = shiftYearMonth(maxNavigableYm, -1);
+      } else {
+        state.totalSelectedYearMonth = shiftYearMonth(selYm, -1);
+      }
+      renderTotalTab(expenses, members, balances);
+    });
+  }
+  if (btnNext) {
+    btnNext.addEventListener('click', () => {
+      if (nextDisabled) return;
+      triggerHaptic();
+      const nextYm = shiftYearMonth(selYm, 1);
+      state.totalPeriodMode = 'MONTH';
+      state.totalSelectedYearMonth = nextYm > maxNavigableYm ? maxNavigableYm : nextYm;
+      renderTotalTab(expenses, members, balances);
+    });
+  }
+  if (btnPicker) {
+    btnPicker.addEventListener('click', () => {
+      triggerHaptic();
+      openTotalMonthPickerModal();
+    });
+  }
 }
 
 async function loadRecurringExpenses(groupId) {
@@ -4109,17 +4442,41 @@ safeOn(el.formManualPeer, 'submit', async (e) => {
 });
 
 // Detail Tabs
-function switchDetailTab(targetTab) {
+function switchDetailTab(targetTab, animDir = null) {
+  let activeTabEl = null;
   document.querySelectorAll('.tabs .tab').forEach((t) => {
-    if (t.getAttribute('data-tab') === targetTab) t.classList.add('active');
-    else t.classList.remove('active');
+    if (t.getAttribute('data-tab') === targetTab) {
+      t.classList.add('active');
+      activeTabEl = t;
+    } else {
+      t.classList.remove('active');
+    }
   });
 
+  if (activeTabEl && typeof activeTabEl.scrollIntoView === 'function') {
+    try {
+      activeTabEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+    } catch (_) {}
+  }
+
   state.activeDetailTab = targetTab;
-  if (el.tabContentExpenses) el.tabContentExpenses.style.display = targetTab === 'expenses' ? 'block' : 'none';
-  if (el.tabContentBalances) el.tabContentBalances.style.display = targetTab === 'balances' ? 'block' : 'none';
-  if (el.tabContentMembers) el.tabContentMembers.style.display = targetTab === 'members' ? 'block' : 'none';
-  if (el.tabContentTotal) el.tabContentTotal.style.display = targetTab === 'total' ? 'block' : 'none';
+  const panes = {
+    expenses: el.tabContentExpenses,
+    balances: el.tabContentBalances,
+    members: el.tabContentMembers,
+    total: el.tabContentTotal,
+  };
+  Object.entries(panes).forEach(([name, pane]) => {
+    if (!pane) return;
+    pane.classList.remove('tab-pane-anim-next', 'tab-pane-anim-prev');
+    if (name === targetTab) {
+      pane.style.display = 'block';
+      if (animDir === 'next') pane.classList.add('tab-pane-anim-next');
+      else if (animDir === 'prev') pane.classList.add('tab-pane-anim-prev');
+    } else {
+      pane.style.display = 'none';
+    }
+  });
 
   updateFabVisibility();
 
@@ -5777,9 +6134,88 @@ function setupViewportLock() {
   updateViewportMetrics();
 }
 
+function hasHorizontalScrollAncestor(node) {
+  let cur = node;
+  while (cur && cur !== document.body) {
+    if (cur.nodeType === 1) {
+      const style = window.getComputedStyle(cur);
+      const ox = style ? style.overflowX : '';
+      if ((ox === 'auto' || ox === 'scroll') && cur.scrollWidth > cur.clientWidth + 6) {
+        return true;
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function setupSwipeTabNavigation() {
+  let startX = null;
+  let startY = null;
+  let startTime = 0;
+
+  document.addEventListener('touchstart', (e) => {
+    if (!e.touches || e.touches.length !== 1) {
+      startX = null;
+      return;
+    }
+    if (document.querySelector('.modal-overlay.open')) {
+      startX = null;
+      return;
+    }
+    const target = e.target;
+    if (target && (target.closest('input, textarea, select, [data-no-swipe]') || hasHorizontalScrollAncestor(target))) {
+      startX = null;
+      return;
+    }
+    startX = e.touches[0].clientX;
+    startY = e.touches[0].clientY;
+    startTime = Date.now();
+  }, { passive: true });
+
+  document.addEventListener('touchend', (e) => {
+    if (startX === null || !e.changedTouches || e.changedTouches.length !== 1) return;
+    const endX = e.changedTouches[0].clientX;
+    const endY = e.changedTouches[0].clientY;
+    const dx = endX - startX;
+    const dy = endY - startY;
+    const elapsed = Date.now() - startTime;
+    startX = null;
+
+    if (elapsed > 650) return;
+    if (Math.abs(dx) < 62 || Math.abs(dx) < Math.abs(dy) * 1.45 || Math.abs(dy) > 95) return;
+
+    const dir = dx < 0 ? 1 : -1;
+    const animDir = dir > 0 ? 'next' : 'prev';
+
+    if (state.activeView === 'view-group-detail') {
+      const tabs = ['expenses', 'balances', 'members', 'total'];
+      const curIdx = tabs.indexOf(state.activeDetailTab || 'expenses');
+      const nextIdx = curIdx + dir;
+      if (nextIdx >= 0 && nextIdx < tabs.length) {
+        triggerHaptic();
+        switchDetailTab(tabs[nextIdx], animDir);
+      }
+      return;
+    }
+
+    const rootViews = ['view-groups', 'view-chat', 'view-activity', 'view-menu'];
+    const rootIdx = rootViews.indexOf(state.activeView);
+    if (rootIdx !== -1) {
+      if (state.activeView === 'view-chat' && Math.abs(dx) < 82) return;
+      const nextIdx = rootIdx + dir;
+      if (nextIdx >= 0 && nextIdx < rootViews.length) {
+        triggerHaptic();
+        switchView(rootViews[nextIdx]);
+      }
+    }
+  }, { passive: true });
+}
+
 // Initialize on Load
 function initApp() {
   setupViewportLock();
+  setupSwipeTabNavigation();
   attachChatScrollListeners();
   connectWebSocket();
   refreshData();
