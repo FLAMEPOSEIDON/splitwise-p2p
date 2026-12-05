@@ -2859,15 +2859,6 @@ function renderTotalTab(expenses, members, balances) {
 
   container.innerHTML = `
     <div class="total-swipe-body" data-total-swipe-body="1">
-    <div class="total-floating-dock" data-no-swipe="true">
-      <button type="button" class="total-dock-alltime ${isAllMode ? 'active' : ''}" id="btn-total-all-time">All time</button>
-      <div class="total-dock-pager ${isAllMode ? 'all-mode' : ''}">
-        <button type="button" class="total-dock-arrow" id="btn-total-prev-month" aria-label="Previous month">‹</button>
-        <button type="button" class="total-dock-month-btn" id="btn-total-open-picker">${escapeHtml(dockMonthLabel)} ▾</button>
-        <button type="button" class="total-dock-arrow" id="btn-total-next-month" ${nextDisabled ? 'disabled' : ''} aria-label="Next month">›</button>
-      </div>
-    </div>
-
     <div class="total-spend-hero">
       <div class="total-spend-group-title">${escapeHtml(groupName)}</div>
       <div class="total-spend-period-sub">${escapeHtml(periodHeading)}</div>
@@ -2925,6 +2916,15 @@ function renderTotalTab(expenses, members, balances) {
         ${memberRowsHtml}
       </div>
     ` : ''}
+    </div>
+
+    <div class="total-floating-dock" data-no-swipe="true">
+      <button type="button" class="total-dock-alltime ${isAllMode ? 'active' : ''}" id="btn-total-all-time">All time</button>
+      <div class="total-dock-pager ${isAllMode ? 'all-mode' : ''}">
+        <button type="button" class="total-dock-arrow" id="btn-total-prev-month" aria-label="Previous month">‹</button>
+        <button type="button" class="total-dock-month-btn" id="btn-total-open-picker">${escapeHtml(dockMonthLabel)} ▾</button>
+        <button type="button" class="total-dock-arrow" id="btn-total-next-month" ${nextDisabled ? 'disabled' : ''} aria-label="Next month">›</button>
+      </div>
     </div>
   `;
 
