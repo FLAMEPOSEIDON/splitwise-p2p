@@ -2561,6 +2561,7 @@ function openMonthBillsModal(ym) {
     });
   }
 
+  listEl.scrollTop = 0;
   openModal('modal-month-bills');
 }
 

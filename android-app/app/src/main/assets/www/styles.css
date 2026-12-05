@@ -3519,6 +3519,15 @@ body.group-chat-active.keyboard-open .bottom-nav {
 /* Monthly Bills Modal (Bar Click Drilldown) */
 .month-bills-modal-content {
   max-width: 480px;
+  max-height: 70vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.month-bills-modal-content .modal-header,
+.month-bills-summary-row {
+  flex-shrink: 0;
 }
 
 .month-bills-summary-row {
@@ -3552,9 +3561,18 @@ body.group-chat-active.keyboard-open .bottom-nav {
 }
 
 .month-bills-list {
-  max-height: 55vh;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
+  padding-right: 2px;
+}
+
+.month-bills-list .recurring-row-card {
+  flex-shrink: 0;
+  margin-bottom: 0;
 }
