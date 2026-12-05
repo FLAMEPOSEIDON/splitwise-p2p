@@ -17,6 +17,9 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     public static final int DATABASE_VERSION = 2;
     private static volatile DatabaseHelper sInstance;
     private static volatile boolean sActivityBackfilled = false;
+    private volatile String cloudUrl = "";
+    private volatile String cloudAnonKey = "";
+    private volatile DeviceIdentity cloudIdentity = null;
 
     public static DatabaseHelper getInstance(Context context) {
         if (sInstance == null) {
@@ -31,6 +34,142 @@ public class DatabaseHelper extends SQLiteOpenHelper {
 
     public DatabaseHelper(Context context) {
         super(context, DATABASE_NAME, null, DATABASE_VERSION);
+    }
+
+    public void setCloudCryptoContext(String url, String anonKey, DeviceIdentity identity) {
+        String cleanUrl = url != null ? url.trim() : "";
+        String cleanKey = anonKey != null ? anonKey.trim() : "";
+        boolean changed = !cleanKey.isEmpty()
+                && (!cleanUrl.equals(this.cloudUrl) || !cleanKey.equals(this.cloudAnonKey) || this.cloudIdentity != identity);
+        this.cloudUrl = cleanUrl;
+        this.cloudAnonKey = cleanKey;
+        this.cloudIdentity = identity;
+        if (changed) {
+            healEncryptedRecords();
+        }
+    }
+
+    public static boolean isEncryptedOrPlaceholder(String s) {
+        return s != null && (MessageCrypto.isEncrypted(s) || "[Encrypted message]".equals(s));
+    }
+
+    private String tryDecryptExpenseText(String groupId, String expId, String creatorDevId, String text) {
+        if (!MessageCrypto.isEncrypted(text)) return text;
+        String key = this.cloudAnonKey;
+        if (key == null || key.isEmpty()) return text;
+        String dec = MessageCrypto.decryptText(this.cloudUrl, key, groupId, "exp:" + (expId != null ? expId : ""), creatorDevId != null ? creatorDevId : "", text);
+        if ("[Encrypted message]".equals(dec) && creatorDevId != null && !creatorDevId.isEmpty()) {
+            String fallback = MessageCrypto.decryptText(this.cloudUrl, key, groupId, "exp:" + (expId != null ? expId : ""), "", text);
+            if (!"[Encrypted message]".equals(fallback)) return fallback;
+        }
+        return "[Encrypted message]".equals(dec) ? text : dec;
+    }
+
+    private String tryDecryptMessageText(String convId, String msgId, String senderDevId, String text) {
+        if (!MessageCrypto.isEncrypted(text)) return text;
+        String key = this.cloudAnonKey;
+        if (key == null || key.isEmpty()) return text;
+        String peerPub = null;
+        if (text.startsWith(MessageCrypto.PREFIX_V2) && convId != null && convId.startsWith("dm_") && cloudIdentity != null) {
+            String[] parts = convId.substring(3).split("_");
+            for (String p : parts) {
+                if (p != null && !p.isEmpty()) {
+                    String candidate = getTrustedPeerPublicKey(p);
+                    if (candidate != null && !candidate.isEmpty()) {
+                        String testDec = MessageCrypto.decryptTextWithIdentity(this.cloudUrl, key, convId, msgId, senderDevId, text, cloudIdentity, candidate);
+                        if (!"[Encrypted message]".equals(testDec)) return testDec;
+                    }
+                }
+            }
+        }
+        String dec = MessageCrypto.decryptTextWithIdentity(this.cloudUrl, key, convId, msgId, senderDevId, text, cloudIdentity, peerPub);
+        if ("[Encrypted message]".equals(dec) && senderDevId != null && !senderDevId.isEmpty()) {
+            String fallback = MessageCrypto.decryptTextWithIdentity(this.cloudUrl, key, convId, msgId, "", text, cloudIdentity, peerPub);
+            if (!"[Encrypted message]".equals(fallback)) return fallback;
+        }
+        return "[Encrypted message]".equals(dec) ? text : dec;
+    }
+
+    public int healEncryptedRecords() {
+        String key = this.cloudAnonKey;
+        if (key == null || key.isEmpty()) return 0;
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        ensureActivityTable(db);
+        int healed = 0;
+        db.beginTransaction();
+        try {
+            try (Cursor c = db.rawQuery("SELECT id, group_id, description, created_by_device FROM expenses WHERE description LIKE 'e2ee:%'", null)) {
+                while (c.moveToNext()) {
+                    String id = c.getString(0);
+                    String gid = c.getString(1);
+                    String rawDesc = c.getString(2);
+                    String dev = c.getString(3);
+                    String plain = tryDecryptExpenseText(gid, id, dev, rawDesc);
+                    if (plain != null && !MessageCrypto.isEncrypted(plain) && !"[Encrypted message]".equals(plain)) {
+                        ContentValues cv = new ContentValues();
+                        cv.put("description", plain);
+                        db.update("expenses", cv, "id = ?", new String[]{id});
+                        healed++;
+                    }
+                }
+            }
+            try (Cursor c = db.rawQuery("SELECT id, group_id, text, sender_device_id FROM messages WHERE text LIKE 'e2ee:%'", null)) {
+                while (c.moveToNext()) {
+                    String id = c.getString(0);
+                    String gid = c.getString(1);
+                    String rawText = c.getString(2);
+                    String dev = c.getString(3);
+                    String plain = tryDecryptMessageText(gid, id, dev, rawText);
+                    if (plain != null && !MessageCrypto.isEncrypted(plain) && !"[Encrypted message]".equals(plain)) {
+                        ContentValues cv = new ContentValues();
+                        cv.put("text", plain);
+                        db.update("messages", cv, "id = ?", new String[]{id});
+                        healed++;
+                    }
+                }
+            }
+            int removedAct = db.delete("activity_log", "title LIKE '%e2ee:%' OR subtitle LIKE '%e2ee:%' OR title LIKE '%[Encrypted message]%' OR subtitle LIKE '%[Encrypted message]%'", null);
+            if (healed > 0 || removedAct > 0) {
+                sActivityBackfilled = false;
+            }
+            db.setTransactionSuccessful();
+        } catch (Exception ignored) {
+        } finally {
+            db.endTransaction();
+        }
+        return healed;
+    }
+
+    public int resetCheckpointsForUnreadableRecords(String cpPull, String cpMsgPull, String dmBucketId, String zeroHlc) {
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        int resetCount = 0;
+        try {
+            try (Cursor c = db.rawQuery("SELECT DISTINCT group_id FROM expenses WHERE description LIKE 'e2ee:%' OR description = '[Encrypted message]'", null)) {
+                while (c.moveToNext()) {
+                    updateCheckpoint(c.getString(0), cpPull, zeroHlc);
+                    resetCount++;
+                }
+            }
+            try (Cursor c = db.rawQuery("SELECT DISTINCT group_id FROM messages WHERE text LIKE 'e2ee:%' OR text = '[Encrypted message]'", null)) {
+                boolean dmReset = false;
+                while (c.moveToNext()) {
+                    String gid = c.getString(0);
+                    if (gid != null && gid.startsWith("dm_")) {
+                        if (!dmReset) {
+                            updateCheckpoint(dmBucketId, cpMsgPull, zeroHlc);
+                            dmReset = true;
+                            resetCount++;
+                        }
+                    } else if (gid != null && !gid.isEmpty()) {
+                        updateCheckpoint(gid, cpMsgPull, zeroHlc);
+                        resetCount++;
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return resetCount;
     }
 
     @Override
@@ -934,9 +1073,23 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         try {
             while (c.moveToNext()) {
                 JSONObject e = new JSONObject();
-                e.put("id", c.getString(c.getColumnIndexOrThrow("id")));
-                e.put("group_id", c.getString(c.getColumnIndexOrThrow("group_id")));
-                e.put("description", c.getString(c.getColumnIndexOrThrow("description")));
+                String expId = c.getString(c.getColumnIndexOrThrow("id"));
+                String expGid = c.getString(c.getColumnIndexOrThrow("group_id"));
+                String rawDesc = c.getString(c.getColumnIndexOrThrow("description"));
+                String creatorDev = c.getString(c.getColumnIndexOrThrow("created_by_device"));
+                String resolvedDesc = MessageCrypto.isEncrypted(rawDesc)
+                        ? tryDecryptExpenseText(expGid, expId, creatorDev, rawDesc)
+                        : rawDesc;
+                if (resolvedDesc != null && !resolvedDesc.equals(rawDesc) && !isEncryptedOrPlaceholder(resolvedDesc)) {
+                    try {
+                        ContentValues hcv = new ContentValues();
+                        hcv.put("description", resolvedDesc);
+                        getWritableDatabase().update("expenses", hcv, "id = ?", new String[]{expId});
+                    } catch (Exception ignored) {}
+                }
+                e.put("id", expId);
+                e.put("group_id", expGid);
+                e.put("description", resolvedDesc);
                 e.put("amount", c.getDouble(c.getColumnIndexOrThrow("amount")));
                 e.put("paid_by", c.getString(c.getColumnIndexOrThrow("paid_by")));
                 e.put("split_between", new JSONArray(c.getString(c.getColumnIndexOrThrow("split_between"))));
@@ -1460,42 +1613,60 @@ public class DatabaseHelper extends SQLiteOpenHelper {
 
                     boolean exists = false;
                     String localHlc = null;
-                    try (Cursor c = db.rawQuery("SELECT updated_hlc FROM expenses WHERE id = ?", new String[]{expId})) {
+                    String localDesc = null;
+                    try (Cursor c = db.rawQuery("SELECT updated_hlc, description FROM expenses WHERE id = ?", new String[]{expId})) {
                         if (c.moveToFirst()) {
                             exists = true;
                             localHlc = c.getString(0);
+                            localDesc = c.getString(1);
                         }
                     }
+
+                    String creatorDev = incoming.optString("created_by_device", "");
+                    String rawDesc = incoming.getString("description");
+                    String resolvedDesc = MessageCrypto.isEncrypted(rawDesc)
+                            ? tryDecryptExpenseText(groupId, expId, creatorDev, rawDesc)
+                            : rawDesc;
 
                     boolean isDeleted = (incoming.optInt("deleted", 0) == 1) || incoming.optBoolean("deleted", false);
                     if (!exists) {
                         ContentValues cv = new ContentValues();
                         cv.put("id", expId);
                         cv.put("group_id", groupId);
-                        cv.put("description", incoming.getString("description"));
+                        cv.put("description", resolvedDesc);
                         cv.put("amount", incoming.getDouble("amount"));
                         cv.put("paid_by", incoming.getString("paid_by"));
                         cv.put("split_between", incoming.get("split_between").toString());
                         cv.put("category", incoming.optString("category", "General"));
                         cv.put("date", incoming.optString("date", todayDate()));
-                        cv.put("created_by_device", incoming.getString("created_by_device"));
+                        cv.put("created_by_device", creatorDev);
                         cv.put("hlc", incoming.getString("hlc"));
                         cv.put("deleted", isDeleted ? 1 : 0);
                         cv.put("updated_hlc", incomingHlc);
                         db.insert("expenses", null, cv);
                         merged++;
-                    } else if (localHlc != null && HlcClock.compare(incomingHlc, localHlc) > 0) {
-                        ContentValues cv = new ContentValues();
-                        cv.put("description", incoming.getString("description"));
-                        cv.put("amount", incoming.getDouble("amount"));
-                        cv.put("paid_by", incoming.getString("paid_by"));
-                        cv.put("split_between", incoming.get("split_between").toString());
-                        cv.put("category", incoming.optString("category", "General"));
-                        cv.put("date", incoming.optString("date", todayDate()));
-                        cv.put("deleted", isDeleted ? 1 : 0);
-                        cv.put("updated_hlc", incomingHlc);
-                        db.update("expenses", cv, "id = ?", new String[]{expId});
-                        merged++;
+                    } else {
+                        boolean localBad = isEncryptedOrPlaceholder(localDesc);
+                        boolean incomingBad = isEncryptedOrPlaceholder(resolvedDesc);
+                        int cmp = (localHlc != null) ? HlcClock.compare(incomingHlc, localHlc) : 1;
+                        if (cmp > 0 || (localBad && !incomingBad)) {
+                            ContentValues cv = new ContentValues();
+                            if (!incomingBad || localBad) {
+                                cv.put("description", resolvedDesc);
+                            }
+                            cv.put("amount", incoming.getDouble("amount"));
+                            cv.put("paid_by", incoming.getString("paid_by"));
+                            cv.put("split_between", incoming.get("split_between").toString());
+                            cv.put("category", incoming.optString("category", "General"));
+                            cv.put("date", incoming.optString("date", todayDate()));
+                            cv.put("deleted", isDeleted ? 1 : 0);
+                            cv.put("updated_hlc", cmp > 0 ? incomingHlc : localHlc);
+                            db.update("expenses", cv, "id = ?", new String[]{expId});
+                            if (localBad && !incomingBad) {
+                                sActivityBackfilled = false;
+                            }
+                            merged++;
+                        }
                     }
                 } catch (Exception ignored) {}
             }
@@ -1516,24 +1687,32 @@ public class DatabaseHelper extends SQLiteOpenHelper {
             SQLiteDatabase db = getWritableDatabase();
             boolean exists = false;
             String localHlc = null;
-            try (Cursor c = db.rawQuery("SELECT updated_hlc FROM expenses WHERE id = ?", new String[]{expId})) {
+            String localDesc = null;
+            try (Cursor c = db.rawQuery("SELECT updated_hlc, description FROM expenses WHERE id = ?", new String[]{expId})) {
                 if (c.moveToFirst()) {
                     exists = true;
                     localHlc = c.getString(0);
+                    localDesc = c.getString(1);
                 }
             }
+
+            String creatorDev = incoming.optString("created_by_device", "");
+            String rawDesc = incoming.getString("description");
+            String resolvedDesc = MessageCrypto.isEncrypted(rawDesc)
+                    ? tryDecryptExpenseText(groupId, expId, creatorDev, rawDesc)
+                    : rawDesc;
 
             if (!exists) {
                 ContentValues cv = new ContentValues();
                 cv.put("id", expId);
                 cv.put("group_id", groupId);
-                cv.put("description", incoming.getString("description"));
+                cv.put("description", resolvedDesc);
                 cv.put("amount", incoming.getDouble("amount"));
                 cv.put("paid_by", incoming.getString("paid_by"));
                 cv.put("split_between", incoming.get("split_between").toString());
                 cv.put("category", incoming.optString("category", "General"));
                 cv.put("date", incoming.optString("date", todayDate()));
-                cv.put("created_by_device", incoming.getString("created_by_device"));
+                cv.put("created_by_device", creatorDev);
                 cv.put("hlc", incoming.getString("hlc"));
                 cv.put("deleted", incoming.optBoolean("deleted", false) ? 1 : 0);
                 cv.put("updated_hlc", incomingHlc);
@@ -1541,17 +1720,25 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                 return 1;
             }
 
-            if (localHlc != null && HlcClock.compare(incomingHlc, localHlc) > 0) {
+            boolean localBad = isEncryptedOrPlaceholder(localDesc);
+            boolean incomingBad = isEncryptedOrPlaceholder(resolvedDesc);
+            int cmp = (localHlc != null) ? HlcClock.compare(incomingHlc, localHlc) : 1;
+            if (cmp > 0 || (localBad && !incomingBad)) {
                 ContentValues cv = new ContentValues();
-                cv.put("description", incoming.getString("description"));
+                if (!incomingBad || localBad) {
+                    cv.put("description", resolvedDesc);
+                }
                 cv.put("amount", incoming.getDouble("amount"));
                 cv.put("paid_by", incoming.getString("paid_by"));
                 cv.put("split_between", incoming.get("split_between").toString());
                 cv.put("category", incoming.optString("category", "General"));
                 cv.put("date", incoming.optString("date", todayDate()));
                 cv.put("deleted", incoming.optBoolean("deleted", false) ? 1 : 0);
-                cv.put("updated_hlc", incomingHlc);
+                cv.put("updated_hlc", cmp > 0 ? incomingHlc : localHlc);
                 db.update("expenses", cv, "id = ?", new String[]{expId});
+                if (localBad && !incomingBad) {
+                    sActivityBackfilled = false;
+                }
                 return 1;
             }
         } catch (Exception ignored) {}
@@ -2076,11 +2263,25 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         try {
             while (c.moveToNext()) {
                 JSONObject m = new JSONObject();
-                m.put("id", c.getString(c.getColumnIndexOrThrow("id")));
-                m.put("group_id", c.getString(c.getColumnIndexOrThrow("group_id")));
-                m.put("sender_device_id", c.getString(c.getColumnIndexOrThrow("sender_device_id")));
+                String msgId = c.getString(c.getColumnIndexOrThrow("id"));
+                String msgGid = c.getString(c.getColumnIndexOrThrow("group_id"));
+                String senderDev = c.getString(c.getColumnIndexOrThrow("sender_device_id"));
+                String rawText = c.getString(c.getColumnIndexOrThrow("text"));
+                String resolvedText = MessageCrypto.isEncrypted(rawText)
+                        ? tryDecryptMessageText(msgGid, msgId, senderDev, rawText)
+                        : rawText;
+                if (resolvedText != null && !resolvedText.equals(rawText) && !isEncryptedOrPlaceholder(resolvedText)) {
+                    try {
+                        ContentValues mcv = new ContentValues();
+                        mcv.put("text", resolvedText);
+                        db.update("messages", mcv, "id = ?", new String[]{msgId});
+                    } catch (Exception ignored) {}
+                }
+                m.put("id", msgId);
+                m.put("group_id", msgGid);
+                m.put("sender_device_id", senderDev);
                 m.put("sender_name", c.getString(c.getColumnIndexOrThrow("sender_name")));
-                m.put("text", c.getString(c.getColumnIndexOrThrow("text")));
+                m.put("text", resolvedText);
                 m.put("timestamp", c.getString(c.getColumnIndexOrThrow("timestamp")));
                 m.put("hlc", c.getString(c.getColumnIndexOrThrow("hlc")));
                 arr.put(m);
@@ -2118,21 +2319,36 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                         continue;
                     }
 
+                    String senderDev = m.optString("sender_device_id", "");
+                    String rawText = m.getString("text");
+                    String resolvedText = MessageCrypto.isEncrypted(rawText)
+                            ? tryDecryptMessageText(groupId, id, senderDev, rawText)
+                            : rawText;
+
                     boolean exists = false;
-                    try (Cursor c = db.rawQuery("SELECT id FROM messages WHERE id = ?", new String[]{id})) {
-                        exists = c.moveToFirst();
+                    String localText = null;
+                    try (Cursor c = db.rawQuery("SELECT text FROM messages WHERE id = ?", new String[]{id})) {
+                        if (c.moveToFirst()) {
+                            exists = true;
+                            localText = c.getString(0);
+                        }
                     }
 
                     if (!exists) {
                         ContentValues cv = new ContentValues();
                         cv.put("id", id);
                         cv.put("group_id", groupId);
-                        cv.put("sender_device_id", m.getString("sender_device_id"));
+                        cv.put("sender_device_id", senderDev);
                         cv.put("sender_name", m.getString("sender_name"));
-                        cv.put("text", m.getString("text"));
+                        cv.put("text", resolvedText);
                         cv.put("timestamp", ts);
                         cv.put("hlc", hlc);
                         db.insert("messages", null, cv);
+                        merged++;
+                    } else if (isEncryptedOrPlaceholder(localText) && !isEncryptedOrPlaceholder(resolvedText)) {
+                        ContentValues cv = new ContentValues();
+                        cv.put("text", resolvedText);
+                        db.update("messages", cv, "id = ?", new String[]{id});
                         merged++;
                     }
                 } catch (Exception ignored) {}

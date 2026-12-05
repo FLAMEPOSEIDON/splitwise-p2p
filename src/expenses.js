@@ -1182,6 +1182,10 @@ function updateSyncCheckpoint(groupId, peerKey, hlc) {
   ).run(groupId, peerKey, hlc);
 }
 
+function isEncryptedOrPlaceholder(str) {
+  return typeof str === 'string' && (str.startsWith('e2ee:v1:') || str.startsWith('e2ee:v2:') || str === '[Encrypted message]');
+}
+
 function mergeExpensesBatch(groupId, incomingList, hlcClock) {
   if (!Array.isArray(incomingList) || incomingList.length === 0) return 0;
   let merged = 0;
@@ -1195,8 +1199,9 @@ function mergeExpensesBatch(groupId, incomingList, hlcClock) {
         ? re.split_between
         : JSON.stringify(re.split_between || []);
       const isDeleted = re.deleted === 1 || re.deleted === true ? 1 : 0;
+      const incomingDesc = re.description || '';
 
-      const existing = db.prepare(`SELECT updated_hlc FROM expenses WHERE id = ?`).get(expId);
+      const existing = db.prepare(`SELECT updated_hlc, description FROM expenses WHERE id = ?`).get(expId);
       if (!existing) {
         db.prepare(
           `INSERT INTO expenses (id, group_id, description, amount, paid_by, split_between, category, date, created_by_device, hlc, deleted, updated_hlc)
@@ -1204,7 +1209,7 @@ function mergeExpensesBatch(groupId, incomingList, hlcClock) {
         ).run(
           expId,
           groupId,
-          re.description || '',
+          incomingDesc,
           Number(re.amount) || 0,
           typeof re.paid_by === 'string' ? re.paid_by : JSON.stringify(re.paid_by),
           splitStr,
@@ -1216,22 +1221,28 @@ function mergeExpensesBatch(groupId, incomingList, hlcClock) {
           incomingHlc
         );
         merged++;
-      } else if (incomingHlc && compareHLC(incomingHlc, existing.updated_hlc) > 0) {
-        db.prepare(
-          `UPDATE expenses SET description = ?, amount = ?, paid_by = ?, split_between = ?, category = ?, date = ?, deleted = ?, updated_hlc = ?
-           WHERE id = ?`
-        ).run(
-          re.description || '',
-          Number(re.amount) || 0,
-          typeof re.paid_by === 'string' ? re.paid_by : JSON.stringify(re.paid_by),
-          splitStr,
-          re.category || 'General',
-          re.date || new Date().toISOString().split('T')[0],
-          isDeleted,
-          incomingHlc,
-          expId
-        );
-        merged++;
+      } else {
+        const localBad = isEncryptedOrPlaceholder(existing.description);
+        const incomingBad = isEncryptedOrPlaceholder(incomingDesc);
+        const isNewer = incomingHlc && compareHLC(incomingHlc, existing.updated_hlc) > 0;
+        if (isNewer || (localBad && !incomingBad)) {
+          const finalDesc = (!incomingBad || localBad) ? incomingDesc : existing.description;
+          db.prepare(
+            `UPDATE expenses SET description = ?, amount = ?, paid_by = ?, split_between = ?, category = ?, date = ?, deleted = ?, updated_hlc = ?
+             WHERE id = ?`
+          ).run(
+            finalDesc,
+            Number(re.amount) || 0,
+            typeof re.paid_by === 'string' ? re.paid_by : JSON.stringify(re.paid_by),
+            splitStr,
+            re.category || 'General',
+            re.date || new Date().toISOString().split('T')[0],
+            isDeleted,
+            isNewer ? incomingHlc : existing.updated_hlc,
+            expId
+          );
+          merged++;
+        }
       }
     } catch (_) {}
   }
@@ -1252,12 +1263,15 @@ function mergeMessagesBatch(groupId, messagesArr, hlcClock) {
       if (clearedAt && ts <= clearedAt) continue;
       if (retentionCutoff && ts < retentionCutoff) continue;
 
-      const exists = db.prepare(`SELECT id FROM messages WHERE id = ?`).get(m.id);
+      const exists = db.prepare(`SELECT id, text FROM messages WHERE id = ?`).get(m.id);
       if (!exists) {
         db.prepare(
           `INSERT INTO messages (id, group_id, sender_device_id, sender_name, text, timestamp, hlc)
            VALUES (?, ?, ?, ?, ?, ?, ?)`
         ).run(m.id, groupId, m.sender_device_id, m.sender_name, m.text, ts, m.hlc);
+        merged++;
+      } else if (isEncryptedOrPlaceholder(exists.text) && !isEncryptedOrPlaceholder(m.text)) {
+        db.prepare(`UPDATE messages SET text = ? WHERE id = ?`).run(m.text, m.id);
         merged++;
       }
     } catch (_) {}

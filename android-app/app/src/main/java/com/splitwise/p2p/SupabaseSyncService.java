@@ -79,6 +79,7 @@ public class SupabaseSyncService {
     private volatile String lastError = "";
     private volatile boolean connected = false;
     private volatile long lastCloudPurgeMs = 0L;
+    private volatile boolean checkedUnreadableCheckpoints = false;
 
     public SupabaseSyncService(Context context, String deviceId, HlcClock hlcClock, DatabaseHelper db, OnCloudSyncListener listener) {
         this(context, deviceId, "Android Peer", hlcClock, db, listener);
@@ -115,6 +116,9 @@ public class SupabaseSyncService {
                 this.lastSyncTime = obj.optString("lastSyncTime", "");
                 this.lastError = obj.optString("lastError", "");
                 this.connected = obj.optBoolean("connected", false);
+                if (this.enabled && !this.supabaseUrl.isEmpty() && !this.anonKey.isEmpty()) {
+                    db.setCloudCryptoContext(this.supabaseUrl, this.anonKey, this.identity);
+                }
             }
         } catch (Exception ignored) {}
     }
@@ -181,6 +185,7 @@ public class SupabaseSyncService {
         this.supabaseUrl = normUrl;
         this.anonKey = cleanKey;
         this.lastError = "";
+        db.setCloudCryptoContext(this.supabaseUrl, this.anonKey, this.identity);
 
         try {
             testEndpoint(normUrl, cleanKey);
@@ -516,6 +521,13 @@ public class SupabaseSyncService {
 
         int totalMerged = 0;
         try {
+            db.setCloudCryptoContext(supabaseUrl, anonKey, identity);
+            totalMerged += db.healEncryptedRecords();
+            if (!checkedUnreadableCheckpoints) {
+                checkedUnreadableCheckpoints = true;
+                db.resetCheckpointsForUnreadableRecords(CP_PULL, CP_MSG_PULL, DM_BUCKET_ID, ZERO_HLC);
+            }
+
             // 0. Purge expired disappearing chats locally & in Supabase before pulling
             purgeCloudExpiredMessages();
 
@@ -729,11 +741,16 @@ public class SupabaseSyncService {
                 for (int i = 0; i < allLocalExp.length(); i++) {
                     JSONObject exp = allLocalExp.getJSONObject(i);
                     String uHlc = exp.optString("updated_hlc", exp.optString("hlc", ""));
+                    String rawDesc = exp.optString("description", "");
+                    if (DatabaseHelper.isEncryptedOrPlaceholder(rawDesc)) {
+                        if (HlcClock.compare(uHlc, maxPushedHlc) > 0) maxPushedHlc = uHlc;
+                        continue;
+                    }
                     if (ZERO_HLC.equals(pushHlc) || HlcClock.compare(uHlc, pushHlc) > 0) {
                         JSONObject row = new JSONObject();
                         row.put("id", exp.getString("id"));
                         row.put("group_id", gid);
-                        row.put("description", exp.getString("description"));
+                        row.put("description", rawDesc);
                         row.put("amount", exp.getDouble("amount"));
                         row.put("paid_by", exp.getString("paid_by"));
                         row.put("split_between", exp.get("split_between").toString());
@@ -764,6 +781,11 @@ public class SupabaseSyncService {
                 for (int i = 0; i < localMsgs.length(); i++) {
                     JSONObject m = localMsgs.getJSONObject(i);
                     String h = m.optString("hlc", "");
+                    String rawMsgText = m.optString("text", "");
+                    if (DatabaseHelper.isEncryptedOrPlaceholder(rawMsgText)) {
+                        if (HlcClock.compare(h, maxPushedMsgHlc) > 0) maxPushedMsgHlc = h;
+                        continue;
+                    }
                     if (ZERO_HLC.equals(msgPushHlc) || HlcClock.compare(h, msgPushHlc) > 0) {
                         toPushMsgs.add(MessageCrypto.encryptMessageForCloud(m, gid, supabaseUrl, anonKey, identity, null));
                         if (HlcClock.compare(h, maxPushedMsgHlc) > 0) maxPushedMsgHlc = h;
@@ -775,20 +797,24 @@ public class SupabaseSyncService {
                 }
             }
 
-            // 2e. Push Direct Messages
+            // 2e. Push Direct Messages (use v1 project/conv E2EE so DMs remain readable across reinstalls and web/cloud-only peers)
             String dmPushHlc = db.getLastSeenHlc(DM_BUCKET_ID, CP_MSG_PUSH);
             List<String> dmIds = db.listDmConversationIds();
             List<JSONObject> toPushDms = new ArrayList<>();
             String maxPushedDmHlc = dmPushHlc;
             for (String dmId : dmIds) {
                 if (!DatabaseHelper.isDirectConversationParticipant(dmId, deviceId)) continue;
-                String peerPub = getDmPeerPublicKey(dmId);
                 JSONArray dmMsgs = db.listMessages(dmId);
                 for (int i = 0; i < dmMsgs.length(); i++) {
                     JSONObject m = dmMsgs.getJSONObject(i);
                     String h = m.optString("hlc", "");
+                    String rawDmText = m.optString("text", "");
+                    if (DatabaseHelper.isEncryptedOrPlaceholder(rawDmText)) {
+                        if (HlcClock.compare(h, maxPushedDmHlc) > 0) maxPushedDmHlc = h;
+                        continue;
+                    }
                     if (ZERO_HLC.equals(dmPushHlc) || HlcClock.compare(h, dmPushHlc) > 0) {
-                        toPushDms.add(MessageCrypto.encryptMessageForCloud(m, dmId, supabaseUrl, anonKey, identity, peerPub));
+                        toPushDms.add(MessageCrypto.encryptMessageForCloud(m, dmId, supabaseUrl, anonKey, identity, null));
                         if (HlcClock.compare(h, maxPushedDmHlc) > 0) maxPushedDmHlc = h;
                     }
                 }

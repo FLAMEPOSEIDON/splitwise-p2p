@@ -158,6 +158,12 @@ public final class MessageCrypto {
         }
     }
 
+    private static String optSafeString(JSONObject obj, String key, String fallback) {
+        if (obj == null || obj.isNull(key)) return fallback;
+        String val = obj.optString(key, fallback);
+        return val != null ? val : fallback;
+    }
+
     public static JSONObject encryptMessageForCloud(
             JSONObject src,
             String fallbackConvId,
@@ -167,11 +173,11 @@ public final class MessageCrypto {
             String peerPublicKeyB64
     ) throws Exception {
         JSONObject copy = new JSONObject(src.toString());
-        String convId = copy.optString("group_id", fallbackConvId);
+        String convId = optSafeString(copy, "group_id", fallbackConvId);
         if (convId == null || convId.isEmpty()) convId = fallbackConvId;
-        String msgId = copy.optString("id", "");
-        String senderDevId = copy.optString("sender_device_id", "");
-        String plain = copy.optString("text", "");
+        String msgId = optSafeString(copy, "id", "");
+        String senderDevId = optSafeString(copy, "sender_device_id", "");
+        String plain = optSafeString(copy, "text", "");
         copy.put("text", encryptTextWithIdentity(supabaseUrl, anonKey, convId, msgId, senderDevId, plain, identity, peerPublicKeyB64));
         return copy;
     }
@@ -186,11 +192,11 @@ public final class MessageCrypto {
     ) {
         try {
             JSONObject copy = new JSONObject(src.toString());
-            String convId = copy.optString("group_id", fallbackConvId);
+            String convId = optSafeString(copy, "group_id", fallbackConvId);
             if (convId == null || convId.isEmpty()) convId = fallbackConvId;
-            String msgId = copy.optString("id", "");
-            String senderDevId = copy.optString("sender_device_id", "");
-            String rawText = copy.optString("text", "");
+            String msgId = optSafeString(copy, "id", "");
+            String senderDevId = optSafeString(copy, "sender_device_id", "");
+            String rawText = optSafeString(copy, "text", "");
             copy.put("text", decryptTextWithIdentity(supabaseUrl, anonKey, convId, msgId, senderDevId, rawText, identity, peerPublicKeyB64));
             return copy;
         } catch (Exception e) {
@@ -205,9 +211,9 @@ public final class MessageCrypto {
             String anonKey
     ) throws Exception {
         JSONObject copy = new JSONObject(row.toString());
-        String expId = copy.optString("id", "");
-        String creatorDev = copy.optString("created_by_device", "");
-        String desc = copy.optString("description", "");
+        String expId = optSafeString(copy, "id", "");
+        String creatorDev = optSafeString(copy, "created_by_device", "");
+        String desc = optSafeString(copy, "description", "");
         copy.put("description", encryptText(supabaseUrl, anonKey, groupId, "exp:" + expId, creatorDev, desc));
         return copy;
     }
@@ -220,9 +226,9 @@ public final class MessageCrypto {
     ) {
         try {
             JSONObject copy = new JSONObject(row.toString());
-            String expId = copy.optString("id", "");
-            String creatorDev = copy.optString("created_by_device", "");
-            String rawDesc = copy.optString("description", "");
+            String expId = optSafeString(copy, "id", "");
+            String creatorDev = optSafeString(copy, "created_by_device", "");
+            String rawDesc = optSafeString(copy, "description", "");
             copy.put("description", decryptText(supabaseUrl, anonKey, groupId, "exp:" + expId, creatorDev, rawDesc));
             return copy;
         } catch (Exception e) {

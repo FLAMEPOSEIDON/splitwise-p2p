@@ -160,3 +160,83 @@ test('WebSocket LAN Sync enforces shared group authorization on SYNC_REQUEST and
   const secretExpenses = expenses.listExpenses(secretGrp.id);
   assert.equal(secretExpenses.some((e) => e.id === 'exp-injected'), false);
 });
+
+test('mergeExpensesBatch & mergeMessagesBatch heal encrypted rows and protect plaintext', () => {
+  const clock = new HybridLogicalClock('dev_heal');
+  const grp = expenses.createGroup('Heal Group', 'dev_heal', 'Tester');
+  const mem = expenses.listMembers(grp.id)[0];
+  const sameHlc = clock.tick();
+
+  // 1. Stale ciphertext stored locally gets healed by same-HLC plaintext sync
+  expenses.mergeExpensesBatch(grp.id, [{
+    id: 'exp-heal-1',
+    description: 'e2ee:v1:abc:defg1234567890123456',
+    amount: 330,
+    paid_by: mem.id,
+    split_between: [mem.id],
+    category: 'Groceries',
+    date: '2026-12-05',
+    created_by_device: 'dev_heal',
+    hlc: sameHlc,
+    deleted: false,
+    updated_hlc: sameHlc,
+  }], clock);
+
+  expenses.mergeExpensesBatch(grp.id, [{
+    id: 'exp-heal-1',
+    description: 'Fresh Vegetables',
+    amount: 330,
+    paid_by: mem.id,
+    split_between: [mem.id],
+    category: 'Groceries',
+    date: '2026-12-05',
+    created_by_device: 'dev_heal',
+    hlc: sameHlc,
+    deleted: false,
+    updated_hlc: sameHlc,
+  }], clock);
+
+  let row = expenses.listExpenses(grp.id).find((e) => e.id === 'exp-heal-1');
+  assert.equal(row.description, 'Fresh Vegetables');
+
+  // 2. Newer placeholder cannot overwrite existing valid plaintext
+  const newerHlc = clock.tick();
+  expenses.mergeExpensesBatch(grp.id, [{
+    id: 'exp-heal-1',
+    description: '[Encrypted message]',
+    amount: 330,
+    paid_by: mem.id,
+    split_between: [mem.id],
+    category: 'Groceries',
+    date: '2026-12-05',
+    created_by_device: 'dev_heal',
+    hlc: sameHlc,
+    deleted: false,
+    updated_hlc: newerHlc,
+  }], clock);
+
+  row = expenses.listExpenses(grp.id).find((e) => e.id === 'exp-heal-1');
+  assert.equal(row.description, 'Fresh Vegetables');
+
+  // 3. Encrypted message gets healed cleanly by plaintext sync with same ID
+  const msgHlc = clock.tick();
+  expenses.mergeMessagesBatch(grp.id, [{
+    id: 'msg-heal-1',
+    sender_device_id: 'dev_heal',
+    sender_name: 'Tester',
+    text: 'e2ee:v1:iv:ct',
+    timestamp: '2026-12-05T08:00:00.000Z',
+    hlc: msgHlc,
+  }], clock);
+  expenses.mergeMessagesBatch(grp.id, [{
+    id: 'msg-heal-1',
+    sender_device_id: 'dev_heal',
+    sender_name: 'Tester',
+    text: 'Hello everyone!',
+    timestamp: '2026-12-05T08:00:00.000Z',
+    hlc: msgHlc,
+  }], clock);
+
+  const msgs = expenses.listMessages(grp.id);
+  assert.equal(msgs.find((m) => m.id === 'msg-heal-1').text, 'Hello everyone!');
+});
