@@ -3,6 +3,7 @@ name: Build Splitwise P2P Android APK
 on:
   push:
     branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
@@ -78,10 +79,13 @@ jobs:
           retention-days: 30
 
       - name: Prepare Release Asset
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         run: |
           mkdir -p release-assets
           cp android-app/app/build/outputs/apk/release/*.apk release-assets/SplitwiseP2P.apk || true
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            cp release-assets/SplitwiseP2P.apk "release-assets/SplitwiseP2P-${GITHUB_REF_NAME}.apk" || true
+          fi
 
       - name: Publish GitHub Release (In-App Auto-Update Distribution)
         if: github.ref == 'refs/heads/main'
@@ -93,8 +97,21 @@ jobs:
           body: |
             ### 🚀 Splitwise P2P Release
             - **Direct APK download** for seamless in-app auto-updates.
-            - Includes Activity feed tab, Offline Mesh Sync, Google Quick Share, ML Kit Scanner, and INR support.
+            - Includes E2EE encrypted sync, swipe tab switching, monthly Spend history chart, Activity feed, Offline Mesh Sync, Google Quick Share, and INR support.
             - **Commit**: ${{ github.sha }}
           files: release-assets/SplitwiseP2P.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish Versioned GitHub Release (Tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: "Splitwise P2P ${{ github.ref_name }} (Final v1)"
+          generate_release_notes: true
+          files: |
+            release-assets/SplitwiseP2P.apk
+            release-assets/SplitwiseP2P-*.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

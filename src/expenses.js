@@ -143,6 +143,12 @@ function joinGroupStub(groupId, deviceId, yourName) {
   addMember(groupId, yourName, deviceId);
 }
 
+function updateMemberNameForDevice(deviceId, newName) {
+  if (!deviceId || !newName || !newName.trim()) return 0;
+  const res = db.prepare(`UPDATE members SET name = ? WHERE device_id = ?`).run(newName.trim(), deviceId);
+  return res.changes || 0;
+}
+
 function updateGroupInfo(groupId, name, createdBy, createdAt, updatedHlc = '') {
   const cur = getGroup(groupId);
   const incomingValid = name && name.trim() && name.trim().toLowerCase() !== '(syncing...)';
@@ -1436,6 +1442,7 @@ module.exports = {
   updateGroupInfo,
   addMember,
   upsertMember,
+  updateMemberNameForDevice,
   claimMemberSlot,
   getOrCreateMember,
   getGroup,

@@ -311,6 +311,30 @@ class WebServer {
       return;
     }
 
+    // POST /api/device/name
+    if (pathname === '/api/device/name' && req.method === 'POST') {
+      parseBody((err, body) => {
+        if (err || !body || !body.name || !String(body.name).trim()) {
+          sendJson(400, { success: false, error: 'Name is required' });
+          return;
+        }
+        const cleaned = String(body.name).trim();
+        this.deviceName = cleaned;
+        try {
+          expenses.updateMemberNameForDevice(this.deviceId, cleaned);
+        } catch (_) {}
+        if (this.discovery && typeof this.discovery.updateDeviceName === 'function') {
+          try { this.discovery.updateDeviceName(cleaned); } catch (_) {}
+        }
+        if (this.supabaseSync && typeof this.supabaseSync.setDeviceName === 'function') {
+          try { this.supabaseSync.setDeviceName(cleaned); } catch (_) {}
+        }
+        this.broadcastUpdate('PEER_UPDATED', { deviceId: this.deviceId, deviceName: cleaned });
+        sendJson(200, { success: true, deviceName: cleaned });
+      });
+      return;
+    }
+
     // GET /api/qr?text=...
     if (pathname === '/api/qr' && req.method === 'GET') {
       const text = query.text || `https://${getLocalIPs()[0]}:${this.httpsPort}`;

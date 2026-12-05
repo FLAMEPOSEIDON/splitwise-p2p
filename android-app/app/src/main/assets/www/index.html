@@ -358,8 +358,8 @@
           <span>Cloud Sync</span>
         </button>
         <button class="menu-tab-btn" data-subtab="tab-install" onclick="switchMenuSubTab('tab-install')">
-          <span style="font-size: 1.05rem;">🛡️</span>
-          <span>Install & CA</span>
+          <span style="font-size: 1.05rem;">💾</span>
+          <span>App & Backup</span>
         </button>
         <button class="menu-tab-btn" data-subtab="tab-updates" onclick="switchMenuSubTab('tab-updates')">
           <span style="font-size: 1.05rem;">🚀</span>
@@ -507,42 +507,66 @@
         </div>
       </div>
 
-      <!-- SUB-TAB 3: Certificate & Trusted Install -->
+      <!-- SUB-TAB 3: App Tools, Backup & Security (No Root CA Needed) -->
       <div id="view-cert" class="menu-subtab-pane" style="display: none;">
         <div class="section-header">
-          <h2 class="section-title">Trusted Certificate & Installation</h2>
+          <h2 class="section-title">Backup, Share &amp; Security</h2>
         </div>
 
-        <div class="hero-card" style="border-color: rgba(16, 185, 129, 0.4); background: linear-gradient(135deg, rgba(16, 185, 129, 0.08), rgba(6, 182, 212, 0.08));">
+        <!-- Local JSON Backup & Restore Card -->
+        <div class="group-header-card">
           <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 10px;">
-            <div style="width: 36px; height: 36px; border-radius: 10px; background: var(--primary); display: flex; align-items: center; justify-content: center; color: white;">
-              🛡️
+            <div style="width: 38px; height: 38px; border-radius: 10px; background: linear-gradient(135deg, #10b981, #06b6d4); display: flex; align-items: center; justify-content: center; color: white; font-size: 1.2rem;">
+              💾
             </div>
             <div>
-              <h3 style="font-size: 1.05rem;">SettleMint Local CA</h3>
-              <span style="font-size: 0.78rem; color: var(--primary);">Verified Local Authority</span>
+              <h3 style="font-size: 1.05rem; margin: 0;">Backup &amp; Restore</h3>
+              <span style="font-size: 0.78rem; color: var(--primary);">Portable Full JSON Export</span>
             </div>
           </div>
-          <p style="font-size: 0.85rem; color: var(--text-muted); line-height: 1.5; margin-bottom: 16px;">
-            Modern mobile browsers (Chrome on Android, Safari on iOS) require a trusted HTTPS certificate to enable 1-tap app installation and offline background caching.
+          <p style="font-size: 0.83rem; color: var(--text-muted); line-height: 1.5; margin-bottom: 14px;">
+            Export all your groups, expenses, balances, chats, and settings into a single <code>.json</code> file or restore seamlessly on another phone.
           </p>
-          <a href="/splitwise-root-ca.crt" download class="btn btn-primary btn-block">
-            📥 Download Root CA Certificate
-          </a>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-export-full-backup" style="flex: 1;">📤 Export Backup</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-import-full-backup" style="flex: 1;" onclick="document.getElementById('backup-file-input').click()">📥 Restore JSON</button>
+            <input type="file" id="backup-file-input" accept=".json,application/json" style="display: none;">
+          </div>
         </div>
 
-        <h3 style="font-size: 1rem; margin-bottom: 12px; color: var(--text);">How to Install on Your Device:</h3>
-
-        <div class="guide-step">
-          <div class="step-header">
-            <div class="step-num">1</div>
-            <span>Android (Phones & Tablets)</span>
+        <!-- Share / Install App on Friends' Phones -->
+        <div class="group-header-card" style="margin-top: 14px;">
+          <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 10px;">
+            <div style="width: 38px; height: 38px; border-radius: 10px; background: rgba(6, 182, 212, 0.18); display: flex; align-items: center; justify-content: center; font-size: 1.2rem;">
+              📱
+            </div>
+            <div>
+              <h3 style="font-size: 1.02rem; margin: 0;">Install on Another Phone</h3>
+              <span style="font-size: 0.78rem; color: var(--cyan);">Direct APK • Zero Certificates Needed</span>
+            </div>
           </div>
-          <div class="step-body">
-            1. Tap <strong>Download Root CA Certificate</strong> above.<br>
-            2. Open phone <strong>Settings → Security & Privacy → More security settings → Install from device storage → CA certificate</strong>.<br>
-            3. Tap <strong>Install anyway</strong> and select <code>splitwise-root-ca.crt</code>.<br>
-            4. Return to Chrome and tap <strong>Menu (3 dots) → Install app / Add to Home screen</strong>.
+          <p style="font-size: 0.83rem; color: var(--text-muted); line-height: 1.5; margin-bottom: 14px;">
+            Friends only need the SettleMint Android APK — no root CA certificate installation or server setup required. Share the release download link or send your APK via Quick Share.
+          </p>
+          <div style="display: flex; flex-direction: column; gap: 8px;">
+            <button type="button" class="btn btn-secondary btn-block" id="btn-copy-apk-link">🔗 Copy Latest APK Download Link</button>
+            <button type="button" class="btn btn-primary btn-block" id="btn-install-pwa-menu" style="display: none;">📲 Install Web App on Home Screen</button>
+          </div>
+        </div>
+
+        <!-- Privacy & Encryption Summary -->
+        <div class="hero-card" style="margin-top: 14px; border-color: rgba(16, 185, 129, 0.32); background: linear-gradient(135deg, rgba(16, 185, 129, 0.07), rgba(6, 182, 212, 0.06));">
+          <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 8px;">
+            <span style="font-size: 1.2rem;">🛡️</span>
+            <h3 style="font-size: 0.98rem; margin: 0;">End-to-End Protected Mesh</h3>
+          </div>
+          <p style="font-size: 0.81rem; color: var(--text-muted); line-height: 1.48; margin: 0;">
+            Nearby P2P transfers use ephemeral ECDH key exchange with ECDSA identity pinning and AES-256-GCM encrypted frames. Secrets are sealed in Android Keystore.
+          </p>
+          <div class="security-pill-row">
+            <span class="security-pill">🔐 Android Keystore</span>
+            <span class="security-pill">⚡ P2P AES-256-GCM</span>
+            <span class="security-pill">☁️ E2EE Cloud Bridge</span>
           </div>
         </div>
       </div>
@@ -550,7 +574,7 @@
       <!-- SUB-TAB 4: App Version & GitHub Updates -->
       <div id="view-updates" class="menu-subtab-pane" style="display: none;">
         <div class="section-header">
-          <h2 class="section-title">App Updates & Version</h2>
+          <h2 class="section-title">App Updates &amp; Version</h2>
         </div>
 
         <div class="group-header-card">
@@ -561,7 +585,7 @@
               </div>
               <div>
                 <div style="font-weight: 700; font-size: 1rem;">SettleMint Native</div>
-                <div style="font-size: 0.78rem; color: var(--text-dim);" id="app-version-label">v1.3.2 • FLAMEPOSEIDON/splitwise-p2p</div>
+                <div style="font-size: 0.78rem; color: var(--text-dim);" id="app-version-label">v1.4.0 • FLAMEPOSEIDON/splitwise-p2p</div>
               </div>
             </div>
             <button class="btn btn-secondary btn-sm" id="btn-check-updates" onclick="checkForUpdates(true)">
@@ -579,19 +603,6 @@
             <button type="button" class="btn btn-secondary btn-block" onclick="dismissUpdate()" style="font-size: 0.82rem; color: var(--text-muted);">
               ✕ Dismiss / Mark as Installed
             </button>
-          </div>
-        </div>
-
-        <!-- Local JSON Backup & Restore Card -->
-        <div class="group-header-card" style="margin-top: 14px;">
-          <h3 style="font-size: 1rem; margin-bottom: 6px;">💾 Backup &amp; Restore</h3>
-          <p style="font-size: 0.82rem; color: var(--text-muted); line-height: 1.45; margin-bottom: 12px;">
-            Export all groups, balances, chats, and settings into one <code>.json</code> file or restore cleanly on another phone.
-          </p>
-          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-export-full-backup" style="flex: 1;">📤 Export Backup</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-import-full-backup" style="flex: 1;" onclick="document.getElementById('backup-file-input').click()">📥 Restore JSON</button>
-            <input type="file" id="backup-file-input" accept=".json,application/json" style="display: none;">
           </div>
         </div>
       </div>

@@ -16,6 +16,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     public static final String DATABASE_NAME = "splitwise_p2p.db";
     public static final int DATABASE_VERSION = 2;
     private static volatile DatabaseHelper sInstance;
+    private static volatile boolean sActivityBackfilled = false;
 
     public static DatabaseHelper getInstance(Context context) {
         if (sInstance == null) {
@@ -707,7 +708,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                 g.put("totalAmount", roundedTotal);
                 g.put("totalSpend", roundedTotal);
 
-                Map<String, Double> balances = computeBalances(gid);
+                Map<String, Double> balances = computeBalancesFromArrays(members, expenses);
                 JSONObject bObj = new JSONObject();
                 for (Map.Entry<String, Double> entry : balances.entrySet()) {
                     bObj.put(entry.getKey(), entry.getValue());
@@ -1017,28 +1018,33 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     }
 
     public Map<String, Double> computeBalances(String groupId) {
-        JSONArray members = listMembers(groupId);
-        JSONArray expenses = listExpenses(groupId, false);
+        return computeBalancesFromArrays(listMembers(groupId), listExpenses(groupId, false));
+    }
 
+    public Map<String, Double> computeBalancesFromArrays(JSONArray members, JSONArray expenses) {
         Map<String, Double> balances = new HashMap<>();
-        for (int i = 0; i < members.length(); i++) {
-            try {
-                balances.put(members.getJSONObject(i).getString("id"), 0.0);
-            } catch (Exception ignored) {}
+        if (members != null) {
+            for (int i = 0; i < members.length(); i++) {
+                try {
+                    balances.put(members.getJSONObject(i).getString("id"), 0.0);
+                } catch (Exception ignored) {}
+            }
         }
 
-        for (int i = 0; i < expenses.length(); i++) {
-            try {
-                Map<String, Double> paidMap = new HashMap<>();
-                Map<String, Double> shareMap = new HashMap<>();
-                if (!populateExpenseMaps(expenses.getJSONObject(i), paidMap, shareMap)) continue;
-                for (Map.Entry<String, Double> e : paidMap.entrySet()) {
-                    balances.put(e.getKey(), balances.getOrDefault(e.getKey(), 0.0) + e.getValue());
-                }
-                for (Map.Entry<String, Double> e : shareMap.entrySet()) {
-                    balances.put(e.getKey(), balances.getOrDefault(e.getKey(), 0.0) - e.getValue());
-                }
-            } catch (Exception ignored) {}
+        if (expenses != null) {
+            for (int i = 0; i < expenses.length(); i++) {
+                try {
+                    Map<String, Double> paidMap = new HashMap<>();
+                    Map<String, Double> shareMap = new HashMap<>();
+                    if (!populateExpenseMaps(expenses.getJSONObject(i), paidMap, shareMap)) continue;
+                    for (Map.Entry<String, Double> e : paidMap.entrySet()) {
+                        balances.put(e.getKey(), balances.getOrDefault(e.getKey(), 0.0) + e.getValue());
+                    }
+                    for (Map.Entry<String, Double> e : shareMap.entrySet()) {
+                        balances.put(e.getKey(), balances.getOrDefault(e.getKey(), 0.0) - e.getValue());
+                    }
+                } catch (Exception ignored) {}
+            }
         }
 
         for (Map.Entry<String, Double> entry : balances.entrySet()) {
@@ -1339,6 +1345,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                 db.endTransaction();
             }
 
+            sActivityBackfilled = false;
             res.put("success", true);
             res.put("groupId", targetGroupId);
             res.put("importedCount", count);
@@ -1578,33 +1585,36 @@ public class DatabaseHelper extends SQLiteOpenHelper {
             mCur.close();
         }
 
-        // 3. Auto-backfill existing expenses into activity_log if missing
-        try {
-            Cursor bCur = db.rawQuery("SELECT e.id, e.group_id, e.description, e.amount, e.paid_by, e.category, e.date, e.hlc, e.deleted FROM expenses e WHERE NOT EXISTS (SELECT 1 FROM activity_log a WHERE a.group_id = e.group_id AND a.title LIKE '%' || e.description || '%')", null);
-            while (bCur.moveToNext()) {
-                String eGid = bCur.getString(1);
-                String eDesc = bCur.getString(2);
-                double eAmt = bCur.getDouble(3);
-                String ePayer = formatPayerNames(bCur.getString(4));
-                String eCat = bCur.getString(5);
-                String eDate = bCur.getString(6);
-                String eHlc = bCur.getString(7);
-                int isDel = bCur.getInt(8);
-                String ts = parseHlcTimestamp(eHlc);
-                String amtStr = "₹" + String.format(Locale.US, "%.2f", eAmt);
-                String gName = groupMap.getOrDefault(eGid, "Unknown Group");
+        // 3. Auto-backfill existing expenses into activity_log once per process
+        if (!sActivityBackfilled) {
+            sActivityBackfilled = true;
+            try {
+                Cursor bCur = db.rawQuery("SELECT e.id, e.group_id, e.description, e.amount, e.paid_by, e.category, e.date, e.hlc, e.deleted FROM expenses e WHERE NOT EXISTS (SELECT 1 FROM activity_log a WHERE a.group_id = e.group_id AND a.title LIKE '%' || e.description || '%')", null);
+                while (bCur.moveToNext()) {
+                    String eGid = bCur.getString(1);
+                    String eDesc = bCur.getString(2);
+                    double eAmt = bCur.getDouble(3);
+                    String ePayer = formatPayerNames(bCur.getString(4));
+                    String eCat = bCur.getString(5);
+                    String eDate = bCur.getString(6);
+                    String eHlc = bCur.getString(7);
+                    int isDel = bCur.getInt(8);
+                    String ts = parseHlcTimestamp(eHlc);
+                    String amtStr = "₹" + String.format(Locale.US, "%.2f", eAmt);
+                    String gName = groupMap.getOrDefault(eGid, "Unknown Group");
 
-                boolean isPay = (eCat != null && eCat.equalsIgnoreCase("Payment")) || eDesc.toLowerCase().startsWith("payment:");
-                if (isDel == 1) {
-                    logActivity(eGid, "EXPENSE_DELETED", "🗑️", ePayer + " deleted an expense", "\"" + eDesc + "\" (" + amtStr + ") in " + gName, null, 0, ts, eDate);
-                } else if (isPay) {
-                    logActivity(eGid, "PAYMENT_RECORDED", "🤝", ePayer + " recorded payment", "\"" + eDesc + "\" (" + amtStr + ") in " + gName, amtStr, eAmt, ts, eDate);
-                } else {
-                    logActivity(eGid, "EXPENSE_ADDED", getCategoryIcon(eCat), ePayer + " added \"" + eDesc + "\"", "in " + gName + " • " + (eCat != null ? eCat : "General"), amtStr, eAmt, ts, eDate);
+                    boolean isPay = (eCat != null && eCat.equalsIgnoreCase("Payment")) || eDesc.toLowerCase().startsWith("payment:");
+                    if (isDel == 1) {
+                        logActivity(eGid, "EXPENSE_DELETED", "🗑️", ePayer + " deleted an expense", "\"" + eDesc + "\" (" + amtStr + ") in " + gName, null, 0, ts, eDate);
+                    } else if (isPay) {
+                        logActivity(eGid, "PAYMENT_RECORDED", "🤝", ePayer + " recorded payment", "\"" + eDesc + "\" (" + amtStr + ") in " + gName, amtStr, eAmt, ts, eDate);
+                    } else {
+                        logActivity(eGid, "EXPENSE_ADDED", getCategoryIcon(eCat), ePayer + " added \"" + eDesc + "\"", "in " + gName + " • " + (eCat != null ? eCat : "General"), amtStr, eAmt, ts, eDate);
+                    }
                 }
-            }
-            bCur.close();
-        } catch (Exception ignored) {}
+                bCur.close();
+            } catch (Exception ignored) {}
+        }
 
         List<JSONObject> list = new ArrayList<>();
 
@@ -2504,6 +2514,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                     setGroupArchived(archArr.optString(i, ""), true);
                 }
             }
+            sActivityBackfilled = false;
             res.put("success", true);
             res.put("groups", groupsImported);
             res.put("expenses", expensesMerged);

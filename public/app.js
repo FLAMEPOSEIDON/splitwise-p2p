@@ -399,8 +399,18 @@ function triggerHaptic() {
 }
 
 function openModal(modalId) {
+  const curName = (state.info && state.info.deviceName) || localStorage.getItem('splitwise_p2p_registered_name') || '';
   if (modalId === 'modal-create-group') {
     populateCreateGroupNearbyPeers();
+    if (el.createYourName && curName) el.createYourName.value = curName;
+  } else if (modalId === 'modal-join-group') {
+    if (el.joinYourName && curName) el.joinYourName.value = curName;
+  } else if (modalId === 'modal-profile') {
+    if (el.inputProfileName) el.inputProfileName.value = curName;
+  } else if (modalId === 'modal-group-qr') {
+    if (state.currentGroupData && state.currentGroupData.group) {
+      renderGroupQrCode(state.currentGroupData.group);
+    }
   }
   const m = document.getElementById(modalId);
   if (m) {
@@ -503,6 +513,12 @@ function switchMenuSubTab(subTabId) {
 
   if (subTabId === 'tab-mongo') loadMongoStatus();
   if (subTabId === 'tab-updates') checkForUpdates(false);
+  if (subTabId === 'tab-install') {
+    const pwaBtn = document.getElementById('btn-install-pwa-menu');
+    if (pwaBtn) {
+      pwaBtn.style.display = (!isNativeApp && state.deferredInstallPrompt) ? 'block' : 'none';
+    }
+  }
   if (subTabId === 'tab-mesh') {
     renderInfo();
     triggerManualSync();
@@ -725,6 +741,7 @@ async function fetchApi(endpoint, options = {}) {
           httpsPort: info.port || 47811,
           peers: peers,
           isNativeApp: true,
+          appVersion: info.appVersion || '',
         };
       }
       if (endpoint === '/api/groups' && (!options.method || options.method === 'GET')) {
@@ -1131,14 +1148,26 @@ function renderInfo() {
   if (el.profileCardDevId) el.profileCardDevId.textContent = 'Device: ' + (state.info.deviceId ? state.info.deviceId.slice(0, 8) : '...');
 
   if (el.profileModalAvatar) el.profileModalAvatar.textContent = initial;
-  if (el.inputProfileName) el.inputProfileName.value = dName;
+  const profileModalOpen = el.modalProfile && el.modalProfile.classList.contains('open');
+  if (el.inputProfileName && !profileModalOpen && document.activeElement !== el.inputProfileName) {
+    el.inputProfileName.value = dName;
+  }
 
   if (el.netDeviceId) el.netDeviceId.textContent = state.info.deviceId;
   if (el.netDeviceName) el.netDeviceName.textContent = dName;
+  if (el.appVersionLabel && state.info.appVersion) {
+    el.appVersionLabel.textContent = `v${state.info.appVersion} • ${GITHUB_REPO}`;
+  }
 
-  // Universal pre-fill of user's name
-  if (el.createYourName) el.createYourName.value = dName;
-  if (el.joinYourName) el.joinYourName.value = dName;
+  // Universal pre-fill of user's name (never clobber an open or focused form)
+  const createModalOpen = el.modalCreateGroup && el.modalCreateGroup.classList.contains('open');
+  const joinModalOpen = el.modalJoinGroup && el.modalJoinGroup.classList.contains('open');
+  if (el.createYourName && !createModalOpen && document.activeElement !== el.createYourName) {
+    el.createYourName.value = dName;
+  }
+  if (el.joinYourName && !joinModalOpen && document.activeElement !== el.joinYourName) {
+    el.joinYourName.value = dName;
+  }
 
   const primaryIp = state.info.localIPs && state.info.localIPs[0] ? state.info.localIPs[0] : window.location.hostname;
   const port = state.info.httpsPort || 47811;
@@ -1150,11 +1179,17 @@ function renderInfo() {
 
   // Automatic onboarding: if user name was never configured, prompt them with Welcome Registration!
   const hasRegistered = localStorage.getItem('splitwise_p2p_registered_name') || (state.info.nameConfigured === true && !dName.startsWith('Android User '));
-  if (!hasRegistered) {
-    if (el.inputWelcomeName && !el.inputWelcomeName.value) {
+  const welcomeOpen = el.modalWelcomeRegister && el.modalWelcomeRegister.classList.contains('open');
+  if (!hasRegistered && !welcomeOpen) {
+    if (el.inputWelcomeName && !el.inputWelcomeName.value && document.activeElement !== el.inputWelcomeName) {
       el.inputWelcomeName.value = (!dName.startsWith('Android User ')) ? dName : '';
     }
-    setTimeout(() => openModal('modal-welcome-register'), 350);
+    setTimeout(() => {
+      const doneNow = localStorage.getItem('splitwise_p2p_registered_name');
+      if (!doneNow && el.modalWelcomeRegister && !el.modalWelcomeRegister.classList.contains('open')) {
+        openModal('modal-welcome-register');
+      }
+    }, 350);
   }
 }
 
@@ -1732,18 +1767,27 @@ function renderGroupDetail() {
     el.detailGroupBalance.textContent = 'You are settled up';
   }
 
-  renderExpensesList(data.expenses || [], data.members || []);
-  renderBalancesAndSettlements(
-    data.balances || {},
-    data.settlements || [],
-    data.members || [],
-    data.expenses || [],
-    data.simplifiedSettlements || null
-  );
-  renderMembersList(data.members || [], data.group.id);
-  renderTotalTab(data.expenses || [], data.members || [], data.balances || {});
-  renderGroupQrCode(data.group);
-  loadRecurringExpenses(data.group.id);
+  const activeTab = state.activeDetailTab || 'expenses';
+  if (el.membersListContainer && activeTab !== 'members') el.membersListContainer.dataset.renderSig = '';
+  if (el.totalTabContainer && activeTab !== 'total') el.totalTabContainer.dataset.renderSig = '';
+
+  if (activeTab === 'expenses') {
+    renderExpensesList(data.expenses || [], data.members || []);
+  } else if (activeTab === 'balances') {
+    renderBalancesAndSettlements(
+      data.balances || {},
+      data.settlements || [],
+      data.members || [],
+      data.expenses || [],
+      data.simplifiedSettlements || null
+    );
+    loadRecurringExpenses(data.group.id);
+  } else if (activeTab === 'members') {
+    renderMembersList(data.members || [], data.group.id);
+    renderGroupQrCode(data.group);
+  } else if (activeTab === 'total') {
+    renderTotalTab(data.expenses || [], data.members || [], data.balances || {});
+  }
 }
 
 function buildDisambiguatedMemberMap(members) {
@@ -1906,15 +1950,29 @@ function renderExpensesList(expenses, members) {
         <div class="expense-right">
           <div class="expense-amount">${formatMoney(e.amount)}</div>
           <div class="expense-actions">
-            <button class="btn-action" onclick="shareExpenseToChat('${e.id}')" title="Share to Group Chat">💬</button>
-            <button class="btn-action btn-edit" onclick="openEditExpenseModal('${e.id}')" title="Edit">✏️</button>
-            <button class="btn-action btn-del" onclick="deleteExpense('${e.id}')" title="Delete">&times;</button>
+            <button type="button" class="btn-action" data-exp-action="share" data-exp-id="${escapeHtml(e.id)}" title="Share to Group Chat">💬</button>
+            <button type="button" class="btn-action btn-edit" data-exp-action="edit" data-exp-id="${escapeHtml(e.id)}" title="Edit">✏️</button>
+            <button type="button" class="btn-action btn-del" data-exp-action="delete" data-exp-id="${escapeHtml(e.id)}" title="Delete">&times;</button>
           </div>
         </div>
       </div>
     `;
     })
     .join('');
+
+  if (!el.expensesListContainer.dataset.delegatedBound) {
+    el.expensesListContainer.dataset.delegatedBound = '1';
+    el.expensesListContainer.addEventListener('click', (evt) => {
+      const btn = evt.target.closest('[data-exp-action][data-exp-id]');
+      if (!btn) return;
+      const action = btn.dataset.expAction;
+      const expId = btn.dataset.expId;
+      if (!expId) return;
+      if (action === 'share') shareExpenseToChat(expId);
+      else if (action === 'edit') openEditExpenseModal(expId);
+      else if (action === 'delete') deleteExpense(expId);
+    });
+  }
 }
 
 function parseExpenseFlowsJS(exp) {
@@ -2637,6 +2695,12 @@ function renderTotalTab(expenses, members, balances) {
     state.totalSelectedYearMonth = currentYm;
   }
 
+  const totalSig = `${groupName}|${state.totalPeriodMode}|${state.totalSelectedYearMonth}|${myMemberId || ''}|${(members || []).length}|${(expenses || []).map((e) => `${e.id}:${e.updated_hlc || e.hlc}:${e.amount}:${e.deleted ? 1 : 0}:${e.date}:${e.category}`).join(',')}`;
+  if (container.dataset.renderSig === totalSig) {
+    return;
+  }
+  container.dataset.renderSig = totalSig;
+
   const { monthMap, earliestYm, latestYm } = buildGroupMonthlyAnalytics(expenses, members, myMemberId);
   const maxNavigableYm = (latestYm && latestYm > currentYm) ? latestYm : currentYm;
   const selYm = state.totalSelectedYearMonth;
@@ -2794,6 +2858,7 @@ function renderTotalTab(expenses, members, balances) {
   const dockMonthLabel = isAllMode ? formatMonthLongYear(maxNavigableYm) : formatMonthLongYear(selYm);
 
   container.innerHTML = `
+    <div class="total-swipe-body" data-total-swipe-body="1">
     <div class="total-spend-hero">
       <div class="total-spend-group-title">${escapeHtml(groupName)}</div>
       <div class="total-spend-period-sub">${escapeHtml(periodHeading)}</div>
@@ -2851,6 +2916,7 @@ function renderTotalTab(expenses, members, balances) {
         ${memberRowsHtml}
       </div>
     ` : ''}
+    </div>
 
     <div class="total-floating-dock" data-no-swipe="true">
       <button type="button" class="total-dock-alltime ${isAllMode ? 'active' : ''}" id="btn-total-all-time">All time</button>
@@ -2985,6 +3051,11 @@ function renderMembersList(members, groupId) {
   const myDeviceId = state.info && state.info.deviceId;
   const myDevName = state.info && state.info.deviceName;
   const peers = (state.info && state.info.peers) || [];
+  const memSig = `${groupId}|${myDeviceId || ''}|${myDevName || ''}|${(members || []).map((m) => `${m.id}:${m.device_id}:${m.name}`).join(',')}|${peers.map((p) => `${p.deviceId}:${p.name}:${Boolean(p.isOnline)}:${Boolean(p.isCloudOnline)}`).join(',')}`;
+  if (el.membersListContainer && el.membersListContainer.dataset.renderSig === memSig) {
+    return;
+  }
+  if (el.membersListContainer) el.membersListContainer.dataset.renderSig = memSig;
   const nameCounts = {};
   for (const m of members) {
     const isMe = myDeviceId && m.device_id === myDeviceId;
@@ -3162,14 +3233,28 @@ function renderGroupQrCode(group) {
     }
   }
 
+  const cloudTag = (state.cloudConfig && state.cloudConfig.enabled) ? ' • ☁️ Cloud Included' : '';
+  const qrSubtext = `IP: ${primaryIp}:${port} • ID: ${group.id.slice(0, 8)}${cloudTag}`;
+  const qrSig = `${qrData}|${qrSubtext}`;
+  const cacheTarget = el.groupQrContainer || el.modalQrDisplay;
+  if (cacheTarget && cacheTarget.dataset.qrSig === qrSig && cacheTarget.innerHTML) {
+    if (el.modalQrSubtext) el.modalQrSubtext.textContent = qrSubtext;
+    return;
+  }
+
   const svg = generateQrSvgMarkup(qrData);
   if (svg) {
-    if (el.groupQrContainer) el.groupQrContainer.innerHTML = svg;
-    if (el.modalQrDisplay) el.modalQrDisplay.innerHTML = svg;
+    if (el.groupQrContainer) {
+      el.groupQrContainer.dataset.qrSig = qrSig;
+      el.groupQrContainer.innerHTML = svg;
+    }
+    if (el.modalQrDisplay) {
+      el.modalQrDisplay.dataset.qrSig = qrSig;
+      el.modalQrDisplay.innerHTML = svg;
+    }
   }
   if (el.modalQrSubtext) {
-    const cloudTag = (state.cloudConfig && state.cloudConfig.enabled) ? ' • ☁️ Cloud Included' : '';
-    el.modalQrSubtext.textContent = `IP: ${primaryIp}:${port} • ID: ${group.id.slice(0, 8)}${cloudTag}`;
+    el.modalQrSubtext.textContent = qrSubtext;
   }
 }
 
@@ -4301,12 +4386,20 @@ safeOn(el.formWelcomeRegister, 'submit', async (e) => {
   closeModal('modal-welcome-register');
   if (isNativeApp && window.AndroidBridge && window.AndroidBridge.setDeviceName) {
     window.AndroidBridge.setDeviceName(name);
+  } else {
+    await fetchApi('/api/device/name', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
   }
   localStorage.setItem('splitwise_p2p_registered_name', name);
   if (state.info) {
     state.info.deviceName = name;
     state.info.nameConfigured = true;
   }
+  if (el.membersListContainer) el.membersListContainer.dataset.renderSig = '';
+  if (el.expensesListContainer) el.expensesListContainer.dataset.renderSig = '';
+  if (el.totalTabContainer) el.totalTabContainer.dataset.renderSig = '';
   if (el.createYourName) el.createYourName.value = name;
   if (el.joinYourName) el.joinYourName.value = name;
   renderInfo();
@@ -4316,18 +4409,26 @@ safeOn(el.formWelcomeRegister, 'submit', async (e) => {
 
 safeOn(el.formProfileName, 'submit', async (e) => {
   e.preventDefault();
-  const newName = el.inputProfileName.value.trim();
+  const newName = el.inputProfileName ? el.inputProfileName.value.trim() : '';
   if (!newName) return;
 
   closeModal('modal-profile');
   if (isNativeApp && window.AndroidBridge && window.AndroidBridge.setDeviceName) {
     window.AndroidBridge.setDeviceName(newName);
+  } else {
+    await fetchApi('/api/device/name', {
+      method: 'POST',
+      body: JSON.stringify({ name: newName }),
+    });
   }
   localStorage.setItem('splitwise_p2p_registered_name', newName);
   if (state.info) {
     state.info.deviceName = newName;
     state.info.nameConfigured = true;
   }
+  if (el.membersListContainer) el.membersListContainer.dataset.renderSig = '';
+  if (el.expensesListContainer) el.expensesListContainer.dataset.renderSig = '';
+  if (el.totalTabContainer) el.totalTabContainer.dataset.renderSig = '';
   if (el.createYourName) el.createYourName.value = newName;
   if (el.joinYourName) el.joinYourName.value = newName;
   renderInfo();
@@ -4622,12 +4723,25 @@ function switchDetailTab(targetTab, animDir = null) {
 
   updateFabVisibility();
 
-  if (targetTab === 'total' && state.currentGroupData) {
-    renderTotalTab(
-      state.currentGroupData.expenses || [],
-      state.currentGroupData.members || [],
-      state.currentGroupData.balances || {}
-    );
+  if (state.currentGroupData) {
+    const data = state.currentGroupData;
+    if (targetTab === 'expenses') {
+      renderExpensesList(data.expenses || [], data.members || []);
+    } else if (targetTab === 'balances') {
+      renderBalancesAndSettlements(
+        data.balances || {},
+        data.settlements || [],
+        data.members || [],
+        data.expenses || [],
+        data.simplifiedSettlements || null
+      );
+      if (data.group && data.group.id) loadRecurringExpenses(data.group.id);
+    } else if (targetTab === 'members') {
+      renderMembersList(data.members || [], data.group ? data.group.id : state.activeGroupId);
+      if (data.group) renderGroupQrCode(data.group);
+    } else if (targetTab === 'total') {
+      renderTotalTab(data.expenses || [], data.members || [], data.balances || {});
+    }
   }
 }
 window.switchDetailTab = switchDetailTab;
@@ -6249,6 +6363,33 @@ window.resetEqualShares = resetEqualShares;
 safeOn(el.btnPerformUpdate, 'click', performAppUpdate);
 safeOn(el.btnHeaderUpdate, 'click', openUpdateModal);
 
+safeOn(document.getElementById('btn-copy-apk-link'), 'click', async () => {
+  const apkUrl = `https://github.com/${GITHUB_REPO}/releases/latest/download/SplitwiseP2P.apk`;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(apkUrl);
+    }
+    triggerHaptic();
+    showToast('🔗 Latest APK link copied! Share it with friends.');
+  } catch (_) {
+    showToast(apkUrl);
+  }
+});
+
+safeOn(document.getElementById('btn-install-pwa-menu'), 'click', async () => {
+  if (!state.deferredInstallPrompt) {
+    showToast('Use your browser menu → Add to Home screen');
+    return;
+  }
+  state.deferredInstallPrompt.prompt();
+  try {
+    await state.deferredInstallPrompt.userChoice;
+  } catch (_) {}
+  state.deferredInstallPrompt = null;
+  const pwaBtn = document.getElementById('btn-install-pwa-menu');
+  if (pwaBtn) pwaBtn.style.display = 'none';
+});
+
 function setupViewportLock() {
   const vv = window.visualViewport;
   let baseHeight = vv ? vv.height : window.innerHeight;
@@ -6285,82 +6426,180 @@ function setupViewportLock() {
   updateViewportMetrics();
 }
 
-function hasHorizontalScrollAncestor(node) {
-  let cur = node;
-  while (cur && cur !== document.body) {
-    if (cur.nodeType === 1) {
-      const style = window.getComputedStyle(cur);
-      const ox = style ? style.overflowX : '';
-      if ((ox === 'auto' || ox === 'scroll') && cur.scrollWidth > cur.clientWidth + 6) {
-        return true;
-      }
-    }
-    cur = cur.parentElement;
+function isInsideHorizontalScroller(target) {
+  if (!target || typeof target.closest !== 'function') return false;
+  const scroller = target.closest('.filter-scroll, .total-bars-scroll, .total-cal-year-pills, .menu-tabs-bar, .tabs');
+  return Boolean(scroller && scroller.scrollWidth > scroller.clientWidth + 6);
+}
+
+function getSwipeContext() {
+  if (state.activeView === 'view-group-detail') {
+    const tabs = ['expenses', 'balances', 'members', 'total'];
+    const curTab = state.activeDetailTab || 'expenses';
+    const curIdx = tabs.indexOf(curTab);
+    const dragEl = curTab === 'total'
+      ? document.querySelector('#tab-content-total [data-total-swipe-body="1"]')
+      : document.getElementById(`tab-content-${curTab}`);
+    return {
+      mode: 'detail',
+      items: tabs,
+      curIdx,
+      dragEl,
+      canPrev: curIdx > 0,
+      canNext: curIdx >= 0 && curIdx < tabs.length - 1,
+    };
   }
-  return false;
+  const rootViews = ['view-groups', 'view-chat', 'view-activity', 'view-menu'];
+  const curIdx = rootViews.indexOf(state.activeView);
+  if (curIdx === -1) return null;
+  return {
+    mode: 'root',
+    items: rootViews,
+    curIdx,
+    dragEl: document.getElementById(state.activeView),
+    canPrev: curIdx > 0,
+    canNext: curIdx < rootViews.length - 1,
+  };
 }
 
 function setupSwipeTabNavigation() {
   let startX = null;
   let startY = null;
+  let lastDx = 0;
+  let lastDy = 0;
   let startTime = 0;
+  let lockedAxis = null;
+  let swipeCtx = null;
+  let dragRafId = null;
+  let pendingX = 0;
+  let pendingOpacity = 1;
+
+  const resetDragVisual = (elToReset, animate) => {
+    if (!elToReset) return;
+    if (animate) {
+      elToReset.classList.add('swipe-snap-back');
+      elToReset.style.transform = '';
+      elToReset.style.opacity = '';
+      setTimeout(() => elToReset.classList.remove('swipe-snap-back'), 240);
+    } else {
+      elToReset.classList.remove('swipe-snap-back');
+      elToReset.style.transform = '';
+      elToReset.style.opacity = '';
+    }
+  };
 
   document.addEventListener('touchstart', (e) => {
-    if (!e.touches || e.touches.length !== 1) {
-      startX = null;
-      return;
-    }
-    if (document.querySelector('.modal-overlay.open')) {
+    if (!e.touches || e.touches.length !== 1 || document.body.classList.contains('modal-open')) {
       startX = null;
       return;
     }
     const target = e.target;
-    if (target && (target.closest('input, textarea, select, [data-no-swipe]') || hasHorizontalScrollAncestor(target))) {
+    if (target && (target.closest('input, textarea, select, [data-no-swipe]') || isInsideHorizontalScroller(target))) {
+      startX = null;
+      return;
+    }
+    swipeCtx = getSwipeContext();
+    if (!swipeCtx) {
       startX = null;
       return;
     }
     startX = e.touches[0].clientX;
     startY = e.touches[0].clientY;
+    lastDx = 0;
+    lastDy = 0;
     startTime = Date.now();
+    lockedAxis = null;
+    if (swipeCtx.dragEl) {
+      swipeCtx.dragEl.classList.remove('swipe-snap-back');
+    }
   }, { passive: true });
 
-  document.addEventListener('touchend', (e) => {
-    if (startX === null || !e.changedTouches || e.changedTouches.length !== 1) return;
-    const endX = e.changedTouches[0].clientX;
-    const endY = e.changedTouches[0].clientY;
-    const dx = endX - startX;
-    const dy = endY - startY;
-    const elapsed = Date.now() - startTime;
-    startX = null;
+  document.addEventListener('touchmove', (e) => {
+    if (startX === null || !e.touches || e.touches.length !== 1) return;
+    const dx = e.touches[0].clientX - startX;
+    const dy = e.touches[0].clientY - startY;
+    lastDx = dx;
+    lastDy = dy;
 
-    if (elapsed > 650) return;
-    if (Math.abs(dx) < 62 || Math.abs(dx) < Math.abs(dy) * 1.45 || Math.abs(dy) > 95) return;
-
-    const dir = dx < 0 ? 1 : -1;
-    const animDir = dir > 0 ? 'next' : 'prev';
-
-    if (state.activeView === 'view-group-detail') {
-      const tabs = ['expenses', 'balances', 'members', 'total'];
-      const curIdx = tabs.indexOf(state.activeDetailTab || 'expenses');
-      const nextIdx = curIdx + dir;
-      if (nextIdx >= 0 && nextIdx < tabs.length) {
-        triggerHaptic();
-        switchDetailTab(tabs[nextIdx], animDir);
+    if (!lockedAxis) {
+      if (Math.abs(dy) > 12 && Math.abs(dy) >= Math.abs(dx)) {
+        lockedAxis = 'y';
+        startX = null;
+        return;
       }
+      if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+        lockedAxis = 'x';
+      } else {
+        return;
+      }
+    }
+
+    if (lockedAxis === 'x' && swipeCtx && swipeCtx.dragEl) {
+      const movingRight = dx > 0;
+      const blockedEdge = (movingRight && !swipeCtx.canPrev) || (!movingRight && !swipeCtx.canNext);
+      const factor = blockedEdge ? 0.2 : 0.55;
+      pendingX = Math.max(-135, Math.min(135, dx * factor));
+      pendingOpacity = blockedEdge ? 1 : Math.max(0.72, 1 - Math.abs(pendingX) / 420);
+      if (!dragRafId) {
+        dragRafId = requestAnimationFrame(() => {
+          dragRafId = null;
+          if (swipeCtx && swipeCtx.dragEl && lockedAxis === 'x') {
+            swipeCtx.dragEl.style.transform = `translate3d(${pendingX.toFixed(1)}px, 0, 0)`;
+            swipeCtx.dragEl.style.opacity = String(pendingOpacity);
+          }
+        });
+      }
+    }
+  }, { passive: true });
+
+  const finishSwipe = (e, cancelled) => {
+    if (dragRafId) {
+      cancelAnimationFrame(dragRafId);
+      dragRafId = null;
+    }
+    if (startX === null) return;
+    const touch = e.changedTouches && e.changedTouches[0];
+    const dx = touch ? (touch.clientX - startX) : lastDx;
+    const dy = touch ? (touch.clientY - startY) : lastDy;
+    const elapsed = Date.now() - startTime;
+    const ctx = swipeCtx;
+    const wasHorizontal = lockedAxis === 'x';
+    startX = null;
+    swipeCtx = null;
+    lockedAxis = null;
+
+    if (cancelled || !ctx) {
+      if (ctx && ctx.dragEl) resetDragVisual(ctx.dragEl, true);
       return;
     }
 
-    const rootViews = ['view-groups', 'view-chat', 'view-activity', 'view-menu'];
-    const rootIdx = rootViews.indexOf(state.activeView);
-    if (rootIdx !== -1) {
-      if (state.activeView === 'view-chat' && Math.abs(dx) < 82) return;
-      const nextIdx = rootIdx + dir;
-      if (nextIdx >= 0 && nextIdx < rootViews.length) {
+    const isFastFlick = elapsed < 280 && Math.abs(dx) >= 38;
+    const isLongDrag = elapsed <= 750 && Math.abs(dx) >= 62;
+    const chatGuardOk = !(ctx.mode === 'root' && state.activeView === 'view-chat' && Math.abs(dx) < 74);
+    const validAngle = Math.abs(dx) > Math.abs(dy) * 1.3 && Math.abs(dy) <= 105;
+
+    if ((isFastFlick || isLongDrag) && chatGuardOk && validAngle) {
+      const dir = dx < 0 ? 1 : -1;
+      const nextIdx = ctx.curIdx + dir;
+      if (nextIdx >= 0 && nextIdx < ctx.items.length) {
+        resetDragVisual(ctx.dragEl, false);
         triggerHaptic();
-        switchView(rootViews[nextIdx]);
+        if (ctx.mode === 'detail') {
+          switchDetailTab(ctx.items[nextIdx], dir > 0 ? 'next' : 'prev');
+        } else {
+          switchView(ctx.items[nextIdx]);
+        }
+        return;
       }
     }
-  }, { passive: true });
+
+    if (wasHorizontal && ctx.dragEl) {
+      resetDragVisual(ctx.dragEl, true);
+    }
+  };
+
+  document.addEventListener('touchend', (e) => finishSwipe(e, false), { passive: true });
+  document.addEventListener('touchcancel', (e) => finishSwipe(e, true), { passive: true });
 }
 
 // Initialize on Load

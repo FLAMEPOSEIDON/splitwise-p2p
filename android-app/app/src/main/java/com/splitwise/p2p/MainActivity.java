@@ -85,7 +85,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     public static volatile boolean isAnyForeground = false;
 
     private String deviceId;
-    private String deviceName;
+    private volatile String deviceName;
     private volatile boolean isAppInForeground = false;
 
     private HlcClock hlcClock;
@@ -173,6 +173,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         webViewReady = false;
         webView = new WebView(this);
         webView.setBackgroundColor(0xFF0F172A);
+        webView.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null);
         webView.setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
         webView.setVerticalScrollBarEnabled(false);
         webView.setHorizontalScrollBarEnabled(false);
@@ -187,6 +188,9 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         settings.setAllowFileAccessFromFileURLs(false);
         settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            settings.setOffscreenPreRaster(true);
+        }
 
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
@@ -689,6 +693,11 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                 obj.put("ip", getLocalIpAddress());
                 obj.put("port", P2pSyncService.SYNC_PORT);
                 obj.put("isNativeApp", true);
+                String verName = "1.4.0";
+                try {
+                    verName = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+                } catch (Exception ignored) {}
+                obj.put("appVersion", verName);
                 return obj.toString();
             } catch (Exception e) {
                 return "{}";
@@ -698,22 +707,23 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         @JavascriptInterface
         public void setDeviceName(String newName) {
             if (newName == null || newName.trim().isEmpty()) return;
-            deviceName = newName.trim();
+            String cleaned = newName.trim();
+            deviceName = cleaned;
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                     .edit()
-                    .putString(PREF_DEVICE_NAME, deviceName)
+                    .putString(PREF_DEVICE_NAME, cleaned)
                     .putBoolean(PREF_NAME_CONFIGURED, true)
-                    .apply();
+                    .commit();
 
-            dbHelper.updateMemberNameForDevice(deviceId, deviceName);
+            dbHelper.updateMemberNameForDevice(deviceId, cleaned);
             if (syncService != null) {
-                syncService.updateDeviceName(deviceName);
+                syncService.updateDeviceName(cleaned);
             }
             if (nearbySyncService != null) {
-                nearbySyncService.updateDeviceName(deviceName);
+                nearbySyncService.updateDeviceName(cleaned);
             }
             if (supabaseSyncService != null) {
-                supabaseSyncService.setDeviceName(deviceName);
+                supabaseSyncService.setDeviceName(cleaned);
             }
             broadcastAllSyncs();
         }
@@ -827,12 +837,14 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         public String getGroupDetail(String groupId) {
             try {
                 JSONObject res = new JSONObject();
+                JSONArray members = dbHelper.listMembers(groupId);
+                JSONArray expenses = dbHelper.listExpenses(groupId, false);
                 res.put("group", dbHelper.getGroup(groupId));
-                res.put("members", dbHelper.listMembers(groupId));
-                res.put("expenses", dbHelper.listExpenses(groupId, false));
+                res.put("members", members);
+                res.put("expenses", expenses);
 
                 JSONObject bObj = new JSONObject();
-                for (java.util.Map.Entry<String, Double> entry : dbHelper.computeBalances(groupId).entrySet()) {
+                for (java.util.Map.Entry<String, Double> entry : dbHelper.computeBalancesFromArrays(members, expenses).entrySet()) {
                     bObj.put(entry.getKey(), entry.getValue());
                 }
                 res.put("balances", bObj);
