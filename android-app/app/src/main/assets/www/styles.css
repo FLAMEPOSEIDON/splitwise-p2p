@@ -3086,7 +3086,7 @@ body.group-chat-active.keyboard-open .bottom-nav {
 
 /* Splitwise-Style Total Analytics & Monthly History Chart */
 #tab-content-total {
-  padding-bottom: 92px;
+  padding-bottom: 12px;
 }
 
 .total-spend-hero {
@@ -3297,23 +3297,19 @@ body.group-chat-active.keyboard-open .bottom-nav {
   margin-top: 4px;
 }
 
-/* Floating Period Navigation Pill Bar (All time | < Month Year ▾ >) */
+/* Top Period Navigation Pill Bar (All time | < Month Year ▾ >) */
 .total-floating-dock {
-  position: fixed;
-  left: 50%;
-  transform: translateX(-50%);
-  bottom: 72px;
-  width: calc(100% - 20px);
-  max-width: 480px;
-  z-index: 65;
-  background: rgba(24, 34, 52, 0.98);
+  position: relative;
+  width: 100%;
+  margin: 0 0 14px 0;
+  background: rgba(24, 34, 52, 0.96);
   border: 1px solid rgba(148, 163, 184, 0.24);
   border-radius: 999px;
   padding: 5px;
   display: flex;
   align-items: center;
   gap: 6px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
 }
 
 .total-dock-alltime {
@@ -3501,8 +3497,6 @@ body.group-chat-active.keyboard-open .bottom-nav {
     width: 36px;
   }
   .total-floating-dock {
-    bottom: 68px;
-    width: calc(100% - 14px);
     padding: 4px;
     gap: 4px;
   }
