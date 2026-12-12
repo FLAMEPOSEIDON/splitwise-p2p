@@ -182,6 +182,30 @@ public final class MessageCrypto {
         return copy;
     }
 
+    private static String decryptFieldWithFallbacks(
+            String supabaseUrl,
+            String anonKey,
+            String convId,
+            String msgId,
+            String senderDeviceId,
+            String rawValue,
+            DeviceIdentity identity,
+            String peerPublicKeyB64
+    ) {
+        if (!isEncrypted(rawValue)) return rawValue;
+        String safeSender = senderDeviceId != null ? senderDeviceId : "";
+        String dec = decryptTextWithIdentity(supabaseUrl, anonKey, convId, msgId, safeSender, rawValue, identity, peerPublicKeyB64);
+        if (!"[Encrypted message]".equals(dec)) return dec;
+        // Fallback for rows encrypted with empty or literal "null" sender AAD by older clients
+        for (String altSender : new String[]{"", "null"}) {
+            if (altSender.equals(safeSender)) continue;
+            String alt = decryptTextWithIdentity(supabaseUrl, anonKey, convId, msgId, altSender, rawValue, identity, peerPublicKeyB64);
+            if (!"[Encrypted message]".equals(alt)) return alt;
+        }
+        // Preserve raw ciphertext so later key/peer sync or healEncryptedRecords() can still recover it
+        return rawValue;
+    }
+
     public static JSONObject decryptMessageFromCloud(
             JSONObject src,
             String fallbackConvId,
@@ -197,7 +221,7 @@ public final class MessageCrypto {
             String msgId = optSafeString(copy, "id", "");
             String senderDevId = optSafeString(copy, "sender_device_id", "");
             String rawText = optSafeString(copy, "text", "");
-            copy.put("text", decryptTextWithIdentity(supabaseUrl, anonKey, convId, msgId, senderDevId, rawText, identity, peerPublicKeyB64));
+            copy.put("text", decryptFieldWithFallbacks(supabaseUrl, anonKey, convId, msgId, senderDevId, rawText, identity, peerPublicKeyB64));
             return copy;
         } catch (Exception e) {
             return src;
@@ -229,7 +253,7 @@ public final class MessageCrypto {
             String expId = optSafeString(copy, "id", "");
             String creatorDev = optSafeString(copy, "created_by_device", "");
             String rawDesc = optSafeString(copy, "description", "");
-            copy.put("description", decryptText(supabaseUrl, anonKey, groupId, "exp:" + expId, creatorDev, rawDesc));
+            copy.put("description", decryptFieldWithFallbacks(supabaseUrl, anonKey, groupId, "exp:" + expId, creatorDev, rawDesc, null, null));
             return copy;
         } catch (Exception e) {
             return row;

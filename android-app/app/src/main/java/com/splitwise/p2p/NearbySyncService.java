@@ -391,7 +391,7 @@ public class NearbySyncService {
 
     private void sendHello(String endpointId) {
         try {
-            JSONArray groups = db.listGroups(deviceId);
+            JSONArray groups = db.listGroupIdsAndMeta();
             JSONArray groupIds = new JSONArray();
             JSONObject groupMeta = new JSONObject();
             String peerDevId = endpointToDeviceId.get(endpointId);
@@ -549,7 +549,7 @@ public class NearbySyncService {
             }
 
             JSONArray remoteGroups = msg.getJSONArray("groups");
-            JSONArray myGroups = db.listGroups(deviceId);
+            JSONArray myGroups = db.listGroupIdsAndMeta();
             Set<String> myGroupSet = new HashSet<>();
             for (int i = 0; i < myGroups.length(); i++) {
                 myGroupSet.add(myGroups.getJSONObject(i).getString("id"));
@@ -732,7 +732,9 @@ public class NearbySyncService {
                     merged = db.mergeMessagesBatch(hlcClock, gid, messages);
                 }
                 final int count = merged;
+                if (count > 0) {
                 mainHandler.post(() -> listener.onDataMerged(count));
+            }
                 return;
             }
             if (!db.isDeviceMemberOfGroup(gid, deviceId)) return;
@@ -754,7 +756,9 @@ public class NearbySyncService {
                 merged = db.mergeMessagesBatch(hlcClock, gid, messages);
             }
             final int count = merged;
-            mainHandler.post(() -> listener.onDataMerged(count));
+            if (count > 0) {
+                mainHandler.post(() -> listener.onDataMerged(count));
+            }
         } catch (Exception e) {
             Log.e(TAG, "Error handling SYNC_DATA_HEADER", e);
         }
@@ -773,7 +777,9 @@ public class NearbySyncService {
                 db.updateCheckpoint(gid, remoteDeviceId, hlcClock.tick());
             }
             final int count = merged;
-            mainHandler.post(() -> listener.onDataMerged(count));
+            if (count > 0) {
+                mainHandler.post(() -> listener.onDataMerged(count));
+            }
         } catch (Exception e) {
             Log.e(TAG, "Error handling SYNC_DATA_CHUNK", e);
         }
@@ -831,7 +837,9 @@ public class NearbySyncService {
             }
 
             final int count = totalMerged;
-            mainHandler.post(() -> listener.onDataMerged(count));
+            if (count > 0) {
+                mainHandler.post(() -> listener.onDataMerged(count));
+            }
         } catch (Exception e) {
             Log.e(TAG, "Error handling SYNC_DATA", e);
         }

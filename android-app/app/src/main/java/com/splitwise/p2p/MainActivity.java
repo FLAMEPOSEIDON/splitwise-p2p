@@ -494,20 +494,22 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
 
     @Override
     public void onDataMerged(int count) {
+        if (count <= 0) return;
         notifyWebView("DATA_MERGED");
-        if (count > 0 && !isAppInForeground) {
+        if (!isAppInForeground) {
             BackgroundSyncService.showAlertNotification(this, "SettleMint Synced", count + " new update(s) received from nearby peer");
         }
-        if (count > 0 && supabaseSyncService != null && supabaseSyncService.isEnabled()) {
-            // Bridge offline mesh changes up to Supabase when online
+        if (supabaseSyncService != null && supabaseSyncService.isEnabled()) {
+            // Bridge offline mesh changes & healed plaintext up to Supabase when online
             supabaseSyncService.scheduleSync();
         }
     }
 
     @Override
     public void onCloudDataMerged(int count) {
+        if (count <= 0) return;
         notifyWebView("DATA_MERGED");
-        if (count > 0 && !isAppInForeground) {
+        if (!isAppInForeground) {
             BackgroundSyncService.showAlertNotification(this, "SettleMint Cloud Update", count + " new update(s) synced");
         }
     }
@@ -636,17 +638,15 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
             try {
                 dbHelper.purgeExpiredMessages();
                 int generated = dbHelper.processDueRecurringExpenses(hlcClock, deviceId);
+                if (syncService != null) syncService.broadcastSync();
+                if (nearbySyncService != null) nearbySyncService.broadcastSync();
                 if (generated > 0) {
-                    broadcastAllSyncs();
                     notifyWebView("DATA_MERGED");
                 }
             } catch (Exception ignored) {}
         }, "resume-maintenance").start();
-        if (syncService != null) syncService.broadcastSync();
-        if (nearbySyncService != null) nearbySyncService.broadcastSync();
         if (supabaseSyncService != null) supabaseSyncService.onAppResume();
         syncBackgroundServiceState();
-        notifyWebView("DATA_MERGED");
         dispatchPendingNotificationOpen();
     }
 
@@ -844,12 +844,13 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                 res.put("expenses", expenses);
 
                 JSONObject bObj = new JSONObject();
-                for (java.util.Map.Entry<String, Double> entry : dbHelper.computeBalancesFromArrays(members, expenses).entrySet()) {
+                java.util.Map<String, Double> balances = dbHelper.computeBalancesFromArrays(members, expenses);
+                for (java.util.Map.Entry<String, Double> entry : balances.entrySet()) {
                     bObj.put(entry.getKey(), entry.getValue());
                 }
                 res.put("balances", bObj);
-                res.put("settlements", dbHelper.computePairwiseDebts(groupId));
-                res.put("simplifiedSettlements", dbHelper.simplifyDebts(groupId));
+                res.put("settlements", dbHelper.computePairwiseDebtsFromExpenses(expenses));
+                res.put("simplifiedSettlements", dbHelper.simplifyDebtsFromBalances(balances));
 
                 return res.toString();
             } catch (Exception e) {
@@ -1516,7 +1517,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                 android.content.pm.PackageInfo pInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
                 return pInfo.versionName;
             } catch (Exception e) {
-                return "1.3.2";
+                return "1.4.1";
             }
         }
 
@@ -1539,7 +1540,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                 }
                 HttpURLConnection conn = (HttpURLConnection) u.openConnection();
                 conn.setConnectTimeout(15000);
-                conn.setReadTimeout(30000);
+                conn.setReadTimeout(90000);
                 conn.setInstanceFollowRedirects(false);
                 conn.setRequestProperty("User-Agent", "SplitwiseP2P-Android");
                 String host = u.getHost().toLowerCase(Locale.US);
@@ -1569,14 +1570,20 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
             throw new Exception("Too many redirects for " + initialUrl);
         }
 
+        @SuppressWarnings("deprecation")
         private boolean verifyApkMatchesInstalledApp(File apkFile) {
             try {
                 PackageManager pm = getPackageManager();
+                String path = apkFile.getAbsolutePath();
                 int flags = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
-                        ? (PackageManager.GET_SIGNING_CERTIFICATES | PackageManager.GET_SIGNATURES)
+                        ? PackageManager.GET_SIGNING_CERTIFICATES
                         : PackageManager.GET_SIGNATURES;
-                android.content.pm.PackageInfo archiveInfo = pm.getPackageArchiveInfo(apkFile.getAbsolutePath(), flags);
+                android.content.pm.PackageInfo archiveInfo = pm.getPackageArchiveInfo(path, flags);
                 android.content.pm.PackageInfo selfInfo = pm.getPackageInfo(getPackageName(), flags);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                        && (archiveInfo == null || archiveInfo.signingInfo == null)) {
+                    archiveInfo = pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNATURES);
+                }
                 if (archiveInfo == null || !getPackageName().equals(archiveInfo.packageName)) {
                     return false;
                 }

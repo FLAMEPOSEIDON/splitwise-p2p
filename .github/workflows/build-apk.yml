@@ -81,8 +81,13 @@ jobs:
       - name: Prepare Release Asset
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
         run: |
+          APP_VERSION=$(grep 'versionName' android-app/app/build.gradle | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "APP_VERSION=${APP_VERSION}" >> "$GITHUB_ENV"
           mkdir -p release-assets
           cp android-app/app/build/outputs/apk/release/*.apk release-assets/SplitwiseP2P.apk || true
+          if [ -n "${APP_VERSION}" ]; then
+            cp release-assets/SplitwiseP2P.apk "release-assets/SplitwiseP2P-v${APP_VERSION}.apk" || true
+          fi
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             cp release-assets/SplitwiseP2P.apk "release-assets/SplitwiseP2P-${GITHUB_REF_NAME}.apk" || true
           fi
@@ -93,13 +98,16 @@ jobs:
         continue-on-error: true
         with:
           tag_name: latest
-          name: "Splitwise P2P — Latest Release"
+          name: "Splitwise P2P v${{ env.APP_VERSION }} (Latest)"
+          make_latest: "true"
           body: |
-            ### 🚀 Splitwise P2P Release
+            ### 🚀 Splitwise P2P v${{ env.APP_VERSION }}
             - **Direct APK download** for seamless in-app auto-updates.
-            - Includes E2EE encrypted sync, swipe tab switching, monthly Spend history chart, Activity feed, Offline Mesh Sync, Google Quick Share, and INR support.
+            - Includes E2EE encrypted Cloud & P2P sync, swipe tab switching, monthly spend history, Activity feed, Offline Mesh Sync, and Google Quick Share.
             - **Commit**: ${{ github.sha }}
-          files: release-assets/SplitwiseP2P.apk
+          files: |
+            release-assets/SplitwiseP2P.apk
+            release-assets/SplitwiseP2P-v*.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -108,7 +116,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          name: "Splitwise P2P ${{ github.ref_name }} (Final v1)"
+          name: "Splitwise P2P ${{ github.ref_name }}"
+          make_latest: "true"
           generate_release_notes: true
           files: |
             release-assets/SplitwiseP2P.apk

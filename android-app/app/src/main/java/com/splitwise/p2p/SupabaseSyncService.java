@@ -48,6 +48,7 @@ public class SupabaseSyncService {
     private static final String CP_MSG_PULL = "__supabase_msg_pull__";
     private static final String DM_BUCKET_ID = "__dms__";
     private static final String ZERO_HLC = "000000000000000-0000-0000";
+    private static final String PREF_CLOUD_E2EE_REPAIR = "cloud_e2ee_repair_v1_4_1";
 
     public interface OnCloudSyncListener {
         void onCloudDataMerged(int count);
@@ -265,7 +266,7 @@ public class SupabaseSyncService {
 
             // 2. Fast delta probe (only up to 5 latest HLCs across all groups/DMs)
             boolean hasChanges = false;
-            JSONArray localGroups = db.listGroups(deviceId);
+            JSONArray localGroups = db.listGroupIdsAndMeta();
             List<String> groupIds = new ArrayList<>();
             for (int i = 0; i < localGroups.length(); i++) {
                 String gid = localGroups.getJSONObject(i).optString("id", "");
@@ -467,7 +468,7 @@ public class SupabaseSyncService {
             if (isEnabled() && isForeground && isNetworkAvailable()) {
                 runSyncInternal();
             }
-        }, 15, 15, TimeUnit.SECONDS);
+        }, 25, 25, TimeUnit.SECONDS);
     }
 
     private synchronized void stopPolling() {
@@ -527,12 +528,17 @@ public class SupabaseSyncService {
                 checkedUnreadableCheckpoints = true;
                 db.resetCheckpointsForUnreadableRecords(CP_PULL, CP_MSG_PULL, DM_BUCKET_ID, ZERO_HLC);
             }
+            SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            boolean needsRepairMigration = !prefs.getBoolean(PREF_CLOUD_E2EE_REPAIR, false);
+            if (needsRepairMigration) {
+                db.resetAllCloudPushCheckpoints(CP_PUSH, CP_MSG_PUSH, DM_BUCKET_ID, ZERO_HLC);
+            }
 
             // 0. Purge expired disappearing chats locally & in Supabase before pulling
             purgeCloudExpiredMessages();
 
-            // 1. Gather local groups
-            JSONArray localGroups = db.listGroups(deviceId);
+            // 1. Gather local groups (lightweight query — avoids loading all expenses twice)
+            JSONArray localGroups = db.listGroupIdsAndMeta();
             List<String> groupIds = new ArrayList<>();
             Map<String, JSONObject> localGroupMap = new HashMap<>();
             for (int i = 0; i < localGroups.length(); i++) {
@@ -792,7 +798,7 @@ public class SupabaseSyncService {
                     }
                 }
                 if (!toPushMsgs.isEmpty()) {
-                    pushInBatches(supabaseUrl + "/rest/v1/messages?on_conflict=id", toPushMsgs, "resolution=ignore-duplicates,return=minimal");
+                    pushInBatches(supabaseUrl + "/rest/v1/messages?on_conflict=id", toPushMsgs, "resolution=merge-duplicates,return=minimal");
                     db.updateCheckpoint(gid, CP_MSG_PUSH, maxPushedMsgHlc);
                 }
             }
@@ -820,8 +826,11 @@ public class SupabaseSyncService {
                 }
             }
             if (!toPushDms.isEmpty()) {
-                pushInBatches(supabaseUrl + "/rest/v1/messages?on_conflict=id", toPushDms, "resolution=ignore-duplicates,return=minimal");
+                pushInBatches(supabaseUrl + "/rest/v1/messages?on_conflict=id", toPushDms, "resolution=merge-duplicates,return=minimal");
                 db.updateCheckpoint(DM_BUCKET_ID, CP_MSG_PUSH, maxPushedDmHlc);
+            }
+            if (needsRepairMigration) {
+                prefs.edit().putBoolean(PREF_CLOUD_E2EE_REPAIR, true).apply();
             }
 
             // 3. Sync live cloud presence (online status + remote peer discovery)

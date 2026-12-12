@@ -549,7 +549,7 @@ let chatLiveTickCount = 0;
 function startChatLivePolling() {
   stopChatLivePolling();
   chatLiveTickCount = 0;
-  const pollMs = isNativeApp ? 5000 : 2500;
+  const pollMs = isNativeApp ? 12000 : 2500;
   chatLivePollTimer = setInterval(() => {
     chatLiveTickCount++;
     if (state.activeView === 'view-chat' && state.activeChatConversationId) {
@@ -1470,77 +1470,91 @@ function openGroupInfo(groupId) {
 window.openGroupInfo = openGroupInfo;
 
 function attachGroupCardEvents() {
-  document.querySelectorAll('.group-card').forEach((card) => {
+  const container = el.groupListContainer;
+  if (!container || container.dataset.delegatedBound === '1') return;
+  container.dataset.delegatedBound = '1';
+
+  let pressTimer = null;
+  let pressedCard = null;
+  let startX = 0;
+  let startY = 0;
+  let didLongPress = false;
+
+  const cancelPress = () => {
+    clearTimeout(pressTimer);
+    pressTimer = null;
+    pressedCard = null;
+  };
+
+  const getGroupId = (target) => {
+    const card = target && target.closest ? target.closest('.group-card[data-group-id]') : null;
+    return card ? card.getAttribute('data-group-id') : null;
+  };
+
+  const startPress = (e) => {
+    if (e.target && e.target.closest && e.target.closest('.btn-group-dots')) return;
+    const card = e.target && e.target.closest ? e.target.closest('.group-card[data-group-id]') : null;
+    if (!card) return;
     const groupId = card.getAttribute('data-group-id');
     if (!groupId) return;
+    didLongPress = false;
+    pressedCard = card;
+    const touch = e.touches ? e.touches[0] : e;
+    startX = touch.clientX;
+    startY = touch.clientY;
+    clearTimeout(pressTimer);
+    pressTimer = setTimeout(() => {
+      if (!pressedCard) return;
+      didLongPress = true;
+      if (navigator.vibrate) {
+        try { navigator.vibrate(40); } catch (_) {}
+      }
+      openGroupActions(groupId);
+    }, 480);
+  };
 
-    let pressTimer = null;
-    let startX = 0;
-    let startY = 0;
-    let didLongPress = false;
+  const movePress = (e) => {
+    if (!pressTimer) return;
+    const touch = e.touches ? e.touches[0] : e;
+    if (Math.abs(touch.clientX - startX) > 10 || Math.abs(touch.clientY - startY) > 10) {
+      cancelPress();
+    }
+  };
 
-    // 3-dot button click
-    const dotsBtn = card.querySelector('.btn-group-dots');
+  container.addEventListener('touchstart', startPress, { passive: true });
+  container.addEventListener('touchmove', movePress, { passive: true });
+  container.addEventListener('touchend', cancelPress, { passive: true });
+  container.addEventListener('touchcancel', cancelPress, { passive: true });
+  container.addEventListener('mousedown', startPress);
+  container.addEventListener('mousemove', movePress);
+  container.addEventListener('mouseup', cancelPress);
+  container.addEventListener('mouseleave', cancelPress);
+
+  container.addEventListener('contextmenu', (e) => {
+    const groupId = getGroupId(e.target);
+    if (!groupId) return;
+    e.preventDefault();
+    openGroupActions(groupId);
+  });
+
+  container.addEventListener('click', (e) => {
+    const dotsBtn = e.target && e.target.closest ? e.target.closest('.btn-group-dots') : null;
     if (dotsBtn) {
-      dotsBtn.addEventListener('click', (e) => {
+      const groupId = dotsBtn.getAttribute('data-dots-id') || getGroupId(dotsBtn);
+      if (groupId) {
         e.stopPropagation();
         e.preventDefault();
         openGroupActions(groupId);
-      });
+      }
+      return;
     }
-
-    // Long press detection for touch and mouse (480ms hold)
-    const startPress = (e) => {
+    const groupId = getGroupId(e.target);
+    if (!groupId) return;
+    if (didLongPress) {
       didLongPress = false;
-      const touch = e.touches ? e.touches[0] : e;
-      startX = touch.clientX;
-      startY = touch.clientY;
-      clearTimeout(pressTimer);
-      pressTimer = setTimeout(() => {
-        didLongPress = true;
-        if (navigator.vibrate) {
-          try { navigator.vibrate(40); } catch (_) {}
-        }
-        openGroupActions(groupId);
-      }, 480);
-    };
-
-    const cancelPress = () => {
-      clearTimeout(pressTimer);
-    };
-
-    const movePress = (e) => {
-      const touch = e.touches ? e.touches[0] : e;
-      const dx = Math.abs(touch.clientX - startX);
-      const dy = Math.abs(touch.clientY - startY);
-      if (dx > 10 || dy > 10) {
-        clearTimeout(pressTimer);
-      }
-    };
-
-    card.addEventListener('touchstart', startPress, { passive: true });
-    card.addEventListener('touchmove', movePress, { passive: true });
-    card.addEventListener('touchend', cancelPress);
-    card.addEventListener('touchcancel', cancelPress);
-
-    card.addEventListener('mousedown', startPress);
-    card.addEventListener('mousemove', movePress);
-    card.addEventListener('mouseup', cancelPress);
-    card.addEventListener('mouseleave', cancelPress);
-
-    card.addEventListener('contextmenu', (e) => {
-      e.preventDefault();
-      openGroupActions(groupId);
-    });
-
-    // Card normal tap/click
-    card.addEventListener('click', () => {
-      if (didLongPress) {
-        didLongPress = false;
-        return;
-      }
-      openGroupDetail(groupId);
-    });
+      return;
+    }
+    openGroupDetail(groupId);
   });
 }
 

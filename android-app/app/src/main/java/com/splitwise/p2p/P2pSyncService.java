@@ -439,7 +439,7 @@ public class P2pSyncService {
 
     private void sendHello(P2pSessionCrypto.EncryptedChannel channel) {
         try {
-            JSONArray groups = db.listGroups(deviceId);
+            JSONArray groups = db.listGroupIdsAndMeta();
             JSONArray groupIds = new JSONArray();
             JSONObject groupMeta = new JSONObject();
             Set<String> sharedSet = channelToSharedGroups.get(channel);
@@ -494,7 +494,7 @@ public class P2pSyncService {
             }
 
             JSONArray remoteGroups = msg.getJSONArray("groups");
-            JSONArray myGroups = db.listGroups(deviceId);
+            JSONArray myGroups = db.listGroupIdsAndMeta();
             Set<String> myGroupSet = new HashSet<>();
             for (int i = 0; i < myGroups.length(); i++) {
                 myGroupSet.add(myGroups.getJSONObject(i).getString("id"));
@@ -702,7 +702,9 @@ public class P2pSyncService {
             }
 
             final int count = totalMerged;
-            mainHandler.post(() -> listener.onDataMerged(count));
+            if (count > 0) {
+                mainHandler.post(() -> listener.onDataMerged(count));
+            }
         } catch (Exception ignored) {}
     }
 

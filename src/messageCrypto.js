@@ -116,11 +116,23 @@ function encryptMessageForCloud(msg, fallbackConvId, supabaseUrl, anonKey) {
   };
 }
 
+function decryptCloudFieldWithFallbacks(supabaseUrl, anonKey, convId, msgId, primarySender, storedText) {
+  const safeSender = primarySender || '';
+  const dec = decryptText(supabaseUrl, anonKey, convId, msgId, safeSender, storedText);
+  if (dec !== '[Encrypted message]') return dec;
+  for (const altSender of ['', 'null']) {
+    if (altSender === safeSender) continue;
+    const alt = decryptText(supabaseUrl, anonKey, convId, msgId, altSender, storedText);
+    if (alt !== '[Encrypted message]') return alt;
+  }
+  return dec;
+}
+
 function decryptMessageFromCloud(msg, fallbackConvId, supabaseUrl, anonKey) {
   const convId = msg.group_id || fallbackConvId;
   return {
     ...msg,
-    text: decryptText(supabaseUrl, anonKey, convId, msg.id || '', msg.sender_device_id || '', msg.text || ''),
+    text: decryptCloudFieldWithFallbacks(supabaseUrl, anonKey, convId, msg.id || '', msg.sender_device_id || '', msg.text || ''),
   };
 }
 
@@ -141,7 +153,7 @@ function encryptExpenseForCloud(exp, groupId, supabaseUrl, anonKey) {
 function decryptExpenseFromCloud(exp, groupId, supabaseUrl, anonKey) {
   return {
     ...exp,
-    description: decryptText(
+    description: decryptCloudFieldWithFallbacks(
       supabaseUrl,
       anonKey,
       groupId,
