@@ -289,34 +289,54 @@ const el = {
 };
 
 // -------------------------------------------------------------
-// 1. Currency & Utility Helpers (INR / ₹)
+// 1. Currency & Utility Helpers (INR / ₹) — cached Intl formatters
 // -------------------------------------------------------------
+const INR_MONEY_FMT = new Intl.NumberFormat('en-IN', {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+const IN_DATE_FMT = new Intl.DateTimeFormat('en-IN', {
+  day: 'numeric',
+  month: 'short',
+  year: 'numeric',
+});
+const IN_MONTH_YEAR_FMT = new Intl.DateTimeFormat('en-IN', {
+  month: 'long',
+  year: 'numeric',
+});
+const TIME_SHORT_FMT = new Intl.DateTimeFormat([], {
+  hour: '2-digit',
+  minute: '2-digit',
+});
+const _formattedDateCache = new Map();
 
 function formatMoney(amount) {
   const val = typeof amount === 'string' ? parseFloat(amount) : amount;
   const isNegative = typeof val === 'number' && val < -0.005;
   const num = Math.abs(val || 0);
-  const formatted = num.toLocaleString('en-IN', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
-  return `${isNegative ? '-' : ''}₹${formatted}`;
+  return `${isNegative ? '-' : ''}₹${INR_MONEY_FMT.format(num)}`;
 }
 
 function formatDate(dateStr) {
   if (!dateStr) return '';
+  const key = String(dateStr);
+  const cached = _formattedDateCache.get(key);
+  if (cached !== undefined) return cached;
+  let out = key;
   try {
-    if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-      const [year, month, day] = dateStr.split('-').map(Number);
-      const d = new Date(year, month - 1, day);
-      return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+    if (/^\d{4}-\d{2}-\d{2}$/.test(key)) {
+      const [year, month, day] = key.split('-').map(Number);
+      out = IN_DATE_FMT.format(new Date(year, month - 1, day));
+    } else {
+      const d = new Date(key);
+      if (!isNaN(d.getTime())) {
+        out = IN_DATE_FMT.format(d);
+      }
     }
-    const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return dateStr;
-    return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
-  } catch (_) {
-    return dateStr;
-  }
+  } catch (_) {}
+  if (_formattedDateCache.size > 500) _formattedDateCache.clear();
+  _formattedDateCache.set(key, out);
+  return out;
 }
 
 function escapeHtml(text) {
@@ -624,6 +644,11 @@ function switchView(viewId, isBack = false) {
     stopChatLivePolling();
   }
 
+  if (viewId === 'view-groups' && state.homeDirty) {
+    state.homeDirty = false;
+    refreshData();
+  }
+
   if (viewId === 'view-activity') {
     loadActivityFeed();
   }
@@ -662,18 +687,24 @@ if (isNativeApp) {
       loadMongoStatus();
     }
     if (flags.data) {
-      refreshData();
-      if (state.activeGroupId && state.activeView === 'view-group-detail') {
-        loadGroupDetail(state.activeGroupId, false);
-      }
-      if (state.activeChatConversationId && state.activeView === 'view-chat') {
-        loadMessages(state.activeChatConversationId);
-      }
-      if (state.activeView === 'view-chat') {
-        renderChatConversationChips(state.activeChatConversationId, false);
-      }
-      if (state.activeView === 'view-activity') {
-        loadActivityFeed();
+      const inDetail = state.activeGroupId && state.activeView === 'view-group-detail';
+      const inChat = state.activeChatConversationId && state.activeView === 'view-chat';
+      if (inDetail || inChat) {
+        state.homeDirty = true;
+        if (inDetail) {
+          loadGroupDetail(state.activeGroupId, false);
+        }
+        if (inChat) {
+          loadMessages(state.activeChatConversationId);
+          renderChatConversationChips(state.activeChatConversationId, false);
+          refreshUnreadBadges();
+        }
+      } else {
+        state.homeDirty = false;
+        refreshData();
+        if (state.activeView === 'view-activity') {
+          loadActivityFeed();
+        }
       }
     } else if (flags.peer || flags.cloud) {
       loadInfo();
@@ -1730,7 +1761,7 @@ async function openGroupDetail(groupId) {
 }
 
 async function loadGroupDetail(groupId, showLoader = true) {
-  if (showLoader) {
+  if (showLoader && !isNativeApp) {
     el.expensesListContainer.dataset.renderSig = '';
     el.expensesListContainer.innerHTML = Array.from({ length: 4 }, () => '<div class="skeleton-card"></div>').join('');
   }
@@ -2074,6 +2105,29 @@ function buildPairwiseBreakdown(fromId, toId, expenses) {
   return rows;
 }
 
+function buildSettlementBreakdownRowsHtml(fromId, toId, expenses, memberMap) {
+  const fromName = memberMap[fromId] || fromId;
+  const toName = memberMap[toId] || toId;
+  const rows = buildPairwiseBreakdown(fromId, toId, expenses);
+  if (rows.length === 0) {
+    return '<div class="settlement-breakdown-row"><span>Direct balance adjustment</span></div>';
+  }
+  return rows
+    .map((r) => {
+      const signText =
+        r.delta > 0
+          ? `<span class="pos">+${formatMoney(r.delta)} (${escapeHtml(fromName)} owes ${escapeHtml(toName)})</span>`
+          : `<span class="neg">-${formatMoney(Math.abs(r.delta))} (${escapeHtml(toName)} owes ${escapeHtml(fromName)})</span>`;
+      return `
+        <div class="settlement-breakdown-row">
+          <span>${escapeHtml(r.description)}</span>
+          <span>${signText}</span>
+        </div>
+      `;
+    })
+    .join('');
+}
+
 function toggleSettlementBreakdown(domId, breakdownKey, btnEl) {
   if (breakdownKey) {
     if (state.expandedBreakdownKeys.has(breakdownKey)) {
@@ -2087,6 +2141,14 @@ function toggleSettlementBreakdown(domId, breakdownKey, btnEl) {
   const isNowOpen = breakdownKey
     ? state.expandedBreakdownKeys.has(breakdownKey)
     : box.style.display === 'none';
+  if (isNowOpen && box.dataset.populated !== '1' && btnEl) {
+    const fromId = btnEl.dataset.fromId || '';
+    const toId = btnEl.dataset.toId || '';
+    const data = state.currentGroupData;
+    const memberMap = buildDisambiguatedMemberMap((data && data.members) || []);
+    box.innerHTML = buildSettlementBreakdownRowsHtml(fromId, toId, (data && data.expenses) || [], memberMap);
+    box.dataset.populated = '1';
+  }
   box.style.display = isNowOpen ? 'block' : 'none';
   if (btnEl) {
     btnEl.textContent = isNowOpen ? 'Hide ▴' : 'Why? ▾';
@@ -2212,27 +2274,11 @@ function renderBalancesAndSettlements(balances, settlements, members, expenses =
                     const breakdownId = `settle-breakdown-${mIdx}-${sIdx}`;
                     const breakdownKey = `${m.id}|${s.from}|${s.to}`;
                     const isBreakdownOpen = state.expandedBreakdownKeys.has(breakdownKey);
-                    const rows = !useSimplified ? buildPairwiseBreakdown(s.from, s.to, expenses) : [];
-                    const hasBreakdown = rows.length > 0;
-                    const breakdownHtml = hasBreakdown
-                      ? `
-                      <div id="${breakdownId}" class="settlement-breakdown" style="display: ${isBreakdownOpen ? 'block' : 'none'}; margin-top: 8px; border-radius: 6px;">
-                        ${rows
-                          .map((r) => {
-                            const signText =
-                              r.delta > 0
-                                ? `<span class="pos">+${formatMoney(r.delta)} (${escapeHtml(fromName)} owes ${escapeHtml(toName)})</span>`
-                                : `<span class="neg">-${formatMoney(Math.abs(r.delta))} (${escapeHtml(toName)} owes ${escapeHtml(fromName)})</span>`;
-                            return `
-                              <div class="settlement-breakdown-row">
-                                <span>${escapeHtml(r.description)}</span>
-                                <span>${signText}</span>
-                              </div>
-                            `;
-                          })
-                          .join('')}
-                      </div>
-                    `
+                    const breakdownInner = (!useSimplified && isBreakdownOpen)
+                      ? buildSettlementBreakdownRowsHtml(s.from, s.to, expenses, memberMap)
+                      : '';
+                    const breakdownHtml = !useSimplified
+                      ? `<div id="${breakdownId}" class="settlement-breakdown" data-populated="${isBreakdownOpen ? '1' : '0'}" style="display: ${isBreakdownOpen ? 'block' : 'none'}; margin-top: 8px; border-radius: 6px;">${breakdownInner}</div>`
                       : '';
 
                     return `
@@ -2241,8 +2287,8 @@ function renderBalancesAndSettlements(balances, settlements, members, expenses =
                           <div class="member-debt-info">
                             <div class="member-debt-text">${labelHtml}</div>
                             ${
-                              hasBreakdown
-                                ? `<button type="button" class="btn-why-pill" aria-expanded="${isBreakdownOpen ? 'true' : 'false'}" data-breakdown-id="${escapeHtml(breakdownId)}" data-breakdown-key="${escapeHtml(breakdownKey)}">${isBreakdownOpen ? 'Hide ▴' : 'Why? ▾'}</button>`
+                              !useSimplified
+                                ? `<button type="button" class="btn-why-pill" aria-expanded="${isBreakdownOpen ? 'true' : 'false'}" data-breakdown-id="${escapeHtml(breakdownId)}" data-breakdown-key="${escapeHtml(breakdownKey)}" data-from-id="${escapeHtml(s.from)}" data-to-id="${escapeHtml(s.to)}">${isBreakdownOpen ? 'Hide ▴' : 'Why? ▾'}</button>`
                                 : ''
                             }
                           </div>
@@ -2423,9 +2469,16 @@ function formatCompactCurrency(val) {
   return `₹${Math.round(n)}`;
 }
 
+let _monthlyAnalyticsCache = { key: '', value: null };
+
 function buildGroupMonthlyAnalytics(expenses, members, myMemberId) {
+  const list = expenses || [];
+  const cacheKey = `${myMemberId || ''}|${list.length}|${list.map((e) => `${e.id}:${e.updated_hlc || e.hlc}:${e.amount}:${e.deleted ? 1 : 0}:${e.date}:${e.category}`).join(',')}`;
+  if (_monthlyAnalyticsCache.key === cacheKey && _monthlyAnalyticsCache.value) {
+    return _monthlyAnalyticsCache.value;
+  }
   const monthMap = new Map();
-  const nonDeleted = (expenses || []).filter((e) => !e.deleted);
+  const nonDeleted = list.filter((e) => !e.deleted);
   let earliestYm = '';
   let latestYm = '';
 
@@ -2486,7 +2539,9 @@ function buildGroupMonthlyAnalytics(expenses, members, myMemberId) {
     }
   }
 
-  return { monthMap, earliestYm, latestYm };
+  const analyticsOut = { monthMap, earliestYm, latestYm };
+  _monthlyAnalyticsCache = { key: cacheKey, value: analyticsOut };
+  return analyticsOut;
 }
 
 function renderTotalMonthPickerModal() {
@@ -2947,17 +3002,24 @@ function renderTotalTab(expenses, members, balances) {
     if (scrollEl) scrollEl.scrollLeft = scrollEl.scrollWidth;
   }
 
-  container.querySelectorAll('[data-total-bar-ym]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+  if (!container.dataset.barClickBound) {
+    container.dataset.barClickBound = '1';
+    container.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-total-bar-ym]');
+      if (!btn || !state.currentGroupData) return;
       const clickedYm = btn.dataset.totalBarYm;
       if (!clickedYm) return;
       triggerHaptic();
       state.totalPeriodMode = 'MONTH';
       state.totalSelectedYearMonth = clickedYm;
-      renderTotalTab(expenses, members, balances);
+      renderTotalTab(
+        state.currentGroupData.expenses || [],
+        state.currentGroupData.members || [],
+        state.currentGroupData.balances || {}
+      );
       openMonthBillsModal(clickedYm);
     });
-  });
+  }
 
   const btnAll = document.getElementById('btn-total-all-time');
   const btnPrev = document.getElementById('btn-total-prev-month');
@@ -5039,18 +5101,22 @@ function startDirectChatWithPeer(peerDeviceId, peerName) {
 window.startDirectChatWithPeer = startDirectChatWithPeer;
 
 const CHAT_READ_STORAGE_KEY = 'settlemint_chat_read_v1';
+let _chatReadMapCache = null;
 
 function getChatReadMap() {
+  if (_chatReadMapCache) return _chatReadMapCache;
   try {
-    return JSON.parse(localStorage.getItem(CHAT_READ_STORAGE_KEY) || '{}') || {};
+    _chatReadMapCache = JSON.parse(localStorage.getItem(CHAT_READ_STORAGE_KEY) || '{}') || {};
   } catch (_) {
-    return {};
+    _chatReadMapCache = {};
   }
+  return _chatReadMapCache;
 }
 
 function saveChatReadMap(map) {
+  _chatReadMapCache = map || {};
   try {
-    localStorage.setItem(CHAT_READ_STORAGE_KEY, JSON.stringify(map || {}));
+    localStorage.setItem(CHAT_READ_STORAGE_KEY, JSON.stringify(_chatReadMapCache));
   } catch (_) {}
 }
 
@@ -5304,16 +5370,48 @@ async function loadMessages(conversationId, forceScroll = false) {
   renderMessages(list, 'main-chat-messages', forceScroll, targetId);
 }
 
-function formatChatDayLabel(ts) {
-  if (!ts) return '';
-  const d = new Date(ts);
-  if (isNaN(d.getTime())) return '';
+function formatChatDayLabel(d, todayStr, yesterdayStr) {
+  if (!d || isNaN(d.getTime())) return '';
+  const ds = d.toDateString();
+  if (ds === todayStr) return 'Today';
+  if (ds === yesterdayStr) return 'Yesterday';
+  return IN_DATE_FMT.format(d);
+}
+
+function buildChatBubblesHtml(items, myDeviceId, stateRef) {
   const today = new Date();
-  if (d.toDateString() === today.toDateString()) return 'Today';
+  const todayStr = today.toDateString();
   const yesterday = new Date(today);
   yesterday.setDate(yesterday.getDate() - 1);
-  if (d.toDateString() === yesterday.toDateString()) return 'Yesterday';
-  return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+  const yesterdayStr = yesterday.toDateString();
+
+  const parts = [];
+  for (let i = 0; i < items.length; i++) {
+    const m = items[i];
+    const isMine = Boolean(myDeviceId && m.sender_device_id === myDeviceId);
+    const senderKey = isMine ? '__ME__' : (m.sender_device_id || m.sender_name || '');
+    const dayObj = m.timestamp ? new Date(m.timestamp) : null;
+    const dayKey = dayObj && !isNaN(dayObj.getTime()) ? dayObj.toDateString() : '';
+
+    if (dayKey && dayKey !== stateRef.lastDayKey) {
+      parts.push(`<div class="chat-date-divider">${escapeHtml(formatChatDayLabel(dayObj, todayStr, yesterdayStr))}</div>`);
+      stateRef.lastDayKey = dayKey;
+      stateRef.lastSenderKey = '';
+    }
+
+    const isConsecutive = Boolean(senderKey && senderKey === stateRef.lastSenderKey);
+    stateRef.lastSenderKey = senderKey;
+    const timeStr = dayObj && !isNaN(dayObj.getTime()) ? TIME_SHORT_FMT.format(dayObj) : '';
+
+    parts.push(`
+      <div class="chat-bubble ${isMine ? 'mine' : 'peer'}${isConsecutive ? ' consecutive' : ''}">
+        ${isConsecutive ? '' : `<div class="chat-sender-name">${escapeHtml(isMine ? 'You' : m.sender_name)}</div>`}
+        <div class="chat-text">${escapeHtml(m.text)}</div>
+        <div class="chat-time">${timeStr}</div>
+      </div>
+    `);
+  }
+  return parts.join('');
 }
 
 function renderMessages(messages, containerId = 'main-chat-messages', forceScroll = false, convId = '') {
@@ -5321,7 +5419,7 @@ function renderMessages(messages, containerId = 'main-chat-messages', forceScrol
   if (!container) return;
 
   const list = messages || [];
-  const lastId = list.length > 0 ? (list[list.length - 1].id || list.length) : 'empty';
+  const lastId = list.length > 0 ? String(list[list.length - 1].id || list.length) : 'empty';
   const sig = `${convId}|${list.length}|${lastId}`;
 
   // Skip DOM replacement & keep user's exact scroll position if nothing changed
@@ -5333,15 +5431,20 @@ function renderMessages(messages, containerId = 'main-chat-messages', forceScrol
   const prevScrollTop = container.scrollTop;
   const shouldScrollToBottom = forceScroll || prevDistFromBottom <= 80;
 
-  container.dataset.chatSig = sig;
-
   if (list.length === 0) {
+    container.dataset.chatSig = sig;
+    container.dataset.chatConvId = convId;
+    container.dataset.chatCount = '0';
+    container.dataset.chatFirstId = '';
+    container.dataset.chatPrevLastId = '';
+    container.dataset.chatLastDayKey = '';
+    container.dataset.chatLastSenderKey = '';
     const isDirect = state.activeChatConversationType === 'DIRECT';
     const peerName = state.activeChatPeerName || 'friend';
     container.innerHTML = `
       <div class="chat-empty-hint">
-        ${isDirect 
-          ? `💬 Say hi to ${escapeHtml(peerName)}!<br>Messages sync peer-to-peer offline over Wi-Fi & Quick Share.` 
+        ${isDirect
+          ? `💬 Say hi to ${escapeHtml(peerName)}!<br>Messages sync peer-to-peer offline over Wi-Fi & Quick Share.`
           : '💬 No messages in this conversation yet.<br>Say hi! Messages sync peer-to-peer offline.'}
       </div>
     `;
@@ -5351,39 +5454,40 @@ function renderMessages(messages, containerId = 'main-chat-messages', forceScrol
   }
 
   const myDeviceId = state.info && state.info.deviceId;
-  let lastDayKey = '';
-  let lastSenderKey = '';
-  const parts = [];
+  const prevCount = parseInt(container.dataset.chatCount || '0', 10) || 0;
+  const firstId = String(list[0].id || '');
+  const canAppendOnly = !forceScroll
+    && prevCount > 0
+    && list.length > prevCount
+    && container.dataset.chatConvId === convId
+    && container.dataset.chatFirstId === firstId
+    && String(list[prevCount - 1].id || '') === container.dataset.chatPrevLastId;
 
-  for (let i = 0; i < list.length; i++) {
-    const m = list[i];
-    const isMine = Boolean(myDeviceId && m.sender_device_id === myDeviceId);
-    const senderKey = isMine ? '__ME__' : (m.sender_device_id || m.sender_name || '');
-    const dayObj = m.timestamp ? new Date(m.timestamp) : null;
-    const dayKey = dayObj && !isNaN(dayObj.getTime()) ? dayObj.toDateString() : '';
-
-    if (dayKey && dayKey !== lastDayKey) {
-      parts.push(`<div class="chat-date-divider">${escapeHtml(formatChatDayLabel(m.timestamp))}</div>`);
-      lastDayKey = dayKey;
-      lastSenderKey = '';
+  if (canAppendOnly) {
+    const cursorState = {
+      lastDayKey: container.dataset.chatLastDayKey || '',
+      lastSenderKey: container.dataset.chatLastSenderKey || '',
+    };
+    const appendHtml = buildChatBubblesHtml(list.slice(prevCount), myDeviceId, cursorState);
+    if (appendHtml) {
+      container.insertAdjacentHTML('beforeend', appendHtml);
     }
-
-    const isConsecutive = Boolean(senderKey && senderKey === lastSenderKey);
-    lastSenderKey = senderKey;
-    const timeStr = dayObj && !isNaN(dayObj.getTime())
-      ? dayObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-      : '';
-
-    parts.push(`
-      <div class="chat-bubble ${isMine ? 'mine' : 'peer'}${isConsecutive ? ' consecutive' : ''}">
-        ${isConsecutive ? '' : `<div class="chat-sender-name">${escapeHtml(isMine ? 'You' : m.sender_name)}</div>`}
-        <div class="chat-text">${escapeHtml(m.text)}</div>
-        <div class="chat-time">${timeStr}</div>
-      </div>
-    `);
+    container.dataset.chatSig = sig;
+    container.dataset.chatCount = String(list.length);
+    container.dataset.chatPrevLastId = lastId;
+    container.dataset.chatLastDayKey = cursorState.lastDayKey;
+    container.dataset.chatLastSenderKey = cursorState.lastSenderKey;
+  } else {
+    const cursorState = { lastDayKey: '', lastSenderKey: '' };
+    container.innerHTML = buildChatBubblesHtml(list, myDeviceId, cursorState);
+    container.dataset.chatSig = sig;
+    container.dataset.chatConvId = convId;
+    container.dataset.chatCount = String(list.length);
+    container.dataset.chatFirstId = firstId;
+    container.dataset.chatPrevLastId = lastId;
+    container.dataset.chatLastDayKey = cursorState.lastDayKey;
+    container.dataset.chatLastSenderKey = cursorState.lastSenderKey;
   }
-
-  container.innerHTML = parts.join('');
 
   if (shouldScrollToBottom) {
     requestAnimationFrame(() => {
@@ -5660,12 +5764,12 @@ function filterActivityByGroup(gid) {
   loadActivityFeed();
 }
 
-function formatRelativeTime(dateStr) {
+function formatRelativeTime(dateStr, nowMs = Date.now(), parsedDate = null) {
   if (!dateStr) return '';
-  const now = Date.now();
-  const past = new Date(dateStr).getTime();
+  const d = parsedDate || new Date(dateStr);
+  const past = d.getTime();
   if (isNaN(past)) return dateStr;
-  const diffSec = Math.floor((now - past) / 1000);
+  const diffSec = Math.floor((nowMs - past) / 1000);
 
   if (diffSec < 60) return 'Just now';
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
@@ -5673,8 +5777,7 @@ function formatRelativeTime(dateStr) {
   if (diffSec < 172800) return 'Yesterday';
   if (diffSec < 604800) return `${Math.floor(diffSec / 86400)}d ago`;
 
-  const d = new Date(past);
-  return d.toLocaleDateString('en-IN', { month: 'short', day: 'numeric', year: 'numeric' });
+  return IN_DATE_FMT.format(d);
 }
 
 function renderActivityFeed(activities) {
@@ -5698,38 +5801,41 @@ function renderActivityFeed(activities) {
     return;
   }
 
-  let html = '';
+  const nowMs = Date.now();
+  const today = new Date(nowMs);
+  const todayStr = today.toDateString();
+  const yesterday = new Date(today);
+  yesterday.setDate(yesterday.getDate() - 1);
+  const yesterdayStr = yesterday.toDateString();
+
+  const parts = [];
   let lastDateHeader = '';
 
   for (const act of filteredActivities) {
-    const d = act.timestamp ? new Date(act.timestamp) : new Date();
+    const d = act.timestamp ? new Date(act.timestamp) : today;
     let dateHeader = 'Earlier';
     if (!isNaN(d.getTime())) {
-      const today = new Date();
-      if (d.toDateString() === today.toDateString()) {
+      const ds = d.toDateString();
+      if (ds === todayStr) {
         dateHeader = 'Today';
+      } else if (ds === yesterdayStr) {
+        dateHeader = 'Yesterday';
       } else {
-        const yesterday = new Date(today);
-        yesterday.setDate(yesterday.getDate() - 1);
-        if (d.toDateString() === yesterday.toDateString()) {
-          dateHeader = 'Yesterday';
-        } else {
-          dateHeader = d.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
-        }
+        dateHeader = IN_MONTH_YEAR_FMT.format(d);
       }
     }
 
     if (dateHeader !== lastDateHeader) {
-      html += `<div class="activity-date-header">${dateHeader}</div>`;
+      parts.push(`<div class="activity-date-header">${dateHeader}</div>`);
       lastDateHeader = dateHeader;
     }
 
-    const relTime = formatRelativeTime(act.timestamp);
+    const relTime = formatRelativeTime(act.timestamp, nowMs, d);
     const amountHtml = act.amount
       ? `<div class="activity-amount">${escapeHtml(act.amount)}</div>`
       : '';
 
-    html += `
+    parts.push(`
       <div class="activity-item" data-group-id="${escapeHtml(act.groupId || '')}">
         <div class="activity-icon-col">${escapeHtml(act.icon || '🧾')}</div>
         <div class="activity-content">
@@ -5743,10 +5849,10 @@ function renderActivityFeed(activities) {
         </div>
         ${amountHtml}
       </div>
-    `;
+    `);
   }
 
-  el.activityListContainer.innerHTML = html;
+  el.activityListContainer.innerHTML = parts.join('');
   if (!el.activityListContainer.dataset.delegatedBound) {
     el.activityListContainer.dataset.delegatedBound = '1';
     el.activityListContainer.addEventListener('click', (e) => {
@@ -6493,12 +6599,10 @@ function setupSwipeTabNavigation() {
     if (animate) {
       elToReset.classList.add('swipe-snap-back');
       elToReset.style.transform = '';
-      elToReset.style.opacity = '';
       setTimeout(() => elToReset.classList.remove('swipe-snap-back'), 240);
     } else {
       elToReset.classList.remove('swipe-snap-back');
       elToReset.style.transform = '';
-      elToReset.style.opacity = '';
     }
   };
 
@@ -6553,13 +6657,11 @@ function setupSwipeTabNavigation() {
       const blockedEdge = (movingRight && !swipeCtx.canPrev) || (!movingRight && !swipeCtx.canNext);
       const factor = blockedEdge ? 0.2 : 0.55;
       pendingX = Math.max(-135, Math.min(135, dx * factor));
-      pendingOpacity = blockedEdge ? 1 : Math.max(0.72, 1 - Math.abs(pendingX) / 420);
       if (!dragRafId) {
         dragRafId = requestAnimationFrame(() => {
           dragRafId = null;
           if (swipeCtx && swipeCtx.dragEl && lockedAxis === 'x') {
             swipeCtx.dragEl.style.transform = `translate3d(${pendingX.toFixed(1)}px, 0, 0)`;
-            swipeCtx.dragEl.style.opacity = String(pendingOpacity);
           }
         });
       }
@@ -6625,8 +6727,12 @@ function initApp() {
   refreshData();
   loadMongoStatus();
   setTimeout(() => {
-    checkForUpdates(false);
-  }, 2000);
+    const lastCheck = parseInt(localStorage.getItem('settlemint_last_update_check_ms') || '0', 10) || 0;
+    if ((Date.now() - lastCheck) >= 3600000) {
+      localStorage.setItem('settlemint_last_update_check_ms', String(Date.now()));
+      checkForUpdates(false);
+    }
+  }, 5000);
 }
 
 if (document.readyState === 'loading') {

@@ -18,9 +18,32 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     private static volatile DatabaseHelper sInstance;
     private static volatile boolean sActivityBackfilled = false;
     private static volatile Boolean sHasActiveRetentions = null;
+    private final java.util.concurrent.atomic.AtomicLong localMutationSeq = new java.util.concurrent.atomic.AtomicLong(1L);
+    private static final ThreadLocal<SimpleDateFormat> TL_ISO_SDF = new ThreadLocal<SimpleDateFormat>() {
+        @Override
+        protected SimpleDateFormat initialValue() {
+            SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+            sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
+            return sdf;
+        }
+    };
+    private static final ThreadLocal<SimpleDateFormat> TL_DATE_SDF = new ThreadLocal<SimpleDateFormat>() {
+        @Override
+        protected SimpleDateFormat initialValue() {
+            return new SimpleDateFormat("yyyy-MM-dd", Locale.US);
+        }
+    };
     private volatile String cloudUrl = "";
     private volatile String cloudAnonKey = "";
     private volatile DeviceIdentity cloudIdentity = null;
+
+    public long getLocalMutationSeq() {
+        return localMutationSeq.get();
+    }
+
+    public void noteLocalMutation() {
+        localMutationSeq.incrementAndGet();
+    }
 
     public static DatabaseHelper getInstance(Context context) {
         if (sInstance == null) {
@@ -38,6 +61,10 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     }
 
     public void setCloudCryptoContext(String url, String anonKey, DeviceIdentity identity) {
+        setCloudCryptoContext(url, anonKey, identity, true);
+    }
+
+    public void setCloudCryptoContext(String url, String anonKey, DeviceIdentity identity, boolean healNow) {
         String cleanUrl = url != null ? url.trim() : "";
         String cleanKey = anonKey != null ? anonKey.trim() : "";
         boolean changed = !cleanKey.isEmpty()
@@ -45,7 +72,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         this.cloudUrl = cleanUrl;
         this.cloudAnonKey = cleanKey;
         this.cloudIdentity = identity;
-        if (changed) {
+        if (changed && healNow) {
             healEncryptedRecords();
         }
     }
@@ -218,10 +245,43 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         try {
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_members_group ON members(group_id);");
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_expenses_group_del ON expenses(group_id, deleted, hlc);");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_expenses_updated_hlc ON expenses(group_id, updated_hlc);");
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_group_ts ON messages(group_id, timestamp);");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_messages_group_hlc ON messages(group_id, hlc);");
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_activity_group_ts ON activity_log(group_id, timestamp);");
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_activity_type_ts ON activity_log(type, timestamp);");
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_recurring_group_due ON recurring_expenses(group_id, next_due_date);");
         } catch (Exception ignored) {}
+    }
+
+    public Map<String, String> getGroupSyncDigests() {
+        Map<String, String> expMax = new HashMap<>();
+        Map<String, String> msgMax = new HashMap<>();
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.rawQuery("SELECT group_id, MAX(updated_hlc) FROM expenses GROUP BY group_id", null)) {
+            while (c.moveToNext()) {
+                String gid = c.getString(0);
+                String hlc = c.getString(1);
+                if (gid != null) expMax.put(gid, hlc != null ? hlc : "");
+            }
+        } catch (Exception ignored) {}
+        try (Cursor c = db.rawQuery("SELECT group_id, MAX(hlc) FROM messages GROUP BY group_id", null)) {
+            while (c.moveToNext()) {
+                String gid = c.getString(0);
+                String hlc = c.getString(1);
+                if (gid != null) msgMax.put(gid, hlc != null ? hlc : "");
+            }
+        } catch (Exception ignored) {}
+        Map<String, String> out = new HashMap<>();
+        for (Map.Entry<String, String> e : expMax.entrySet()) {
+            out.put(e.getKey(), e.getValue() + "|" + msgMax.getOrDefault(e.getKey(), ""));
+        }
+        for (Map.Entry<String, String> e : msgMax.entrySet()) {
+            if (!out.containsKey(e.getKey())) {
+                out.put(e.getKey(), "|" + e.getValue());
+            }
+        }
+        return out;
     }
 
     @Override
@@ -394,6 +454,10 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     }
 
     public String formatPayerNames(String paidBy) {
+        return formatPayerNamesFromMap(paidBy, null);
+    }
+
+    private String formatPayerNamesFromMap(String paidBy, Map<String, String> memberMap) {
         if (paidBy == null || paidBy.isEmpty()) return "Someone";
         if (paidBy.startsWith("[")) {
             try {
@@ -403,14 +467,14 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                     JSONObject p = arr.getJSONObject(i);
                     String mId = p.getString("memberId");
                     double amt = p.optDouble("amount", 0.0);
-                    String name = getMemberName(mId);
+                    String name = (memberMap != null && memberMap.containsKey(mId)) ? memberMap.get(mId) : getMemberName(mId);
                     if (sb.length() > 0) sb.append(", ");
                     sb.append(name).append(" (₹").append(String.format(Locale.US, "%.2f", amt)).append(")");
                 }
                 return sb.toString();
             } catch (Exception ignored) {}
         }
-        return getMemberName(paidBy);
+        return (memberMap != null && memberMap.containsKey(paidBy)) ? memberMap.get(paidBy) : getMemberName(paidBy);
     }
 
     public static String getDirectChatId(String dev1, String dev2) {
@@ -452,23 +516,18 @@ public class DatabaseHelper extends SQLiteOpenHelper {
             String[] parts = hlc.split("-");
             long ms = Long.parseLong(parts[0]);
             if (ms > 0) {
-                SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
-                sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
-                return sdf.format(new Date(ms));
+                return TL_ISO_SDF.get().format(new Date(ms));
             }
         } catch (Exception ignored) {}
         return nowIso();
     }
 
     private String nowIso() {
-        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
-        sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
-        return sdf.format(new Date());
+        return TL_ISO_SDF.get().format(new Date());
     }
 
     private String todayDate() {
-        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
-        return sdf.format(new Date());
+        return TL_DATE_SDF.get().format(new Date());
     }
 
     // --- Groups ---
@@ -489,6 +548,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         db.insert("groups", null, cv);
 
         addMember(groupId, memberName, deviceId);
+        noteLocalMutation();
 
         try {
             JSONObject obj = new JSONObject();
@@ -896,7 +956,42 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                     countByGroup.put(gid, countByGroup.getOrDefault(gid, 0) + 1);
                     totalByGroup.put(gid, totalByGroup.getOrDefault(gid, 0.0) + amt);
 
-                    JSONObject lightweightExp = new JSONObject();
+                    JSONObject lightweightExp = null;
+                    if (!paidBy.startsWith("[") && !splitStr.contains("{")) {
+                        // Fast path: single-payer equal split avoids JSONObject + 2 HashMaps per expense
+                        String trimmedSplit = splitStr.trim();
+                        if (trimmedSplit.startsWith("[") && trimmedSplit.endsWith("]")) {
+                            String inner = trimmedSplit.substring(1, trimmedSplit.length() - 1).trim();
+                            if (!inner.isEmpty()) {
+                                String[] rawParts = inner.split(",");
+                                int validCount = 0;
+                                for (String raw : rawParts) {
+                                    String memId = raw.trim();
+                                    if (memId.startsWith("\"") && memId.endsWith("\"") && memId.length() >= 2) {
+                                        memId = memId.substring(1, memId.length() - 1);
+                                    }
+                                    if (!memId.isEmpty()) validCount++;
+                                }
+                                if (validCount > 0) {
+                                    Map<String, Double> grpBal = balancesByGroup.computeIfAbsent(gid, k -> new HashMap<>());
+                                    grpBal.put(paidBy, grpBal.getOrDefault(paidBy, 0.0) + amt);
+                                    double each = amt / validCount;
+                                    for (String raw : rawParts) {
+                                        String memId = raw.trim();
+                                        if (memId.startsWith("\"") && memId.endsWith("\"") && memId.length() >= 2) {
+                                            memId = memId.substring(1, memId.length() - 1);
+                                        }
+                                        if (!memId.isEmpty()) {
+                                            grpBal.put(memId, grpBal.getOrDefault(memId, 0.0) - each);
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    lightweightExp = new JSONObject();
                     lightweightExp.put("amount", amt);
                     lightweightExp.put("paid_by", paidBy);
                     lightweightExp.put("split_between", new JSONArray(splitStr));
@@ -1047,6 +1142,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         cv.put("deleted", 0);
         cv.put("updated_hlc", hlc);
         db.insert("expenses", null, cv);
+        noteLocalMutation();
 
         // Record initial addition in activity log
         String payerName = formatPayerNames(paidBy);
@@ -1097,6 +1193,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         cv.put("deleted", 1);
         cv.put("updated_hlc", hlc);
         db.update("expenses", cv, "id = ?", new String[]{expenseId});
+        noteLocalMutation();
     }
 
     public JSONObject updateExpense(HlcClock clock, String expenseId, String desc, double amount, String paidBy, JSONArray splitBetween, String category, String date, String deviceId) {
@@ -1127,6 +1224,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         cv.put("date", expDate);
         cv.put("updated_hlc", hlc);
         db.update("expenses", cv, "id = ?", new String[]{expenseId});
+        noteLocalMutation();
 
         // 3. Log the change to Activity Feed history (e.g. "Changed amount from ₹100.00 to ₹150.00")
         String payerName = formatPayerNames(paidBy);
@@ -1782,6 +1880,9 @@ public class DatabaseHelper extends SQLiteOpenHelper {
             // Ensure healed plaintext from local P2P is pushed up to Supabase Cloud
             updateCheckpoint(groupId, "__supabase_push__", "000000000000000-0000-0000");
         }
+        if (merged > 0) {
+            noteLocalMutation();
+        }
         return merged;
     }
 
@@ -1880,34 +1981,90 @@ public class DatabaseHelper extends SQLiteOpenHelper {
             mCur.close();
         }
 
-        // 3. Auto-backfill existing expenses into activity_log once per process
+        // 3. Auto-backfill existing expenses into activity_log once per process cleanly in a single transaction
         if (!sActivityBackfilled) {
             sActivityBackfilled = true;
             try {
-                Cursor bCur = db.rawQuery("SELECT e.id, e.group_id, e.description, e.amount, e.paid_by, e.category, e.date, e.hlc, e.deleted FROM expenses e WHERE NOT EXISTS (SELECT 1 FROM activity_log a WHERE a.group_id = e.group_id AND a.title LIKE '%' || e.description || '%')", null);
-                while (bCur.moveToNext()) {
-                    String eGid = bCur.getString(1);
-                    String eDesc = bCur.getString(2);
-                    double eAmt = bCur.getDouble(3);
-                    String ePayer = formatPayerNames(bCur.getString(4));
-                    String eCat = bCur.getString(5);
-                    String eDate = bCur.getString(6);
-                    String eHlc = bCur.getString(7);
-                    int isDel = bCur.getInt(8);
-                    String ts = parseHlcTimestamp(eHlc);
-                    String amtStr = "₹" + String.format(Locale.US, "%.2f", eAmt);
-                    String gName = groupMap.getOrDefault(eGid, "Unknown Group");
-
-                    boolean isPay = (eCat != null && eCat.equalsIgnoreCase("Payment")) || eDesc.toLowerCase().startsWith("payment:");
-                    if (isDel == 1) {
-                        logActivity(eGid, "EXPENSE_DELETED", "🗑️", ePayer + " deleted an expense", "\"" + eDesc + "\" (" + amtStr + ") in " + gName, null, 0, ts, eDate);
-                    } else if (isPay) {
-                        logActivity(eGid, "PAYMENT_RECORDED", "🤝", ePayer + " recorded payment", "\"" + eDesc + "\" (" + amtStr + ") in " + gName, amtStr, eAmt, ts, eDate);
-                    } else {
-                        logActivity(eGid, "EXPENSE_ADDED", getCategoryIcon(eCat), ePayer + " added \"" + eDesc + "\"", "in " + gName + " • " + (eCat != null ? eCat : "General"), amtStr, eAmt, ts, eDate);
+                Map<String, List<String>> existingByGroup = new HashMap<>();
+                try (Cursor exCur = db.rawQuery("SELECT group_id, title FROM activity_log", null)) {
+                    while (exCur.moveToNext()) {
+                        String ag = exCur.getString(0);
+                        String at = exCur.getString(1);
+                        if (ag != null && at != null) {
+                            existingByGroup.computeIfAbsent(ag, k -> new ArrayList<>()).add(at);
+                        }
                     }
                 }
-                bCur.close();
+                List<ContentValues> toInsert = new ArrayList<>();
+                try (Cursor bCur = db.rawQuery("SELECT id, group_id, description, amount, paid_by, category, date, hlc, deleted FROM expenses", null)) {
+                    while (bCur.moveToNext()) {
+                        String eGid = bCur.getString(1);
+                        String eDesc = bCur.getString(2);
+                        boolean alreadyLogged = false;
+                        List<String> titles = existingByGroup.get(eGid);
+                        if (titles != null) {
+                            for (String t : titles) {
+                                if (t.contains(eDesc)) {
+                                    alreadyLogged = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (alreadyLogged) continue;
+
+                        double eAmt = bCur.getDouble(3);
+                        String rawPaid = bCur.getString(4);
+                        String ePayer = formatPayerNamesFromMap(rawPaid, memberMap);
+                        String eCat = bCur.getString(5);
+                        String eDate = bCur.getString(6);
+                        String eHlc = bCur.getString(7);
+                        int isDel = bCur.getInt(8);
+                        String ts = parseHlcTimestamp(eHlc);
+                        String amtStr = "₹" + String.format(Locale.US, "%.2f", eAmt);
+                        String gName = groupMap.getOrDefault(eGid, "Unknown Group");
+
+                        boolean isPay = (eCat != null && eCat.equalsIgnoreCase("Payment")) || eDesc.toLowerCase().startsWith("payment:");
+                        ContentValues acv = new ContentValues();
+                        acv.put("id", "act_" + UUID.randomUUID().toString());
+                        acv.put("group_id", eGid);
+                        if (isDel == 1) {
+                            acv.put("type", "EXPENSE_DELETED");
+                            acv.put("icon", "🗑️");
+                            acv.put("title", ePayer + " deleted an expense");
+                            acv.put("subtitle", "\"" + eDesc + "\" (" + amtStr + ") in " + gName);
+                            acv.putNull("amount");
+                            acv.put("raw_amount", 0.0);
+                        } else if (isPay) {
+                            acv.put("type", "PAYMENT_RECORDED");
+                            acv.put("icon", "🤝");
+                            acv.put("title", ePayer + " recorded payment");
+                            acv.put("subtitle", "\"" + eDesc + "\" (" + amtStr + ") in " + gName);
+                            acv.put("amount", amtStr);
+                            acv.put("raw_amount", eAmt);
+                        } else {
+                            acv.put("type", "EXPENSE_ADDED");
+                            acv.put("icon", getCategoryIcon(eCat));
+                            acv.put("title", ePayer + " added \"" + eDesc + "\"");
+                            acv.put("subtitle", "in " + gName + " • " + (eCat != null ? eCat : "General"));
+                            acv.put("amount", amtStr);
+                            acv.put("raw_amount", eAmt);
+                        }
+                        acv.put("timestamp", ts);
+                        acv.put("date", eDate != null ? eDate : todayDate());
+                        toInsert.add(acv);
+                    }
+                }
+                if (!toInsert.isEmpty()) {
+                    db.beginTransaction();
+                    try {
+                        for (ContentValues acv : toInsert) {
+                            db.insert("activity_log", null, acv);
+                        }
+                        db.setTransactionSuccessful();
+                    } finally {
+                        db.endTransaction();
+                    }
+                }
             } catch (Exception ignored) {}
         }
 
@@ -2044,6 +2201,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         cv.put("timestamp", ts);
         cv.put("hlc", hlc);
         db.insert("messages", null, cv);
+        noteLocalMutation();
 
         try {
             JSONObject obj = new JSONObject();
@@ -2295,7 +2453,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
 
     public JSONObject getChatSummaries() {
         JSONObject out = new JSONObject();
-        SQLiteDatabase db = getWritableDatabase();
+        SQLiteDatabase db = getReadableDatabase();
         ensureChatAndInviteTables(db);
         purgeExpiredMessages();
 
@@ -2314,41 +2472,58 @@ public class DatabaseHelper extends SQLiteOpenHelper {
             }
         } catch (Exception ignored) {}
 
-        Map<String, List<JSONArray>> tails = new HashMap<>();
-        try (Cursor c = db.rawQuery("SELECT group_id, timestamp, sender_device_id FROM messages ORDER BY timestamp ASC", null)) {
+        // 1. Fast SQLite GROUP BY for counts and latest timestamps
+        try (Cursor agg = db.rawQuery("SELECT group_id, COUNT(*), MAX(timestamp) FROM messages GROUP BY group_id", null)) {
+            while (agg.moveToNext()) {
+                String gid = agg.getString(0);
+                if (gid == null || gid.isEmpty()) continue;
+                if (!gid.startsWith("dm_") && !activeGroupIds.contains(gid)) continue;
+                int totalCnt = agg.getInt(1);
+                String maxTs = agg.getString(2);
+                String clearedAt = clearedMap.get(gid);
+                if (clearedAt != null && maxTs != null && maxTs.compareTo(clearedAt) <= 0) continue;
+                JSONObject summary = new JSONObject();
+                if (clearedAt != null) {
+                    try (Cursor fCnt = db.rawQuery("SELECT COUNT(*) FROM messages WHERE group_id = ? AND timestamp > ?", new String[]{gid, clearedAt})) {
+                        totalCnt = fCnt.moveToFirst() ? fCnt.getInt(0) : 0;
+                    }
+                }
+                if (totalCnt <= 0) continue;
+                summary.put("count", totalCnt);
+                summary.put("lastTimestamp", maxTs);
+                out.put(gid, summary);
+            }
+        } catch (Exception ignored) {}
+
+        // 2. Bounded recent tail (up to 30 recent items per active conversation) in reverse order
+        Map<String, LinkedList<JSONArray>> tails = new HashMap<>();
+        try (Cursor c = db.rawQuery("SELECT group_id, timestamp, sender_device_id FROM messages ORDER BY timestamp DESC", null)) {
             while (c.moveToNext()) {
                 String gid = c.getString(0);
                 if (gid == null || gid.isEmpty()) continue;
-                if (!gid.startsWith("dm_") && !activeGroupIds.contains(gid)) continue;
+                JSONObject summary = out.optJSONObject(gid);
+                if (summary == null) continue;
+                LinkedList<JSONArray> tailList = tails.get(gid);
+                if (tailList != null && tailList.size() >= 30) continue;
 
                 String ts = c.getString(1);
-                String sender = c.getString(2);
                 String clearedAt = clearedMap.get(gid);
                 if (clearedAt != null && ts.compareTo(clearedAt) <= 0) continue;
 
-                JSONObject summary = out.optJSONObject(gid);
-                if (summary == null) {
-                    summary = new JSONObject();
-                    summary.put("count", 0);
-                    out.put(gid, summary);
-                    tails.put(gid, new ArrayList<>());
+                String sender = c.getString(2);
+                if (!summary.has("lastSenderId")) {
+                    summary.put("lastSenderId", sender);
                 }
-                summary.put("count", summary.getInt("count") + 1);
-                summary.put("lastTimestamp", ts);
-                summary.put("lastSenderId", sender);
-
-                List<JSONArray> tailList = tails.get(gid);
-                if (tailList != null) {
-                    JSONArray item = new JSONArray();
-                    item.put(ts);
-                    item.put(sender != null ? sender : "");
-                    tailList.add(item);
-                    if (tailList.size() > 100) {
-                        tailList.remove(0);
-                    }
+                if (tailList == null) {
+                    tailList = new LinkedList<>();
+                    tails.put(gid, tailList);
                 }
+                JSONArray item = new JSONArray();
+                item.put(ts);
+                item.put(sender != null ? sender : "");
+                tailList.addFirst(item);
             }
-            for (Map.Entry<String, List<JSONArray>> entry : tails.entrySet()) {
+            for (Map.Entry<String, LinkedList<JSONArray>> entry : tails.entrySet()) {
                 JSONObject summary = out.optJSONObject(entry.getKey());
                 if (summary != null) {
                     JSONArray tailArr = new JSONArray();
@@ -2479,6 +2654,9 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         if (healedAny && groupId != null && !groupId.isEmpty()) {
             String bucket = groupId.startsWith("dm_") ? "__dms__" : groupId;
             updateCheckpoint(bucket, "__supabase_msg_push__", "000000000000000-0000-0000");
+        }
+        if (merged > 0) {
+            noteLocalMutation();
         }
         return merged;
     }

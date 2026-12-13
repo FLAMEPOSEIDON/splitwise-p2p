@@ -80,6 +80,8 @@ public class SupabaseSyncService {
     private volatile String lastError = "";
     private volatile boolean connected = false;
     private volatile long lastCloudPurgeMs = 0L;
+    private volatile long lastPresencePushMs = 0L;
+    private volatile long lastSyncedMutationSeq = -1L;
     private volatile boolean checkedUnreadableCheckpoints = false;
 
     public SupabaseSyncService(Context context, String deviceId, HlcClock hlcClock, DatabaseHelper db, OnCloudSyncListener listener) {
@@ -118,7 +120,7 @@ public class SupabaseSyncService {
                 this.lastError = obj.optString("lastError", "");
                 this.connected = obj.optBoolean("connected", false);
                 if (this.enabled && !this.supabaseUrl.isEmpty() && !this.anonKey.isEmpty()) {
-                    db.setCloudCryptoContext(this.supabaseUrl, this.anonKey, this.identity);
+                    db.setCloudCryptoContext(this.supabaseUrl, this.anonKey, this.identity, false);
                 }
             }
         } catch (Exception ignored) {}
@@ -355,12 +357,15 @@ public class SupabaseSyncService {
         Map<String, String> headers = new HashMap<>();
         headers.put("Prefer", "resolution=merge-duplicates,return=minimal");
         httpRequest("POST", baseUrl + "/rest/v1/cloud_presence?on_conflict=device_id", arr.toString(), headers);
+        lastPresencePushMs = System.currentTimeMillis();
     }
 
     private void syncCloudPresenceInternal() {
         // Best-effort so deployments without cloud_presence table still sync groups/messages normally
         try {
-            pushPresenceDirect(supabaseUrl, isForeground || isBackgroundSyncEnabled());
+            if ((System.currentTimeMillis() - lastPresencePushMs) >= 20_000L) {
+                pushPresenceDirect(supabaseUrl, isForeground || isBackgroundSyncEnabled());
+            }
             String pullUrl = supabaseUrl + "/rest/v1/cloud_presence?select=device_id,device_name,is_online,last_seen_at&order=last_seen_at.desc&limit=100";
             String resp = httpRequest("GET", pullUrl, null, null);
             if (resp != null && !resp.isEmpty()) {
@@ -533,6 +538,7 @@ public class SupabaseSyncService {
             if (needsRepairMigration) {
                 db.resetAllCloudPushCheckpoints(CP_PUSH, CP_MSG_PUSH, DM_BUCKET_ID, ZERO_HLC);
             }
+            long syncSeqAtStart = db.getLocalMutationSeq();
 
             // 0. Purge expired disappearing chats locally & in Supabase before pulling
             purgeCloudExpiredMessages();
@@ -580,71 +586,78 @@ public class SupabaseSyncService {
                     );
                 }
 
-                // 1c. Pull incremental expenses per group
+                // 1c/1d. Batch-probe which groups actually have remote changes before per-group delta pulls
+                Set<String> expChangedGroups = probeChangedGroups(groupIds, "expenses", "updated_hlc", CP_PULL);
+                Set<String> msgChangedGroups = probeChangedGroups(groupIds, "messages", "hlc", CP_MSG_PULL);
+
                 for (String gid : groupIds) {
-                    String pullHlc = db.getLastSeenHlc(gid, CP_PULL);
-                    boolean more = true;
-                    String maxPulledHlc = pullHlc;
+                    if (expChangedGroups == null || expChangedGroups.contains(gid)) {
+                        String pullHlc = db.getLastSeenHlc(gid, CP_PULL);
+                        boolean more = true;
+                        String maxPulledHlc = pullHlc;
 
-                    while (more) {
-                        String expUrl = supabaseUrl + "/rest/v1/expenses?group_id=eq." + urlEnc(gid)
-                                + "&updated_hlc=gt." + urlEnc(maxPulledHlc)
-                                + "&order=updated_hlc.asc&limit=500&select=*";
-                        String expResp = httpRequest("GET", expUrl, null, null);
-                        JSONArray expArr = new JSONArray(expResp);
-                        if (expArr.length() == 0) {
-                            more = false;
-                            break;
-                        }
-
-                        // Normalize & decrypt fields so DatabaseHelper.mergeExpensesBatch handles them cleanly
-                        JSONArray decryptedExpArr = new JSONArray();
-                        for (int i = 0; i < expArr.length(); i++) {
-                            JSONObject e = expArr.getJSONObject(i);
-                            boolean isDel = (e.optInt("deleted", 0) == 1) || e.optBoolean("deleted", false);
-                            e.put("deleted", isDel);
-                            String uHlc = e.optString("updated_hlc", "");
-                            if (HlcClock.compare(uHlc, maxPulledHlc) > 0) {
-                                maxPulledHlc = uHlc;
+                        while (more) {
+                            String expUrl = supabaseUrl + "/rest/v1/expenses?group_id=eq." + urlEnc(gid)
+                                    + "&updated_hlc=gt." + urlEnc(maxPulledHlc)
+                                    + "&order=updated_hlc.asc&limit=500&select=*";
+                            String expResp = httpRequest("GET", expUrl, null, null);
+                            JSONArray expArr = new JSONArray(expResp);
+                            if (expArr.length() == 0) {
+                                more = false;
+                                break;
                             }
-                            decryptedExpArr.put(MessageCrypto.decryptExpenseFromCloud(e, gid, supabaseUrl, anonKey));
-                        }
 
-                        totalMerged += db.mergeExpensesBatch(hlcClock, gid, decryptedExpArr);
-                        db.updateCheckpoint(gid, CP_PULL, maxPulledHlc);
+                            // Normalize & decrypt fields so DatabaseHelper.mergeExpensesBatch handles them cleanly
+                            JSONArray decryptedExpArr = new JSONArray();
+                            for (int i = 0; i < expArr.length(); i++) {
+                                JSONObject e = expArr.getJSONObject(i);
+                                boolean isDel = (e.optInt("deleted", 0) == 1) || e.optBoolean("deleted", false);
+                                e.put("deleted", isDel);
+                                String uHlc = e.optString("updated_hlc", "");
+                                if (HlcClock.compare(uHlc, maxPulledHlc) > 0) {
+                                    maxPulledHlc = uHlc;
+                                }
+                                decryptedExpArr.put(MessageCrypto.decryptExpenseFromCloud(e, gid, supabaseUrl, anonKey));
+                            }
 
-                        if (expArr.length() < 500) {
-                            more = false;
+                            totalMerged += db.mergeExpensesBatch(hlcClock, gid, decryptedExpArr);
+                            db.updateCheckpoint(gid, CP_PULL, maxPulledHlc);
+
+                            if (expArr.length() < 500) {
+                                more = false;
+                            }
                         }
                     }
 
                     // 1d. Pull incremental messages per group
-                    String msgPullHlc = db.getLastSeenHlc(gid, CP_MSG_PULL);
-                    boolean moreMsgs = true;
-                    String maxMsgHlc = msgPullHlc;
+                    if (msgChangedGroups == null || msgChangedGroups.contains(gid)) {
+                        String msgPullHlc = db.getLastSeenHlc(gid, CP_MSG_PULL);
+                        boolean moreMsgs = true;
+                        String maxMsgHlc = msgPullHlc;
 
-                    while (moreMsgs) {
-                        String msgUrl = supabaseUrl + "/rest/v1/messages?group_id=eq." + urlEnc(gid)
-                                + "&hlc=gt." + urlEnc(maxMsgHlc)
-                                + "&order=hlc.asc&limit=500&select=*";
-                        String msgResp = httpRequest("GET", msgUrl, null, null);
-                        JSONArray msgArr = new JSONArray(msgResp);
-                        if (msgArr.length() == 0) {
-                            moreMsgs = false;
-                            break;
-                        }
-                        JSONArray decryptedMsgs = new JSONArray();
-                        for (int i = 0; i < msgArr.length(); i++) {
-                            JSONObject rawMsg = msgArr.getJSONObject(i);
-                            String h = rawMsg.optString("hlc", "");
-                            if (HlcClock.compare(h, maxMsgHlc) > 0) maxMsgHlc = h;
-                            decryptedMsgs.put(MessageCrypto.decryptMessageFromCloud(rawMsg, gid, supabaseUrl, anonKey, identity, null));
-                        }
-                        totalMerged += db.mergeMessagesBatch(hlcClock, gid, decryptedMsgs);
-                        db.updateCheckpoint(gid, CP_MSG_PULL, maxMsgHlc);
+                        while (moreMsgs) {
+                            String msgUrl = supabaseUrl + "/rest/v1/messages?group_id=eq." + urlEnc(gid)
+                                    + "&hlc=gt." + urlEnc(maxMsgHlc)
+                                    + "&order=hlc.asc&limit=500&select=*";
+                            String msgResp = httpRequest("GET", msgUrl, null, null);
+                            JSONArray msgArr = new JSONArray(msgResp);
+                            if (msgArr.length() == 0) {
+                                moreMsgs = false;
+                                break;
+                            }
+                            JSONArray decryptedMsgs = new JSONArray();
+                            for (int i = 0; i < msgArr.length(); i++) {
+                                JSONObject rawMsg = msgArr.getJSONObject(i);
+                                String h = rawMsg.optString("hlc", "");
+                                if (HlcClock.compare(h, maxMsgHlc) > 0) maxMsgHlc = h;
+                                decryptedMsgs.put(MessageCrypto.decryptMessageFromCloud(rawMsg, gid, supabaseUrl, anonKey, identity, null));
+                            }
+                            totalMerged += db.mergeMessagesBatch(hlcClock, gid, decryptedMsgs);
+                            db.updateCheckpoint(gid, CP_MSG_PULL, maxMsgHlc);
 
-                        if (msgArr.length() < 500) {
-                            moreMsgs = false;
+                            if (msgArr.length() < 500) {
+                                moreMsgs = false;
+                            }
                         }
                     }
                 }
@@ -685,9 +698,11 @@ public class SupabaseSyncService {
             }
 
             // =========================================================================
-            // PHASE 2: PUSH LOCAL DELTAS -> SUPABASE
+            // PHASE 2: PUSH LOCAL DELTAS -> SUPABASE (skipped cleanly when idle)
             // =========================================================================
-            for (String gid : groupIds) {
+            long prePushSeq = db.getLocalMutationSeq();
+            if (needsRepairMigration || prePushSeq != lastSyncedMutationSeq || totalMerged > 0) {
+                for (String gid : groupIds) {
                 String pushHlc = db.getLastSeenHlc(gid, CP_PUSH);
                 JSONObject gInfo = db.getGroup(gid);
 
@@ -832,6 +847,8 @@ public class SupabaseSyncService {
             if (needsRepairMigration) {
                 prefs.edit().putBoolean(PREF_CLOUD_E2EE_REPAIR, true).apply();
             }
+            }
+            lastSyncedMutationSeq = db.getLocalMutationSeq();
 
             // 3. Sync live cloud presence (online status + remote peer discovery)
             syncCloudPresenceInternal();
@@ -1150,6 +1167,36 @@ public class SupabaseSyncService {
             return URLEncoder.encode(s != null ? s : "", "UTF-8");
         } catch (Exception e) {
             return s;
+        }
+    }
+
+    private Set<String> probeChangedGroups(List<String> groupIds, String table, String hlcCol, String checkpointKey) {
+        if (groupIds == null || groupIds.size() <= 1) return null;
+        try {
+            Set<String> changed = new HashSet<>();
+            for (int start = 0; start < groupIds.size(); start += 12) {
+                int end = Math.min(start + 12, groupIds.size());
+                StringBuilder orClause = new StringBuilder("(");
+                for (int i = start; i < end; i++) {
+                    String gid = groupIds.get(i);
+                    if (gid == null || !gid.matches("[a-zA-Z0-9_-]+")) return null;
+                    String hlc = db.getLastSeenHlc(gid, checkpointKey);
+                    if (hlc == null || !hlc.matches("[a-zA-Z0-9_-]+")) return null;
+                    if (i > start) orClause.append(",");
+                    orClause.append("and(group_id.eq.").append(gid).append(",").append(hlcCol).append(".gt.").append(hlc).append(")");
+                }
+                orClause.append(")");
+                String probeUrl = supabaseUrl + "/rest/v1/" + table + "?or=" + urlEnc(orClause.toString()) + "&select=group_id";
+                String resp = httpRequest("GET", probeUrl, null, null);
+                JSONArray arr = new JSONArray(resp);
+                for (int i = 0; i < arr.length(); i++) {
+                    String cg = arr.getJSONObject(i).optString("group_id", "");
+                    if (!cg.isEmpty()) changed.add(cg);
+                }
+            }
+            return changed;
+        } catch (Exception e) {
+            return null;
         }
     }
 

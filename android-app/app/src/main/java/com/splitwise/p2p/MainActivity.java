@@ -130,43 +130,41 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                     .apply();
         }
 
-        // 3. Cryptographic Identity, Database & Sync
-        DeviceIdentity.getInstance(this);
+        // 3. Database & Sync services (lightweight constructors; heavy crypto/DB/NSD runs async)
         hlcClock = new HlcClock(deviceId);
         dbHelper = DatabaseHelper.getInstance(this);
-        dbHelper.cleanupForeignDmMessages(deviceId);
-
-        // Start Wi-Fi Mesh Sync (TCP Socket + NSD mDNS)
         syncService = new P2pSyncService(this, deviceId, deviceName, hlcClock, dbHelper, this);
-        syncService.start();
-
-        // Start Google Nearby Connections (Quick Share BLE + Wi-Fi Direct Mesh)
         nearbySyncService = new NearbySyncService(this, deviceId, deviceName, hlcClock, dbHelper, this);
-        // Optional Supabase Cloud Sync Bridge (inactive unless enabled by user)
         supabaseSyncService = new SupabaseSyncService(this, deviceId, deviceName, hlcClock, dbHelper, this);
-        checkAndRequestPermissions();
 
-        // 4. Initialize Google Code Scanner for 1-Tap QR joining
+        // 4. Configure Fullscreen WebView immediately so UI paints without blocking
+        initWebView();
+
+        // 5. Permissions & Google Code Scanner
+        checkAndRequestPermissions();
         GmsBarcodeScannerOptions options = new GmsBarcodeScannerOptions.Builder()
                 .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
                 .enableAutoZoom()
                 .build();
         barcodeScanner = GmsBarcodeScanning.getClient(this, options);
 
-        // Remove any legacy OTA cache so bundled APK assets always load cleanly
-        try {
-            File otaDir = new File(getFilesDir(), "ota_www");
-            if (otaDir.exists()) {
-                File[] files = otaDir.listFiles();
-                if (files != null) {
-                    for (File f : files) f.delete();
+        // 6. Background startup warmup (Keystore identity, DB maintenance, NSD/TCP server, ota cleanup)
+        new Thread(() -> {
+            try {
+                DeviceIdentity.getInstance(MainActivity.this);
+                dbHelper.cleanupForeignDmMessages(deviceId);
+                dbHelper.healEncryptedRecords();
+                syncService.start();
+                File otaDir = new File(getFilesDir(), "ota_www");
+                if (otaDir.exists()) {
+                    File[] files = otaDir.listFiles();
+                    if (files != null) {
+                        for (File f : files) f.delete();
+                    }
+                    otaDir.delete();
                 }
-                otaDir.delete();
-            }
-        } catch (Exception ignored) {}
-
-        // 5. Configure Fullscreen WebView and load app assets
-        initWebView();
+            } catch (Exception ignored) {}
+        }, "startup-warmup").start();
     }
 
     private void initWebView() {
@@ -187,7 +185,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         settings.setAllowContentAccess(false);
         settings.setAllowFileAccessFromFileURLs(false);
         settings.setAllowUniversalAccessFromFileURLs(false);
-        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             settings.setOffscreenPreRaster(true);
         }
@@ -713,7 +711,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                     .edit()
                     .putString(PREF_DEVICE_NAME, cleaned)
                     .putBoolean(PREF_NAME_CONFIGURED, true)
-                    .commit();
+                    .apply();
 
             dbHelper.updateMemberNameForDevice(deviceId, cleaned);
             if (syncService != null) {

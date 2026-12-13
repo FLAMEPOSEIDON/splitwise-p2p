@@ -59,6 +59,8 @@ public final class P2pSessionCrypto {
         private final byte recvDir;
         private final DataInputStream in;
         private final DataOutputStream out;
+        private final Cipher sendCipher;
+        private final Cipher recvCipher;
         private long sendSeq = 1L;
         private long recvSeq = 1L;
 
@@ -70,7 +72,7 @@ public final class P2pSessionCrypto {
                 boolean isInitiator,
                 BufferedInputStream bis,
                 BufferedOutputStream bos
-        ) {
+        ) throws Exception {
             this.remoteDeviceId = remoteDeviceId;
             this.remotePublicKey = remotePublicKey;
             this.sendKey = sendKey;
@@ -79,6 +81,8 @@ public final class P2pSessionCrypto {
             this.recvDir = isInitiator ? (byte) 0x02 : (byte) 0x01;
             this.in = new DataInputStream(bis);
             this.out = new DataOutputStream(bos);
+            this.sendCipher = Cipher.getInstance("AES/GCM/NoPadding");
+            this.recvCipher = Cipher.getInstance("AES/GCM/NoPadding");
         }
 
         public synchronized void sendJson(JSONObject msg) throws Exception {
@@ -87,10 +91,9 @@ public final class P2pSessionCrypto {
             byte[] iv = buildIv(sendDir, seq);
             byte[] aad = buildAad(sendDir, seq);
 
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.ENCRYPT_MODE, sendKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
-            cipher.updateAAD(aad);
-            byte[] ct = cipher.doFinal(plain);
+            sendCipher.init(Cipher.ENCRYPT_MODE, sendKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
+            sendCipher.updateAAD(aad);
+            byte[] ct = sendCipher.doFinal(plain);
 
             out.writeInt(ct.length);
             out.write(ct);
@@ -114,10 +117,9 @@ public final class P2pSessionCrypto {
             byte[] iv = buildIv(recvDir, seq);
             byte[] aad = buildAad(recvDir, seq);
 
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, recvKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
-            cipher.updateAAD(aad);
-            byte[] plain = cipher.doFinal(ct);
+            recvCipher.init(Cipher.DECRYPT_MODE, recvKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
+            recvCipher.updateAAD(aad);
+            byte[] plain = recvCipher.doFinal(ct);
             return new JSONObject(new String(plain, StandardCharsets.UTF_8));
         }
 

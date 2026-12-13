@@ -64,6 +64,8 @@ public class P2pSyncService {
     private final Map<String, PeerInfo> discoveredPeers = new ConcurrentHashMap<>();
     private final Set<P2pSessionCrypto.EncryptedChannel> activeChannels = Collections.synchronizedSet(new HashSet<>());
     private final Map<P2pSessionCrypto.EncryptedChannel, Set<String>> channelToSharedGroups = new ConcurrentHashMap<>();
+    private final Map<P2pSessionCrypto.EncryptedChannel, Long> channelLastMutationSeq = new ConcurrentHashMap<>();
+    private final Map<P2pSessionCrypto.EncryptedChannel, String> channelLastRemoteDigest = new ConcurrentHashMap<>();
     private final Queue<NsdServiceInfo> resolveQueue = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean isResolving = new AtomicBoolean(false);
 
@@ -118,7 +120,7 @@ public class P2pSyncService {
         threadPool.execute(() -> {
             while (running) {
                 try {
-                    Thread.sleep(5000);
+                    Thread.sleep(15000);
                     if (running) {
                         broadcastSync();
                     }
@@ -246,7 +248,7 @@ public class P2pSyncService {
         List<String> authorized = new ArrayList<>();
         try {
             Set<String> negotiated = channelToSharedGroups.get(channel);
-            JSONArray myGroups = db.listGroups(deviceId);
+            JSONArray myGroups = db.listGroupIdsAndMeta();
             for (int i = 0; i < myGroups.length(); i++) {
                 String gid = myGroups.getJSONObject(i).getString("id");
                 boolean isNeg = (negotiated != null && negotiated.contains(gid));
@@ -261,6 +263,7 @@ public class P2pSyncService {
 
     public void broadcastSync() {
         threadPool.execute(() -> {
+            long curSeq = db.getLocalMutationSeq();
             List<P2pSessionCrypto.EncryptedChannel> snapshot;
             synchronized (activeChannels) {
                 snapshot = new ArrayList<>(activeChannels);
@@ -268,15 +271,24 @@ public class P2pSyncService {
             for (P2pSessionCrypto.EncryptedChannel ch : snapshot) {
                 try {
                     sendHello(ch);
-                    List<String> sharedGids = getAuthorizedGroupsForChannel(ch);
-                    if (!sharedGids.isEmpty()) {
-                        sendSyncDataForGroups(ch, sharedGids);
+                    Long lastSeq = channelLastMutationSeq.get(ch);
+                    if (lastSeq == null || lastSeq != curSeq) {
+                        List<String> sharedGids = getAuthorizedGroupsForChannel(ch);
+                        if (!sharedGids.isEmpty()) {
+                            sendSyncDataForGroups(ch, sharedGids);
+                        }
+                        syncDirectChatWithPeer(ch);
+                        channelLastMutationSeq.put(ch, curSeq);
                     }
-                    syncDirectChatWithPeer(ch);
                 } catch (Exception ignored) {}
             }
             for (PeerInfo p : discoveredPeers.values()) {
-                connectToPeer(p.host, p.port);
+                if (p.host != null && p.port > 0) {
+                    String hostKey = p.host.trim() + ":" + p.port;
+                    if (!activePeerHosts.contains(hostKey)) {
+                        connectToPeer(p.host, p.port);
+                    }
+                }
             }
         });
     }
@@ -389,6 +401,8 @@ public class P2pSyncService {
             if (channel != null) {
                 activeChannels.remove(channel);
                 channelToSharedGroups.remove(channel);
+                channelLastMutationSeq.remove(channel);
+                channelLastRemoteDigest.remove(channel);
             }
             try { socket.close(); } catch (Exception ignored) {}
         }
@@ -471,8 +485,26 @@ public class P2pSyncService {
             hello.put("deviceName", deviceName);
             hello.put("groups", groupIds);
             hello.put("groupMeta", groupMeta);
+            hello.put("syncDigest", new JSONObject(db.getGroupSyncDigests()));
             channel.sendJson(hello);
         } catch (Exception ignored) {}
+    }
+
+    private String canonicalizeSyncDigest(JSONObject digest, JSONArray groups) {
+        if (digest == null) return "legacy:" + (groups != null ? groups.toString() : "");
+        try {
+            List<String> keys = new ArrayList<>();
+            Iterator<String> it = digest.keys();
+            while (it.hasNext()) keys.add(it.next());
+            Collections.sort(keys);
+            StringBuilder sb = new StringBuilder();
+            for (String k : keys) {
+                sb.append(k).append('=').append(digest.optString(k, "")).append(';');
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return String.valueOf(digest);
+        }
     }
 
     private void handleHello(P2pSessionCrypto.EncryptedChannel channel, JSONObject msg) {
@@ -494,6 +526,16 @@ public class P2pSyncService {
             }
 
             JSONArray remoteGroups = msg.getJSONArray("groups");
+            JSONObject remoteDigestObj = msg.optJSONObject("syncDigest");
+            String remoteDigest = canonicalizeSyncDigest(remoteDigestObj, remoteGroups);
+            String prevRemoteDigest = channelLastRemoteDigest.get(channel);
+            long curSeq = db.getLocalMutationSeq();
+            Long prevSeq = channelLastMutationSeq.get(channel);
+            if (remoteDigestObj != null && remoteDigest.equals(prevRemoteDigest) && prevSeq != null && prevSeq == curSeq) {
+                return;
+            }
+            channelLastRemoteDigest.put(channel, remoteDigest);
+
             JSONArray myGroups = db.listGroupIdsAndMeta();
             Set<String> myGroupSet = new HashSet<>();
             for (int i = 0; i < myGroups.length(); i++) {
@@ -532,12 +574,16 @@ public class P2pSyncService {
             }
             channelToSharedGroups.put(channel, sharedSet);
 
-            // Sync direct 1-on-1 messages strictly for this authenticated peer
-            syncDirectChatWithPeer(channel);
+            // Sync direct 1-on-1 messages strictly for this authenticated peer when data changed or first connect
+            if (prevSeq == null || prevSeq != curSeq || prevRemoteDigest == null) {
+                syncDirectChatWithPeer(channel);
+                if (!shared.isEmpty()) {
+                    sendSyncDataForGroups(channel, shared);
+                }
+                channelLastMutationSeq.put(channel, curSeq);
+            }
 
             if (shared.isEmpty()) return;
-
-            sendSyncDataForGroups(channel, shared);
 
             JSONObject req = new JSONObject();
             req.put("type", "SYNC_REQUEST");

@@ -65,6 +65,8 @@ public class NearbySyncService {
     private final Map<String, String> endpointToDeviceId = new ConcurrentHashMap<>();
     private final Map<String, Set<String>> endpointToSharedGroups = new ConcurrentHashMap<>();
     private final Map<String, Boolean> endpointAuthenticated = new ConcurrentHashMap<>();
+    private final Map<String, Long> endpointLastMutationSeq = new ConcurrentHashMap<>();
+    private final Map<String, String> endpointLastRemoteDigest = new ConcurrentHashMap<>();
     private final Set<String> pendingConnections = Collections.synchronizedSet(new HashSet<>());
 
     private volatile boolean isRunning = false;
@@ -88,7 +90,7 @@ public class NearbySyncService {
                 if (!connectedEndpoints.isEmpty()) {
                     broadcastSync();
                 }
-                mainHandler.postDelayed(this, 5000);
+                mainHandler.postDelayed(this, 15000);
             }
         }
     };
@@ -98,7 +100,7 @@ public class NearbySyncService {
         isRunning = true;
         startAdvertising();
         startDiscovery();
-        mainHandler.postDelayed(heartbeatRunnable, 5000);
+        mainHandler.postDelayed(heartbeatRunnable, 15000);
     }
 
     public synchronized void stop() {
@@ -116,6 +118,8 @@ public class NearbySyncService {
         endpointToDeviceId.clear();
         endpointToSharedGroups.clear();
         endpointAuthenticated.clear();
+        endpointLastMutationSeq.clear();
+        endpointLastRemoteDigest.clear();
         pendingConnections.clear();
     }
 
@@ -266,6 +270,8 @@ public class NearbySyncService {
             endpointToDeviceId.remove(endpointId);
             endpointToSharedGroups.remove(endpointId);
             endpointAuthenticated.remove(endpointId);
+            endpointLastMutationSeq.remove(endpointId);
+            endpointLastRemoteDigest.remove(endpointId);
             pendingConnections.remove(endpointId);
             mainHandler.post(() -> listener.onPeerDisconnected(endpointId));
         }
@@ -291,7 +297,7 @@ public class NearbySyncService {
         if (peerDevId == null || peerDevId.isEmpty()) return authorized;
         try {
             Set<String> negotiated = endpointToSharedGroups.get(endpointId);
-            JSONArray myGroups = db.listGroups(deviceId);
+            JSONArray myGroups = db.listGroupIdsAndMeta();
             for (int i = 0; i < myGroups.length(); i++) {
                 String gid = myGroups.getJSONObject(i).getString("id");
                 boolean isNeg = (negotiated != null && negotiated.contains(gid));
@@ -305,6 +311,7 @@ public class NearbySyncService {
     }
 
     public void broadcastSync() {
+        long curSeq = db.getLocalMutationSeq();
         for (String endpointId : connectedEndpoints.keySet()) {
             sendHello(endpointId);
             if (!Boolean.TRUE.equals(endpointAuthenticated.get(endpointId))) {
@@ -312,6 +319,11 @@ public class NearbySyncService {
             }
             String peerDevId = endpointToDeviceId.get(endpointId);
             if (peerDevId == null || peerDevId.isEmpty()) continue;
+
+            Long lastSeq = endpointLastMutationSeq.get(endpointId);
+            if (lastSeq != null && lastSeq == curSeq) {
+                continue;
+            }
 
             List<String> gids = getAuthorizedGroupsForEndpoint(endpointId, peerDevId);
             if (!gids.isEmpty()) {
@@ -330,6 +342,7 @@ public class NearbySyncService {
                     sendPayload(endpointId, dmHeader);
                 }
             } catch (Exception ignored) {}
+            endpointLastMutationSeq.put(endpointId, curSeq);
         }
     }
 
@@ -427,10 +440,28 @@ public class NearbySyncService {
             hello.put("sig", identity.signBase64(("NB_HELLO|" + deviceId + "|" + ts).getBytes(StandardCharsets.UTF_8)));
             hello.put("groups", groupIds);
             hello.put("groupMeta", groupMeta);
+            hello.put("syncDigest", new JSONObject(db.getGroupSyncDigests()));
 
             sendPayload(endpointId, hello);
         } catch (Exception e) {
             Log.e(TAG, "Error creating HELLO message", e);
+        }
+    }
+
+    private String canonicalizeSyncDigest(JSONObject digest, JSONArray groups) {
+        if (digest == null) return "legacy:" + (groups != null ? groups.toString() : "");
+        try {
+            List<String> keys = new ArrayList<>();
+            Iterator<String> it = digest.keys();
+            while (it.hasNext()) keys.add(it.next());
+            Collections.sort(keys);
+            StringBuilder sb = new StringBuilder();
+            for (String k : keys) {
+                sb.append(k).append('=').append(digest.optString(k, "")).append(';');
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return String.valueOf(digest);
         }
     }
 
@@ -549,6 +580,16 @@ public class NearbySyncService {
             }
 
             JSONArray remoteGroups = msg.getJSONArray("groups");
+            JSONObject remoteDigestObj = msg.optJSONObject("syncDigest");
+            String remoteDigest = canonicalizeSyncDigest(remoteDigestObj, remoteGroups);
+            String prevRemoteDigest = endpointLastRemoteDigest.get(endpointId);
+            long curSeq = db.getLocalMutationSeq();
+            Long prevSeq = endpointLastMutationSeq.get(endpointId);
+            if (remoteDigestObj != null && remoteDigest.equals(prevRemoteDigest) && prevSeq != null && prevSeq == curSeq) {
+                return;
+            }
+            endpointLastRemoteDigest.put(endpointId, remoteDigest);
+
             JSONArray myGroups = db.listGroupIdsAndMeta();
             Set<String> myGroupSet = new HashSet<>();
             for (int i = 0; i < myGroups.length(); i++) {
@@ -587,23 +628,30 @@ public class NearbySyncService {
             }
             endpointToSharedGroups.put(endpointId, sharedSet);
 
-            // Sync direct 1-on-1 messages with this peer regardless of group membership
-            try {
-                String dmChatId = DatabaseHelper.getDirectChatId(deviceId, remoteDeviceId);
-                JSONObject dmHeader = new JSONObject();
-                dmHeader.put("type", "SYNC_DATA_HEADER");
-                dmHeader.put("deviceId", deviceId);
-                dmHeader.put("groupId", dmChatId);
-                dmHeader.put("messages", db.listMessages(dmChatId));
-                sendPayload(endpointId, dmHeader);
-            } catch (Exception ignored) {}
+            // Sync direct 1-on-1 messages & shared groups when local data changed or on initial connection
+            if (prevSeq == null || prevSeq != curSeq || prevRemoteDigest == null) {
+                try {
+                    String dmChatId = DatabaseHelper.getDirectChatId(deviceId, remoteDeviceId);
+                    JSONArray dmMsgs = db.listMessages(dmChatId);
+                    if (dmMsgs.length() > 0) {
+                        JSONObject dmHeader = new JSONObject();
+                        dmHeader.put("type", "SYNC_DATA_HEADER");
+                        dmHeader.put("deviceId", deviceId);
+                        dmHeader.put("groupId", dmChatId);
+                        dmHeader.put("messages", dmMsgs);
+                        sendPayload(endpointId, dmHeader);
+                    }
+                } catch (Exception ignored) {}
+
+                if (!shared.isEmpty()) {
+                    sendSyncDataForGroups(endpointId, shared);
+                }
+                endpointLastMutationSeq.put(endpointId, curSeq);
+            }
 
             if (shared.isEmpty()) return;
 
-            // 1. Immediately push our local data for shared groups to remote peer
-            sendSyncDataForGroups(endpointId, shared);
-
-            // 2. Request remote peer's latest data for shared groups
+            // Request remote peer's latest data for shared groups
             JSONObject req = new JSONObject();
             req.put("type", "SYNC_REQUEST");
             req.put("deviceId", deviceId);
