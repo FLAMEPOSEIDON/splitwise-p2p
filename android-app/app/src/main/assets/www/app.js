@@ -434,17 +434,40 @@ function openModal(modalId) {
   }
   const m = document.getElementById(modalId);
   if (m) {
+    m.scrollTop = 0;
+    const mc = m.querySelector('.modal-content');
+    if (mc) mc.scrollTop = 0;
     m.classList.add('open');
     document.body.classList.add('modal-open');
+    if (mc) {
+      requestAnimationFrame(() => {
+        mc.scrollTop = 0;
+      });
+    }
     try {
       history.pushState({ modal: modalId }, '', '');
     } catch (_) {}
   }
 }
 
+function resetModalScrollAndFocus(m) {
+  if (!m) return;
+  try {
+    if (document.activeElement && m.contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
+  } catch (_) {}
+  m.scrollTop = 0;
+  const mc = m.querySelector('.modal-content');
+  if (mc) mc.scrollTop = 0;
+}
+
 function closeModal(modalId) {
   const m = document.getElementById(modalId);
-  if (m) m.classList.remove('open');
+  if (m) {
+    resetModalScrollAndFocus(m);
+    m.classList.remove('open');
+  }
   if (!document.querySelector('.modal-overlay.open')) {
     document.body.classList.remove('modal-open');
   }
@@ -454,7 +477,10 @@ function handleAndroidBack() {
   // 1. If any modal is currently open, close it!
   const openModals = document.querySelectorAll('.modal-overlay.open');
   if (openModals && openModals.length > 0) {
-    openModals.forEach((m) => m.classList.remove('open'));
+    openModals.forEach((m) => {
+      resetModalScrollAndFocus(m);
+      m.classList.remove('open');
+    });
     document.body.classList.remove('modal-open');
     return 'handled';
   }
@@ -494,6 +520,7 @@ document.querySelectorAll('[data-close]').forEach((btn) => {
 
 window.addEventListener('click', (e) => {
   if (e.target.classList.contains('modal-overlay')) {
+    resetModalScrollAndFocus(e.target);
     e.target.classList.remove('open');
     if (!document.querySelector('.modal-overlay.open')) {
       document.body.classList.remove('modal-open');
@@ -3489,7 +3516,8 @@ function openEditExpenseModal(expenseId) {
         const inp = document.getElementById(`multi-payer-${m.id}`);
         const found = payers.find((p) => p.memberId === m.id);
         if (inp) {
-          inp.value = found ? Number(found.amount).toFixed(2) : '0.00';
+          const amt = found ? Number(found.amount) : 0;
+          inp.value = amt > 0 ? amt.toFixed(2) : '';
         }
       });
     } catch (_) {}
@@ -3525,7 +3553,8 @@ function openEditExpenseModal(expenseId) {
     (data.members || []).forEach((m) => {
       const inp = document.getElementById(`custom-share-${m.id}`);
       if (inp) {
-        inp.value = (customMap[m.id] !== undefined ? customMap[m.id] : 0).toFixed(2);
+        const shareVal = customMap[m.id] !== undefined ? Number(customMap[m.id]) : 0;
+        inp.value = shareVal > 0 ? shareVal.toFixed(2) : '';
       }
     });
     updateSplitMath();
@@ -3560,11 +3589,11 @@ function updatePayerModeUI() {
         .map((m, idx) => {
           const isMe = myDeviceId && m.device_id === myDeviceId;
           const displayName = isMe && myDevName ? myDevName : m.name;
-          const initialVal = (idx === 0) ? total.toFixed(2) : '0.00';
+          const initialVal = (idx === 0 && total > 0) ? total.toFixed(2) : '';
           return `
             <div class="multi-payer-row">
               <span class="multi-payer-name">${escapeHtml(displayName)}${isMe ? ' (You)' : ''}</span>
-              <input type="number" step="0.01" min="0" class="multi-payer-input" id="multi-payer-${m.id}" value="${initialVal}">
+              <input type="number" step="0.01" min="0" class="multi-payer-input" id="multi-payer-${m.id}" placeholder="0.00" value="${initialVal}">
             </div>
           `;
         })
@@ -3652,7 +3681,7 @@ function resetEqualPayers() {
     const inp = document.getElementById(`multi-payer-${m.id}`);
     if (inp) {
       const val = idx === 0 ? shareEach + remainder : shareEach;
-      inp.value = val.toFixed(2);
+      inp.value = val > 0 ? val.toFixed(2) : '';
     }
   });
   updatePayerMath();
@@ -3798,7 +3827,7 @@ function resetEqualShares() {
     const inp = document.getElementById(`custom-share-${m.id}`);
     if (inp) {
       const val = idx === members.length - 1 ? shareEach + remainder : shareEach;
-      inp.value = val.toFixed(2);
+      inp.value = val > 0 ? val.toFixed(2) : '';
     }
   });
   updateSplitMath();
@@ -3820,17 +3849,21 @@ function updateSplitModeUI() {
 
     const members = (state.currentGroupData && state.currentGroupData.members) || [];
     const total = parseFloat(el.expAmount.value) || 0;
-    let initVal = '0';
+    let initVal = '';
+    let placeholderVal = '0.00';
     let stepAttr = '0.01';
     let suffix = '₹';
     if (state.splitMode === 'CUSTOM') {
-      initVal = members.length > 0 ? (total / members.length).toFixed(2) : '0.00';
+      initVal = (total > 0 && members.length > 0) ? (total / members.length).toFixed(2) : '';
+      placeholderVal = '0.00';
       suffix = '₹';
     } else if (state.splitMode === 'PERCENT') {
-      initVal = members.length > 0 ? (100 / members.length).toFixed(2) : '0.00';
+      initVal = members.length > 0 ? (100 / members.length).toFixed(2) : '';
+      placeholderVal = '0.00';
       suffix = '%';
     } else if (state.splitMode === 'SHARES') {
       initVal = '1';
+      placeholderVal = '0';
       stepAttr = '0.5';
       suffix = 'x';
     }
@@ -3842,7 +3875,7 @@ function updateSplitModeUI() {
         <div class="custom-split-row">
           <span class="custom-split-name">${escapeHtml(m.name)}</span>
           <div style="display: flex; align-items: center; gap: 6px;">
-            <input type="number" step="${stepAttr}" min="0" class="custom-split-input" id="custom-share-${m.id}" value="${initVal}">
+            <input type="number" step="${stepAttr}" min="0" class="custom-split-input" id="custom-share-${m.id}" placeholder="${placeholderVal}" value="${initVal}">
             <span style="font-size: 0.78rem; color: var(--text-dim); min-width: 14px;">${suffix}</span>
           </div>
         </div>
