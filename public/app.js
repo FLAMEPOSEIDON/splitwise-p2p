@@ -4381,15 +4381,8 @@ safeOn(el.btnExportCsv, 'click', async () => {
   const csv = await fetchApi(`/api/groups/${state.activeGroupId}/export-csv`);
   if (csv && typeof csv === 'string') {
     const groupName = (state.currentGroupData && state.currentGroupData.group && state.currentGroupData.group.name) || 'group';
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', `splitwise_${groupName.toLowerCase().replace(/[^a-z0-9]/g, '_')}_export.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    showToast('CSV downloaded');
+    const filename = `splitwise_${groupName.toLowerCase().replace(/[^a-z0-9]/g, '_')}_export.csv`;
+    saveTextExportFile(filename, 'text/csv;charset=utf-8;', csv, 'CSV');
   } else {
     alert('Export failed.');
   }
@@ -6580,6 +6573,36 @@ safeOn(el.btnSyncMongoNow, 'click', async () => {
   }
 });
 
+function saveTextExportFile(filename, mimeType, content, label) {
+  if (isNativeApp && window.AndroidBridge && typeof window.AndroidBridge.saveExportFile === 'function') {
+    try {
+      const raw = window.AndroidBridge.saveExportFile(filename, mimeType, content);
+      const res = raw ? JSON.parse(raw) : { success: false, error: 'Empty response' };
+      if (res && res.success) {
+        triggerHaptic();
+        showToast(`✅ ${label} saved to ${res.path || ('Downloads/' + filename)}`);
+      } else {
+        showToast(`❌ Export failed: ${(res && res.error) || 'Could not save file'}`);
+      }
+      return;
+    } catch (e) {
+      showToast(`❌ Export failed: ${e.message || 'Bridge error'}`);
+      return;
+    }
+  }
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.setAttribute('href', url);
+  link.setAttribute('download', filename);
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(url);
+  triggerHaptic();
+  showToast(`✅ ${label} downloaded (${filename})`);
+}
+
 safeOn(el.btnExportFullBackup, 'click', async () => {
   showToast('Preparing full JSON backup...');
   const data = await fetchApi('/api/backup');
@@ -6588,17 +6611,8 @@ safeOn(el.btnExportFullBackup, 'click', async () => {
     return;
   }
   const dateTag = new Date().toISOString().split('T')[0];
-  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.setAttribute('href', url);
-  link.setAttribute('download', `settlemint_backup_${dateTag}.json`);
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
-  triggerHaptic();
-  showToast('📦 Full backup JSON downloaded');
+  const filename = `settlemint_backup_${dateTag}.json`;
+  saveTextExportFile(filename, 'application/json;charset=utf-8;', JSON.stringify(data, null, 2), 'Backup JSON');
 });
 
 if (el.backupFileInput) {

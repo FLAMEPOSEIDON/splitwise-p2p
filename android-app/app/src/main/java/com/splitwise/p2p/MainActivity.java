@@ -6,6 +6,8 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.ClipData;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -15,6 +17,7 @@ import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.MediaStore;
 import android.util.Log;
 import android.view.HapticFeedbackConstants;
 import android.view.ViewGroup;
@@ -56,6 +59,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
@@ -1497,6 +1502,71 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         @JavascriptInterface
         public String exportFullBackup() {
             return dbHelper.exportFullBackupJson(deviceId).toString();
+        }
+
+        @JavascriptInterface
+        public String saveExportFile(String filename, String mimeType, String content) {
+            JSONObject res = new JSONObject();
+            try {
+                String safeName = (filename != null ? filename.trim() : "")
+                        .replaceAll("[^a-zA-Z0-9._-]", "_");
+                if (safeName.isEmpty() || safeName.startsWith(".")) {
+                    safeName = "settlemint_export.txt";
+                }
+                String safeMime = (mimeType != null && !mimeType.trim().isEmpty())
+                        ? mimeType.split(";")[0].trim()
+                        : "application/octet-stream";
+                byte[] bytes = (content != null ? content : "").getBytes(StandardCharsets.UTF_8);
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentResolver resolver = getContentResolver();
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                    values.put(MediaStore.Downloads.MIME_TYPE, safeMime);
+                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                    values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+                    Uri itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (itemUri == null) {
+                        throw new Exception("Could not create file in Downloads");
+                    }
+                    try (OutputStream os = resolver.openOutputStream(itemUri)) {
+                        if (os == null) throw new Exception("Could not open output stream");
+                        os.write(bytes);
+                        os.flush();
+                    } catch (Exception writeErr) {
+                        try { resolver.delete(itemUri, null, null); } catch (Exception ignored) {}
+                        throw writeErr;
+                    }
+                    ContentValues done = new ContentValues();
+                    done.put(MediaStore.Downloads.IS_PENDING, 0);
+                    resolver.update(itemUri, done, null, null);
+
+                    res.put("success", true);
+                    res.put("filename", safeName);
+                    res.put("path", "Downloads/" + safeName);
+                    return res.toString();
+                } else {
+                    File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                    if (dir == null) dir = getFilesDir();
+                    if (!dir.exists()) dir.mkdirs();
+                    File outFile = new File(dir, safeName);
+                    try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                        fos.write(bytes);
+                        fos.flush();
+                    }
+                    res.put("success", true);
+                    res.put("filename", safeName);
+                    res.put("path", outFile.getAbsolutePath());
+                    return res.toString();
+                }
+            } catch (Exception e) {
+                try {
+                    res.put("success", false);
+                    res.put("error", e.getMessage() != null ? e.getMessage() : "Failed to save file");
+                } catch (Exception ignored) {}
+                return res.toString();
+            }
         }
 
         @JavascriptInterface
