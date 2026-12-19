@@ -722,9 +722,22 @@ public class P2pSyncService {
 
                     JSONObject info = gData.optJSONObject("info");
                     if (info != null) {
-                        db.upsertGroupInfo(gid, info.optString("name", ""), info.optString("created_by", ""), info.optString("created_at", ""), info.optString("updated_hlc", ""));
+                        String remoteUpdatedHlc = info.isNull("updated_hlc") ? "" : info.optString("updated_hlc", "");
+                        String localUpdatedHlc = db.getGroupUpdatedHlc(gid);
+                        if (!remoteUpdatedHlc.isEmpty()) hlcClock.update(remoteUpdatedHlc);
+                        db.upsertGroupInfo(
+                                gid,
+                                info.isNull("name") ? "" : info.optString("name", ""),
+                                info.isNull("created_by") ? "" : info.optString("created_by", ""),
+                                info.isNull("created_at") ? "" : info.optString("created_at", ""),
+                                remoteUpdatedHlc
+                        );
                         if (info.has("group_type") || info.has("icon") || info.has("trip_start") || info.has("trip_end")) {
-                            if (db.upsertGroupMetaFromRemote(gid, info.optString("group_type", "other"), info.optString("icon", ""), info.optString("trip_start", ""), info.optString("trip_end", ""))) {
+                            String gType = info.isNull("group_type") ? "other" : info.optString("group_type", "other");
+                            String gIcon = info.isNull("icon") ? "" : info.optString("icon", "");
+                            String tStart = info.isNull("trip_start") ? "" : info.optString("trip_start", "");
+                            String tEnd = info.isNull("trip_end") ? "" : info.optString("trip_end", "");
+                            if (db.upsertGroupMetaFromRemote(gid, gType, gIcon, tStart, tEnd, remoteUpdatedHlc, localUpdatedHlc)) {
                                 totalMerged++;
                             }
                         }

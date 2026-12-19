@@ -800,6 +800,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         cv.put("name", trimmedName);
         cv.put("updated_hlc", hlc);
         db.update("groups", cv, "id = ?", new String[]{groupId});
+        noteLocalMutation();
 
         logActivity(groupId, "GROUP_RENAMED", "✏️", "Group renamed", "Renamed from \"" + oldName + "\" to \"" + trimmedName + "\"", null, 0, nowIso(), todayDate());
 
@@ -850,15 +851,24 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         boolean isCurrentValid = exists && currentName != null && !currentName.trim().isEmpty() && !currentName.trim().equalsIgnoreCase("(syncing...)");
 
         String finalName;
-        String finalHlc = (updatedHlc != null && !updatedHlc.isEmpty()) ? updatedHlc : (currentHlc != null ? currentHlc : "");
+        String safeIncomingHlc = updatedHlc != null ? updatedHlc.trim() : "";
+        String safeCurrentHlc = currentHlc != null ? currentHlc.trim() : "";
+        String finalHlc;
+        if (!safeIncomingHlc.isEmpty() && !safeCurrentHlc.isEmpty()) {
+            finalHlc = HlcClock.compare(safeIncomingHlc, safeCurrentHlc) > 0 ? safeIncomingHlc : safeCurrentHlc;
+        } else if (!safeIncomingHlc.isEmpty()) {
+            finalHlc = safeIncomingHlc;
+        } else {
+            finalHlc = safeCurrentHlc;
+        }
 
         if (isIncomingValid && !isCurrentValid) {
             finalName = name.trim();
         } else if (!isIncomingValid && isCurrentValid) {
             finalName = currentName.trim();
         } else if (isIncomingValid && isCurrentValid) {
-            if (updatedHlc != null && currentHlc != null && !updatedHlc.isEmpty() && !currentHlc.isEmpty()) {
-                if (HlcClock.compare(updatedHlc, currentHlc) > 0) {
+            if (!safeIncomingHlc.isEmpty() && !safeCurrentHlc.isEmpty()) {
+                if (HlcClock.compare(safeIncomingHlc, safeCurrentHlc) > 0) {
                     finalName = name.trim();
                 } else {
                     finalName = currentName.trim();
@@ -879,7 +889,11 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         cv.put("created_by", finalCreatedBy);
         cv.put("created_at", finalCreatedAt);
         cv.put("updated_hlc", finalHlc);
-        db.insertWithOnConflict("groups", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        if (exists) {
+            db.update("groups", cv, "id = ?", new String[]{groupId});
+        } else {
+            db.insert("groups", null, cv);
+        }
     }
 
     public void deleteGroup(String groupId) {
@@ -936,36 +950,70 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     }
 
     public void setGroupMeta(String groupId, String groupType, String icon, String tripStart, String tripEnd) {
-        setGroupMetaInternal(groupId, groupType, icon, tripStart, tripEnd, true);
+        setGroupMetaInternal(null, groupId, groupType, icon, tripStart, tripEnd, true);
+    }
+
+    public void setGroupMeta(HlcClock clock, String groupId, String groupType, String icon, String tripStart, String tripEnd) {
+        setGroupMetaInternal(clock, groupId, groupType, icon, tripStart, tripEnd, true);
+    }
+
+    public boolean hasGroupMetaRow(String groupId) {
+        if (groupId == null || groupId.trim().isEmpty()) return false;
+        SQLiteDatabase db = getReadableDatabase();
+        ensureChatAndInviteTables(db);
+        try (Cursor c = db.rawQuery("SELECT 1 FROM group_meta WHERE group_id = ? LIMIT 1", new String[]{groupId.trim()})) {
+            return c.moveToFirst();
+        } catch (Exception ignored) {}
+        return false;
     }
 
     public boolean upsertGroupMetaFromRemote(String groupId, String groupType, String icon, String tripStart, String tripEnd) {
+        return upsertGroupMetaFromRemote(groupId, groupType, icon, tripStart, tripEnd, "", null);
+    }
+
+    public boolean upsertGroupMetaFromRemote(String groupId, String groupType, String icon, String tripStart, String tripEnd, String remoteUpdatedHlc, String localUpdatedHlcBeforeUpdate) {
         if (groupId == null || groupId.trim().isEmpty()) return false;
-        JSONObject cur = getGroupMeta(groupId);
+        String gid = groupId.trim();
         String cleanType = sanitizeGroupType(groupType);
-        String cleanIcon = icon != null ? icon.trim() : "";
+        String cleanIcon = (icon != null && !"null".equalsIgnoreCase(icon.trim())) ? icon.trim() : "";
         if (cleanIcon.length() > 16) cleanIcon = cleanIcon.substring(0, 16);
-        String cleanStart = ("trip".equals(cleanType) && tripStart != null) ? tripStart.trim() : "";
-        String cleanEnd = ("trip".equals(cleanType) && tripEnd != null) ? tripEnd.trim() : "";
-        boolean changed = !cleanType.equals(cur.optString("group_type", "other"))
+        String cleanStart = ("trip".equals(cleanType) && tripStart != null && !"null".equalsIgnoreCase(tripStart.trim())) ? tripStart.trim() : "";
+        String cleanEnd = ("trip".equals(cleanType) && tripEnd != null && !"null".equalsIgnoreCase(tripEnd.trim())) ? tripEnd.trim() : "";
+
+        String safeRemoteHlc = remoteUpdatedHlc != null ? remoteUpdatedHlc.trim() : "";
+        String safeLocalHlc = localUpdatedHlcBeforeUpdate != null ? localUpdatedHlcBeforeUpdate.trim() : getGroupUpdatedHlc(gid);
+        boolean remoteIsNewer = !safeRemoteHlc.isEmpty() && (safeLocalHlc.isEmpty() || HlcClock.compare(safeRemoteHlc, safeLocalHlc) > 0);
+        boolean remoteHasCustomMeta = !"other".equals(cleanType) || !cleanIcon.isEmpty() || !cleanStart.isEmpty() || !cleanEnd.isEmpty();
+        boolean hasLocalRow = hasGroupMetaRow(gid);
+
+        // Last-write-wins protection: never let stale/default remote rows overwrite newer local edits.
+        if (!remoteIsNewer) {
+            if (hasLocalRow || !remoteHasCustomMeta) {
+                return false;
+            }
+        }
+
+        JSONObject cur = getGroupMeta(gid);
+        boolean changed = !hasLocalRow
+                || !cleanType.equals(cur.optString("group_type", "other"))
                 || !cleanIcon.equals(cur.optString("icon", ""))
                 || !cleanStart.equals(cur.optString("trip_start", ""))
                 || !cleanEnd.equals(cur.optString("trip_end", ""));
         if (changed) {
-            setGroupMetaInternal(groupId, cleanType, cleanIcon, cleanStart, cleanEnd, false);
+            setGroupMetaInternal(null, gid, cleanType, cleanIcon, cleanStart, cleanEnd, false);
         }
         return changed;
     }
 
-    private void setGroupMetaInternal(String groupId, String groupType, String icon, String tripStart, String tripEnd, boolean isLocalChange) {
+    private void setGroupMetaInternal(HlcClock clock, String groupId, String groupType, String icon, String tripStart, String tripEnd, boolean isLocalChange) {
         if (groupId == null || groupId.trim().isEmpty()) return;
         SQLiteDatabase db = getWritableDatabase();
         ensureChatAndInviteTables(db);
         String cleanType = sanitizeGroupType(groupType);
-        String cleanIcon = icon != null ? icon.trim() : "";
+        String cleanIcon = (icon != null && !"null".equalsIgnoreCase(icon.trim())) ? icon.trim() : "";
         if (cleanIcon.length() > 16) cleanIcon = cleanIcon.substring(0, 16);
-        String cleanStart = ("trip".equals(cleanType) && tripStart != null) ? tripStart.trim() : "";
-        String cleanEnd = ("trip".equals(cleanType) && tripEnd != null) ? tripEnd.trim() : "";
+        String cleanStart = ("trip".equals(cleanType) && tripStart != null && !"null".equalsIgnoreCase(tripStart.trim())) ? tripStart.trim() : "";
+        String cleanEnd = ("trip".equals(cleanType) && tripEnd != null && !"null".equalsIgnoreCase(tripEnd.trim())) ? tripEnd.trim() : "";
         ContentValues cv = new ContentValues();
         cv.put("group_id", groupId.trim());
         cv.put("group_type", cleanType);
@@ -976,8 +1024,23 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         db.insertWithOnConflict("group_meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
         if (isLocalChange) {
             try {
+                String nextHlc;
+                if (clock != null) {
+                    nextHlc = clock.tick();
+                } else {
+                    String curHlc = getGroupUpdatedHlc(groupId.trim());
+                    long nowMs = System.currentTimeMillis();
+                    nextHlc = String.format(Locale.US, "%015d-0000-meta", nowMs);
+                    if (!curHlc.isEmpty() && HlcClock.compare(nextHlc, curHlc) <= 0) {
+                        int dash = curHlc.indexOf('-');
+                        if (dash > 0) {
+                            long curMs = Long.parseLong(curHlc.substring(0, dash));
+                            nextHlc = String.format(Locale.US, "%015d-0001-meta", Math.max(nowMs, curMs + 1));
+                        }
+                    }
+                }
                 ContentValues gcv = new ContentValues();
-                gcv.put("updated_hlc", String.format(Locale.US, "%015d-0000-meta", System.currentTimeMillis()));
+                gcv.put("updated_hlc", nextHlc);
                 db.update("groups", gcv, "id = ?", new String[]{groupId.trim()});
             } catch (Exception ignored) {}
             noteLocalMutation();

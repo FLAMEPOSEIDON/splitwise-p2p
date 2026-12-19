@@ -23,7 +23,7 @@
 const WebSocket = require('ws');
 const { db } = require('./db');
 const { compareHLC } = require('./hlc');
-const { listGroups, listMembers, addMember, listExpenses, getGroup, updateGroupInfo } = require('./expenses');
+const { listGroups, listMembers, addMember, listExpenses, getGroup, updateGroupInfo, upsertGroupMetaFromRemote } = require('./expenses');
 
 class Sync {
   constructor({ deviceId, deviceName, port, hlcClock, onSyncComplete, onLog }) {
@@ -207,8 +207,24 @@ class Sync {
     for (const [groupId, data] of Object.entries(msg.groups)) {
       if (!ws._authorizedGroupIds.has(groupId)) continue;
       const localGroup = getGroup(groupId);
-      if (localGroup && localGroup.name === '(syncing...)' && data.info) {
-        updateGroupInfo(groupId, data.info.name, data.info.created_by, data.info.created_at);
+      const localUpdatedHlc = (localGroup && localGroup.updated_hlc) ? String(localGroup.updated_hlc).trim() : '';
+      if (data.info) {
+        const remoteUpdatedHlc = data.info.updated_hlc ? String(data.info.updated_hlc).trim() : '';
+        if (remoteUpdatedHlc && this.hlcClock) this.hlcClock.update(remoteUpdatedHlc);
+        updateGroupInfo(groupId, data.info.name, data.info.created_by, data.info.created_at, remoteUpdatedHlc);
+        if (data.info.group_type !== undefined || data.info.icon !== undefined || data.info.trip_start !== undefined || data.info.trip_end !== undefined) {
+          if (upsertGroupMetaFromRemote(
+            groupId,
+            data.info.group_type || 'other',
+            data.info.icon || '',
+            data.info.trip_start || '',
+            data.info.trip_end || '',
+            remoteUpdatedHlc,
+            localUpdatedHlc
+          )) {
+            mergedCount += 1;
+          }
+        }
       }
 
       for (const member of data.members) {

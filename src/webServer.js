@@ -408,7 +408,8 @@ class WebServer {
             body.meta.groupType || body.meta.group_type || 'other',
             body.meta.icon || '',
             body.meta.tripStart || body.meta.trip_start || '',
-            body.meta.tripEnd || body.meta.trip_end || ''
+            body.meta.tripEnd || body.meta.trip_end || '',
+            this.hlcClock
           );
         }
         this.broadcastUpdate('GROUP_CREATED', { groupId: group.id });
@@ -498,7 +499,8 @@ class WebServer {
           body.groupType || body.group_type || 'other',
           body.icon || '',
           body.tripStart || body.trip_start || '',
-          body.tripEnd || body.trip_end || ''
+          body.tripEnd || body.trip_end || '',
+          this.hlcClock
         );
         this.broadcastUpdate('GROUP_UPDATED', { groupId });
         sendJson(200, { success: true, ...meta });

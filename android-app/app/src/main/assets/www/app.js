@@ -4618,8 +4618,8 @@ function renderGroupCustomizerUI(prefix) {
   if (tripSection) tripSection.style.display = isTrip ? 'block' : 'none';
   if (tripToggle) tripToggle.checked = Boolean(isTrip && st.tripDatesEnabled);
   if (tripInputs) tripInputs.style.display = (isTrip && st.tripDatesEnabled) ? 'flex' : 'none';
-  if (startInp) startInp.value = st.tripStart || '';
-  if (endInp) endInp.value = st.tripEnd || '';
+  if (startInp && document.activeElement !== startInp) startInp.value = st.tripStart || '';
+  if (endInp && document.activeElement !== endInp) endInp.value = st.tripEnd || '';
   if (emojiGrid) {
     emojiGrid.querySelectorAll('.emoji-option-btn').forEach((b) => {
       b.classList.toggle('selected', b.dataset.emoji === (st.icon || def.icon));
@@ -4730,8 +4730,14 @@ function bindGroupCustomizer(prefix) {
     });
   }
 
-  if (startInp) startInp.addEventListener('change', () => { st.tripStart = startInp.value; });
-  if (endInp) endInp.addEventListener('change', () => { st.tripEnd = endInp.value; });
+  if (startInp) {
+    startInp.addEventListener('change', () => { st.tripStart = startInp.value; });
+    startInp.addEventListener('input', () => { st.tripStart = startInp.value; });
+  }
+  if (endInp) {
+    endInp.addEventListener('change', () => { st.tripEnd = endInp.value; });
+    endInp.addEventListener('input', () => { st.tripEnd = endInp.value; });
+  }
 }
 
 bindGroupCustomizer('create');

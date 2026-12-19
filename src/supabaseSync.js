@@ -195,11 +195,26 @@ class SupabaseSyncManager {
         const remoteGroups = await this._httpRequest('GET', `${baseUrl}/rest/v1/groups?id=in.${encodeURIComponent(inClause)}&select=*`);
         for (const rg of remoteGroups) {
           const oldG = expenses.getGroup(rg.id);
-          expenses.updateGroupInfo(rg.id, rg.name, rg.created_by, rg.created_at, rg.updated_hlc || '');
+          const localUpdatedHlc = (oldG && oldG.updated_hlc) ? String(oldG.updated_hlc).trim() : '';
+          const remoteUpdatedHlc = rg.updated_hlc ? String(rg.updated_hlc).trim() : '';
+          if (remoteUpdatedHlc && this.hlcClock) this.hlcClock.update(remoteUpdatedHlc);
+          expenses.updateGroupInfo(rg.id, rg.name, rg.created_by, rg.created_at, remoteUpdatedHlc);
           if (rg.group_type !== undefined || rg.icon !== undefined || rg.trip_start !== undefined || rg.trip_end !== undefined) {
-            expenses.setGroupMeta(rg.id, rg.group_type || 'other', rg.icon || '', rg.trip_start || '', rg.trip_end || '');
+            if (expenses.upsertGroupMetaFromRemote(
+              rg.id,
+              rg.group_type || 'other',
+              rg.icon || '',
+              rg.trip_start || '',
+              rg.trip_end || '',
+              remoteUpdatedHlc,
+              localUpdatedHlc
+            )) {
+              totalMerged++;
+            }
           }
-          if (!oldG || oldG.name !== rg.name) totalMerged++;
+          if (!oldG || (oldG.name !== rg.name && remoteUpdatedHlc && compareHLC(remoteUpdatedHlc, localUpdatedHlc) > 0)) {
+            totalMerged++;
+          }
         }
 
         // 1b. Members
@@ -294,7 +309,8 @@ class SupabaseSyncManager {
             created_at: gInfo.created_at,
             updated_hlc: gInfo.updated_hlc || '',
           };
-          const fullRow = this.cloudSupportsGroupMeta !== false
+          const tryGroupMeta = this.cloudSupportsGroupMeta !== false || Date.now() >= (this.cloudGroupMetaRetryAfterMs || 0);
+          const fullRow = tryGroupMeta
             ? {
                 ...baseRow,
                 group_type: gInfo.group_type || 'other',
@@ -305,10 +321,15 @@ class SupabaseSyncManager {
             : baseRow;
           try {
             await this._httpRequest('POST', `${baseUrl}/rest/v1/groups?on_conflict=id`, [fullRow], { Prefer: 'resolution=merge-duplicates,return=minimal' });
+            if (tryGroupMeta) {
+              this.cloudSupportsGroupMeta = true;
+              this.cloudGroupMetaRetryAfterMs = 0;
+            }
           } catch (metaErr) {
             const msg = String((metaErr && metaErr.message) || '');
-            if (this.cloudSupportsGroupMeta !== false && (msg.includes('PGRST204') || msg.includes('column') || msg.includes('HTTP 400'))) {
+            if (tryGroupMeta && (msg.includes('PGRST204') || msg.includes('column') || msg.includes('HTTP 400'))) {
               this.cloudSupportsGroupMeta = false;
+              this.cloudGroupMetaRetryAfterMs = Date.now() + 60000;
               await this._httpRequest('POST', `${baseUrl}/rest/v1/groups?on_conflict=id`, [baseRow], { Prefer: 'resolution=merge-duplicates,return=minimal' });
             } else {
               throw metaErr;
@@ -538,7 +559,22 @@ class SupabaseSyncManager {
         const preview = await this.fetchRemoteGroupPreview(groupId);
         if (preview.found && preview.group) {
           const g = preview.group;
-          expenses.updateGroupInfo(g.id, g.name || fallbackName, g.created_by, g.created_at, g.updated_hlc || '');
+          const oldG = expenses.getGroup(g.id);
+          const localUpdatedHlc = (oldG && oldG.updated_hlc) ? String(oldG.updated_hlc).trim() : '';
+          const remoteUpdatedHlc = g.updated_hlc ? String(g.updated_hlc).trim() : '';
+          if (remoteUpdatedHlc && this.hlcClock) this.hlcClock.update(remoteUpdatedHlc);
+          expenses.updateGroupInfo(g.id, g.name || fallbackName, g.created_by, g.created_at, remoteUpdatedHlc);
+          if (g.group_type !== undefined || g.icon !== undefined || g.trip_start !== undefined || g.trip_end !== undefined) {
+            expenses.upsertGroupMetaFromRemote(
+              g.id,
+              g.group_type || 'other',
+              g.icon || '',
+              g.trip_start || '',
+              g.trip_end || '',
+              remoteUpdatedHlc,
+              localUpdatedHlc
+            );
+          }
           for (const rm of (preview.members || [])) {
             expenses.upsertMember(rm.id, rm.group_id, rm.name, rm.device_id, rm.joined_at);
           }

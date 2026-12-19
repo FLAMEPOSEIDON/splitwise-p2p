@@ -86,6 +86,13 @@ public class SupabaseSyncService {
     private volatile boolean checkedUnreadableCheckpoints = false;
     private volatile boolean repairedUnpaddedHlc = false;
     private volatile boolean cloudSupportsGroupMeta = true;
+    private volatile long cloudGroupMetaRetryAfterMs = 0L;
+
+    private static String optNonNullString(JSONObject obj, String key, String fallback) {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return fallback;
+        String val = obj.optString(key, fallback);
+        return (val == null || "null".equalsIgnoreCase(val.trim())) ? fallback : val;
+    }
 
     public SupabaseSyncService(Context context, String deviceId, HlcClock hlcClock, DatabaseHelper db, OnCloudSyncListener listener) {
         this(context, deviceId, "Android Peer", hlcClock, db, listener);
@@ -582,22 +589,29 @@ public class SupabaseSyncService {
                 JSONArray remoteGroups = new JSONArray(gResp);
                 for (int i = 0; i < remoteGroups.length(); i++) {
                     JSONObject rg = remoteGroups.getJSONObject(i);
-                    String gid = rg.optString("id", "");
-                    String gName = rg.optString("name", "");
+                    String gid = optNonNullString(rg, "id", "");
+                    String gName = optNonNullString(rg, "name", "");
+                    String remoteUpdatedHlc = optNonNullString(rg, "updated_hlc", "");
+                    String localUpdatedHlc = db.getGroupUpdatedHlc(gid);
+                    if (!remoteUpdatedHlc.isEmpty()) hlcClock.update(remoteUpdatedHlc);
                     String oldName = db.getGroupName(gid);
-                    db.upsertGroupInfo(gid, gName, rg.optString("created_by", ""), rg.optString("created_at", ""), rg.optString("updated_hlc", ""));
+                    db.upsertGroupInfo(gid, gName, optNonNullString(rg, "created_by", ""), optNonNullString(rg, "created_at", ""), remoteUpdatedHlc);
                     if (rg.has("group_type") || rg.has("icon") || rg.has("trip_start") || rg.has("trip_end")) {
                         if (db.upsertGroupMetaFromRemote(
                                 gid,
-                                rg.optString("group_type", "other"),
-                                rg.optString("icon", ""),
-                                rg.optString("trip_start", ""),
-                                rg.optString("trip_end", "")
+                                optNonNullString(rg, "group_type", "other"),
+                                optNonNullString(rg, "icon", ""),
+                                optNonNullString(rg, "trip_start", ""),
+                                optNonNullString(rg, "trip_end", ""),
+                                remoteUpdatedHlc,
+                                localUpdatedHlc
                         )) {
                             totalMerged++;
                         }
                     }
-                    if (!gName.isEmpty() && !gName.equals(oldName)) totalMerged++;
+                    if (!gName.isEmpty() && !gName.equals(oldName) && !remoteUpdatedHlc.isEmpty() && HlcClock.compare(remoteUpdatedHlc, localUpdatedHlc) > 0) {
+                        totalMerged++;
+                    }
                 }
 
                 // 1b. Pull members
@@ -753,7 +767,8 @@ public class SupabaseSyncService {
                         gRow.put("created_by", gInfo.optString("created_by", deviceId));
                         gRow.put("created_at", gInfo.optString("created_at", nowIso()));
                         gRow.put("updated_hlc", gUpdatedHlc);
-                        if (cloudSupportsGroupMeta) {
+                        boolean tryGroupMeta = cloudSupportsGroupMeta || System.currentTimeMillis() >= cloudGroupMetaRetryAfterMs;
+                        if (tryGroupMeta) {
                             gRow.put("group_type", gInfo.optString("group_type", "other"));
                             gRow.put("icon", gInfo.optString("icon", ""));
                             gRow.put("trip_start", gInfo.optString("trip_start", ""));
@@ -766,11 +781,16 @@ public class SupabaseSyncService {
                             JSONArray gBatch = new JSONArray();
                             gBatch.put(gRow);
                             httpRequest("POST", supabaseUrl + "/rest/v1/groups?on_conflict=id", gBatch.toString(), h);
+                            if (tryGroupMeta) {
+                                cloudSupportsGroupMeta = true;
+                                cloudGroupMetaRetryAfterMs = 0L;
+                            }
                         } catch (Exception metaErr) {
                             String errMsg = String.valueOf(metaErr.getMessage());
-                            if (cloudSupportsGroupMeta && (errMsg.contains("PGRST204") || errMsg.contains("column") || errMsg.contains("HTTP 400"))) {
+                            if (tryGroupMeta && (errMsg.contains("PGRST204") || errMsg.contains("column") || errMsg.contains("HTTP 400"))) {
                                 // Fallback gracefully until user runs the ALTER TABLE migration in supabase_schema.sql
                                 cloudSupportsGroupMeta = false;
+                                cloudGroupMetaRetryAfterMs = System.currentTimeMillis() + 60_000L;
                                 gRow.remove("group_type");
                                 gRow.remove("icon");
                                 gRow.remove("trip_start");
@@ -994,13 +1014,28 @@ public class SupabaseSyncService {
                 if (preview.optBoolean("found", false)) {
                     JSONObject g = preview.optJSONObject("group");
                     if (g != null) {
+                        String gId = optNonNullString(g, "id", groupId);
+                        String remoteUpdatedHlc = optNonNullString(g, "updated_hlc", "");
+                        String localUpdatedHlc = db.getGroupUpdatedHlc(gId);
+                        if (!remoteUpdatedHlc.isEmpty()) hlcClock.update(remoteUpdatedHlc);
                         db.upsertGroupInfo(
-                                g.optString("id", groupId),
-                                g.optString("name", fallbackName),
-                                g.optString("created_by", ""),
-                                g.optString("created_at", nowIso()),
-                                g.optString("updated_hlc", "")
+                                gId,
+                                optNonNullString(g, "name", fallbackName),
+                                optNonNullString(g, "created_by", ""),
+                                optNonNullString(g, "created_at", nowIso()),
+                                remoteUpdatedHlc
                         );
+                        if (g.has("group_type") || g.has("icon") || g.has("trip_start") || g.has("trip_end")) {
+                            db.upsertGroupMetaFromRemote(
+                                    gId,
+                                    optNonNullString(g, "group_type", "other"),
+                                    optNonNullString(g, "icon", ""),
+                                    optNonNullString(g, "trip_start", ""),
+                                    optNonNullString(g, "trip_end", ""),
+                                    remoteUpdatedHlc,
+                                    localUpdatedHlc
+                            );
+                        }
                     }
                     JSONArray mArr = preview.optJSONArray("members");
                     if (mArr != null) {

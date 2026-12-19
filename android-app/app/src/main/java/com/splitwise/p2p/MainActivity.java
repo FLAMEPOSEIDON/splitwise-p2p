@@ -1476,7 +1476,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
 
         @JavascriptInterface
         public String setGroupMeta(String groupId, String groupType, String icon, String tripStart, String tripEnd) {
-            dbHelper.setGroupMeta(groupId, groupType, icon, tripStart, tripEnd);
+            dbHelper.setGroupMeta(hlcClock, groupId, groupType, icon, tripStart, tripEnd);
             broadcastAllSyncs();
             try {
                 JSONObject res = dbHelper.getGroupMeta(groupId);

@@ -156,21 +156,33 @@ function updateGroupInfo(groupId, name, createdBy, createdAt, updatedHlc = '') {
   const curValid = cur && cur.name && cur.name.trim() && cur.name.trim().toLowerCase() !== '(syncing...)';
 
   let finalName = '(syncing...)';
-  let finalHlc = updatedHlc || (cur && cur.updated_hlc) || '';
+  const safeIncomingHlc = updatedHlc ? String(updatedHlc).trim() : '';
+  const safeCurrentHlc = (cur && cur.updated_hlc) ? String(cur.updated_hlc).trim() : '';
+  let finalHlc = '';
+  if (safeIncomingHlc && safeCurrentHlc) {
+    finalHlc = compareHLC(safeIncomingHlc, safeCurrentHlc) > 0 ? safeIncomingHlc : safeCurrentHlc;
+  } else {
+    finalHlc = safeIncomingHlc || safeCurrentHlc;
+  }
   if (incomingValid && !curValid) {
     finalName = name.trim();
   } else if (!incomingValid && curValid) {
     finalName = cur.name.trim();
   } else if (incomingValid && curValid) {
-    if (updatedHlc && cur.updated_hlc) {
-      finalName = compareHLC(updatedHlc, cur.updated_hlc) > 0 ? name.trim() : cur.name.trim();
+    if (safeIncomingHlc && safeCurrentHlc) {
+      finalName = compareHLC(safeIncomingHlc, safeCurrentHlc) > 0 ? name.trim() : cur.name.trim();
     } else {
       finalName = name.trim();
     }
   }
 
   db.prepare(
-    `INSERT OR REPLACE INTO groups (id, name, created_by, created_at, updated_hlc) VALUES (?, ?, ?, ?, ?)`
+    `INSERT INTO groups (id, name, created_by, created_at, updated_hlc) VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       name = excluded.name,
+       created_by = excluded.created_by,
+       created_at = excluded.created_at,
+       updated_hlc = excluded.updated_hlc`
   ).run(
     groupId,
     finalName,
@@ -203,21 +215,81 @@ function sanitizeGroupType(raw) {
   return (t === 'trip' || t === 'home' || t === 'couple' || t === 'other') ? t : 'other';
 }
 
-function setGroupMeta(groupId, groupType, icon = '', tripStart = '', tripEnd = '') {
+function hasGroupMetaRow(groupId) {
+  if (!groupId) return false;
+  try {
+    return Boolean(db.prepare(`SELECT 1 FROM group_meta WHERE group_id = ? LIMIT 1`).get(String(groupId).trim()));
+  } catch (_) {
+    return false;
+  }
+}
+
+function setGroupMeta(groupId, groupType, icon = '', tripStart = '', tripEnd = '', hlcClock = null) {
   if (!groupId || !String(groupId).trim()) return { group_type: 'other', icon: '', trip_start: '', trip_end: '' };
+  const gid = String(groupId).trim();
   const cleanType = sanitizeGroupType(groupType);
-  const cleanIcon = icon ? String(icon).trim().slice(0, 16) : '';
-  const cleanStart = (cleanType === 'trip' && tripStart) ? String(tripStart).trim() : '';
-  const cleanEnd = (cleanType === 'trip' && tripEnd) ? String(tripEnd).trim() : '';
+  const cleanIcon = (icon && String(icon).trim().toLowerCase() !== 'null') ? String(icon).trim().slice(0, 16) : '';
+  const cleanStart = (cleanType === 'trip' && tripStart && String(tripStart).trim().toLowerCase() !== 'null') ? String(tripStart).trim() : '';
+  const cleanEnd = (cleanType === 'trip' && tripEnd && String(tripEnd).trim().toLowerCase() !== 'null') ? String(tripEnd).trim() : '';
   db.prepare(
     `INSERT OR REPLACE INTO group_meta (group_id, group_type, icon, trip_start, trip_end, updated_at)
      VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(String(groupId).trim(), cleanType, cleanIcon, cleanStart, cleanEnd, new Date().toISOString());
+  ).run(gid, cleanType, cleanIcon, cleanStart, cleanEnd, new Date().toISOString());
   try {
-    const nextHlc = `${String(Date.now()).padStart(15, '0')}-0000-meta`;
-    db.prepare(`UPDATE groups SET updated_hlc = ? WHERE id = ?`).run(nextHlc, String(groupId).trim());
+    let nextHlc = hlcClock ? hlcClock.tick() : `${String(Date.now()).padStart(15, '0')}-0000-meta`;
+    if (!hlcClock) {
+      const curRow = db.prepare(`SELECT updated_hlc FROM groups WHERE id = ?`).get(gid);
+      const curHlc = curRow && curRow.updated_hlc ? String(curRow.updated_hlc).trim() : '';
+      if (curHlc && compareHLC(nextHlc, curHlc) <= 0) {
+        const dash = curHlc.indexOf('-');
+        const curMs = dash > 0 ? (parseInt(curHlc.slice(0, dash), 10) || 0) : 0;
+        nextHlc = `${String(Math.max(Date.now(), curMs + 1)).padStart(15, '0')}-0001-meta`;
+      }
+    }
+    db.prepare(`UPDATE groups SET updated_hlc = ? WHERE id = ?`).run(nextHlc, gid);
   } catch (_) {}
   return { group_type: cleanType, icon: cleanIcon, trip_start: cleanStart, trip_end: cleanEnd };
+}
+
+function upsertGroupMetaFromRemote(groupId, groupType, icon = '', tripStart = '', tripEnd = '', remoteUpdatedHlc = '', localUpdatedHlcBeforeUpdate = null) {
+  if (!groupId || !String(groupId).trim()) return false;
+  const gid = String(groupId).trim();
+  const cleanType = sanitizeGroupType(groupType);
+  const cleanIcon = (icon && String(icon).trim().toLowerCase() !== 'null') ? String(icon).trim().slice(0, 16) : '';
+  const cleanStart = (cleanType === 'trip' && tripStart && String(tripStart).trim().toLowerCase() !== 'null') ? String(tripStart).trim() : '';
+  const cleanEnd = (cleanType === 'trip' && tripEnd && String(tripEnd).trim().toLowerCase() !== 'null') ? String(tripEnd).trim() : '';
+
+  const safeRemoteHlc = remoteUpdatedHlc ? String(remoteUpdatedHlc).trim() : '';
+  let safeLocalHlc = '';
+  if (localUpdatedHlcBeforeUpdate !== null && localUpdatedHlcBeforeUpdate !== undefined) {
+    safeLocalHlc = String(localUpdatedHlcBeforeUpdate).trim();
+  } else {
+    const row = db.prepare(`SELECT updated_hlc FROM groups WHERE id = ?`).get(gid);
+    safeLocalHlc = row && row.updated_hlc ? String(row.updated_hlc).trim() : '';
+  }
+
+  const remoteIsNewer = Boolean(safeRemoteHlc && (!safeLocalHlc || compareHLC(safeRemoteHlc, safeLocalHlc) > 0));
+  const remoteHasCustomMeta = cleanType !== 'other' || Boolean(cleanIcon) || Boolean(cleanStart) || Boolean(cleanEnd);
+  const hasLocal = hasGroupMetaRow(gid);
+
+  if (!remoteIsNewer && (hasLocal || !remoteHasCustomMeta)) {
+    return false;
+  }
+
+  const cur = getGroupMeta(gid);
+  const changed = !hasLocal
+    || cur.group_type !== cleanType
+    || cur.icon !== cleanIcon
+    || cur.trip_start !== cleanStart
+    || cur.trip_end !== cleanEnd;
+
+  if (changed) {
+    db.prepare(
+      `INSERT OR REPLACE INTO group_meta (group_id, group_type, icon, trip_start, trip_end, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(gid, cleanType, cleanIcon, cleanStart, cleanEnd, new Date().toISOString());
+  }
+  return changed;
 }
 
 function getGroupMeta(groupId) {
@@ -1556,6 +1628,7 @@ module.exports = {
   deleteGroup,
   setGroupArchived,
   setGroupMeta,
+  upsertGroupMetaFromRemote,
   getGroupMeta,
   joinGroupStub,
   updateGroupInfo,
