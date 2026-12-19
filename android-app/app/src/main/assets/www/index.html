@@ -742,39 +742,14 @@
 
         <div class="form-group">
           <label class="form-label">Category</label>
-          <select class="form-select" id="exp-category">
-            <option value="General">🧾 General</option>
-            <option value="Payment">🤝 Payment / Settlement</option>
-            <optgroup label="Food &amp; Everyday">
-              <option value="Groceries">🥦 Groceries</option>
-              <option value="Dining out">🍔 Dining out</option>
-              <option value="Drinks / Coffee">☕ Drinks / Coffee</option>
-              <option value="Shopping">🛍️ Shopping</option>
-              <option value="Entertainment">🎬 Entertainment</option>
-              <option value="Medical">🏥 Medical</option>
-              <option value="Gifts">🎁 Gifts</option>
-            </optgroup>
-            <optgroup label="Home &amp; Bills">
-              <option value="Rent">🏠 Rent</option>
-              <option value="Electricity">⚡ Electricity</option>
-              <option value="Water">💧 Water</option>
-              <option value="Gas">🔥 Gas</option>
-              <option value="Internet / Wi-Fi">📶 Internet / Wi-Fi</option>
-              <option value="Utilities">💡 Utilities</option>
-              <option value="Maid / Cook">👩‍🍳 Maid / Cook</option>
-              <option value="Household supplies">🧻 Household supplies</option>
-              <option value="Cleaning">🧹 Cleaning</option>
-              <option value="Laundry">🧺 Laundry</option>
-              <option value="Maintenance / Repair">🔧 Maintenance / Repair</option>
-              <option value="Subscriptions">📱 Subscriptions</option>
-            </optgroup>
-            <optgroup label="Travel &amp; Trip">
-              <option value="Transportation">🚗 Transportation</option>
-              <option value="Fuel">⛽ Fuel</option>
-              <option value="Hotel / Stay">🏨 Hotel / Stay</option>
-              <option value="Flights / Train">✈️ Flights / Train</option>
-            </optgroup>
-          </select>
+          <input type="hidden" id="exp-category" value="General">
+          <button type="button" class="category-picker-trigger" id="btn-exp-category-picker" aria-haspopup="dialog">
+            <span class="category-trigger-left">
+              <span class="category-trigger-icon" id="exp-category-icon">🧾</span>
+              <span class="category-trigger-label" id="exp-category-label">General</span>
+            </span>
+            <span class="category-trigger-chevron">▾</span>
+          </button>
         </div>
 
         <div class="form-group" id="group-paid-by-section">
@@ -1450,6 +1425,21 @@
       </div>
       <div class="month-bills-summary-row" id="month-bills-summary-row"></div>
       <div class="month-bills-list" id="month-bills-list"></div>
+    </div>
+  </div>
+
+  <!-- MODAL: Expense Category Picker (Visual Grid + Search) -->
+  <div class="modal-overlay category-picker-overlay" id="modal-category-picker">
+    <div class="modal-content category-picker-modal">
+      <div class="modal-header">
+        <h3 class="modal-title">Choose Category</h3>
+        <button class="btn-close" data-close="modal-category-picker">&times;</button>
+      </div>
+      <div class="search-box" style="margin-bottom: 12px;">
+        <span class="search-icon">🔍</span>
+        <input type="text" id="category-picker-search" placeholder="Search categories (e.g. wifi, fuel, rent)..." autocomplete="off">
+      </div>
+      <div class="category-picker-scroll" id="category-picker-body"></div>
     </div>
   </div>
 

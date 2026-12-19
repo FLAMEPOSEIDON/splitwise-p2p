@@ -495,6 +495,13 @@ function closeModal(modalId) {
 }
 
 function handleAndroidBack() {
+  // 0. If the nested category picker is open above Add Expense, close only the picker
+  const catPicker = document.getElementById('modal-category-picker');
+  if (catPicker && catPicker.classList.contains('open')) {
+    closeModal('modal-category-picker');
+    return 'handled';
+  }
+
   // 1. If any modal is currently open, close it!
   const openModals = document.querySelectorAll('.modal-overlay.open');
   if (openModals && openModals.length > 0) {
@@ -3634,6 +3641,129 @@ function renderExpenseSplitCheckboxes(members, selectedSet = null) {
   });
 }
 
+const EXPENSE_CATEGORY_GROUPS = [
+  {
+    label: 'Quick',
+    items: [
+      { value: 'General', short: 'General' },
+      { value: 'Payment', short: 'Payment' },
+    ],
+  },
+  {
+    label: 'Food & Everyday',
+    items: [
+      { value: 'Groceries', short: 'Groceries' },
+      { value: 'Dining out', short: 'Dining out' },
+      { value: 'Drinks / Coffee', short: 'Drinks / Coffee' },
+      { value: 'Shopping', short: 'Shopping' },
+      { value: 'Entertainment', short: 'Entertainment' },
+      { value: 'Medical', short: 'Medical' },
+      { value: 'Gifts', short: 'Gifts' },
+    ],
+  },
+  {
+    label: 'Home & Bills',
+    items: [
+      { value: 'Rent', short: 'Rent' },
+      { value: 'Electricity', short: 'Electricity' },
+      { value: 'Water', short: 'Water' },
+      { value: 'Gas', short: 'Gas' },
+      { value: 'Internet / Wi-Fi', short: 'Internet / Wi-Fi' },
+      { value: 'Utilities', short: 'Utilities' },
+      { value: 'Maid / Cook', short: 'Maid / Cook' },
+      { value: 'Household supplies', short: 'Household' },
+      { value: 'Cleaning', short: 'Cleaning' },
+      { value: 'Laundry', short: 'Laundry' },
+      { value: 'Maintenance / Repair', short: 'Repair' },
+      { value: 'Subscriptions', short: 'Subscriptions' },
+    ],
+  },
+  {
+    label: 'Travel & Trip',
+    items: [
+      { value: 'Transportation', short: 'Transport' },
+      { value: 'Fuel', short: 'Fuel' },
+      { value: 'Hotel / Stay', short: 'Hotel / Stay' },
+      { value: 'Flights / Train', short: 'Flights / Train' },
+    ],
+  },
+];
+
+function setExpenseCategory(value) {
+  const cleanVal = (value && String(value).trim()) ? String(value).trim() : 'General';
+  if (el.expCategory) el.expCategory.value = cleanVal;
+  const iconEl = document.getElementById('exp-category-icon');
+  const labelEl = document.getElementById('exp-category-label');
+  if (iconEl) iconEl.textContent = CATEGORY_ICONS[cleanVal] || '🧾';
+  if (labelEl) labelEl.textContent = cleanVal === 'Payment' ? 'Payment / Settlement' : cleanVal;
+}
+
+function renderCategoryPickerGrid(query = '') {
+  const body = document.getElementById('category-picker-body');
+  if (!body) return;
+  const q = (query || '').trim().toLowerCase();
+  const current = (el.expCategory && el.expCategory.value) || 'General';
+  let html = '';
+
+  for (const grp of EXPENSE_CATEGORY_GROUPS) {
+    const matches = q
+      ? grp.items.filter((it) => it.value.toLowerCase().includes(q) || it.short.toLowerCase().includes(q))
+      : grp.items;
+    if (matches.length === 0) continue;
+    html += `
+      <div class="cat-group-block">
+        <div class="cat-group-heading">${escapeHtml(grp.label)}</div>
+        <div class="cat-picker-grid">
+          ${matches.map((it) => {
+            const isSel = it.value.toLowerCase() === current.toLowerCase();
+            const icon = CATEGORY_ICONS[it.value] || '🧾';
+            return `
+              <button type="button" class="cat-picker-tile${isSel ? ' selected' : ''}" data-pick-cat="${escapeHtml(it.value)}">
+                <span class="cat-picker-emoji">${icon}</span>
+                <span class="cat-picker-name">${escapeHtml(it.short)}</span>
+              </button>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  body.innerHTML = html || `
+    <div style="text-align: center; padding: 24px 12px; color: var(--text-muted); font-size: 0.88rem;">
+      No matching category found.
+    </div>
+  `;
+}
+
+(function bindExpenseCategoryPicker() {
+  const trigger = document.getElementById('btn-exp-category-picker');
+  const searchInp = document.getElementById('category-picker-search');
+  const body = document.getElementById('category-picker-body');
+  if (trigger) {
+    trigger.addEventListener('click', () => {
+      if (searchInp) searchInp.value = '';
+      renderCategoryPickerGrid('');
+      openModal('modal-category-picker');
+      triggerHaptic();
+    });
+  }
+  if (searchInp) {
+    searchInp.addEventListener('input', () => {
+      renderCategoryPickerGrid(searchInp.value);
+    });
+  }
+  if (body) {
+    body.addEventListener('click', (e) => {
+      const tile = e.target.closest('.cat-picker-tile[data-pick-cat]');
+      if (!tile) return;
+      setExpenseCategory(tile.getAttribute('data-pick-cat'));
+      closeModal('modal-category-picker');
+      triggerHaptic();
+    });
+  }
+})();
+
 function setupAddExpenseModal() {
   state.editingExpenseId = null;
   state.payerMode = 'SINGLE';
@@ -3649,7 +3779,7 @@ function setupAddExpenseModal() {
   el.expDesc.value = '';
   el.expAmount.value = '';
   el.expDate.value = new Date().toISOString().split('T')[0];
-  el.expCategory.value = 'General';
+  setExpenseCategory('General');
   if (el.expRecurringFrequency) el.expRecurringFrequency.value = '';
   const recWrap = document.getElementById('exp-recurring-wrap');
   if (recWrap) recWrap.style.display = 'block';
@@ -3693,7 +3823,7 @@ function openEditExpenseModal(expenseId) {
   el.expDesc.value = expense.description || '';
   el.expAmount.value = expense.amount || '';
   el.expDate.value = expense.date || new Date().toISOString().split('T')[0];
-  el.expCategory.value = expense.category || (isPayment ? 'Payment' : 'General');
+  setExpenseCategory(expense.category || (isPayment ? 'Payment' : 'General'));
   if (el.expRecurringFrequency) el.expRecurringFrequency.value = '';
   const recWrap = document.getElementById('exp-recurring-wrap');
   if (recWrap) recWrap.style.display = 'none';
