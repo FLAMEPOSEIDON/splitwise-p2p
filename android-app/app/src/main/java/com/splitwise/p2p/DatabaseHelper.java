@@ -18,6 +18,10 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     private static volatile DatabaseHelper sInstance;
     private static volatile boolean sActivityBackfilled = false;
     private static volatile Boolean sHasActiveRetentions = null;
+    private static volatile boolean sTablesEnsured = false;
+    private static volatile boolean sGroupColsEnsured = false;
+    private static volatile boolean sActivityTableEnsured = false;
+    private static volatile boolean sActivityE2eeCleaned = false;
     private final java.util.concurrent.atomic.AtomicLong localMutationSeq = new java.util.concurrent.atomic.AtomicLong(1L);
     private static final ThreadLocal<SimpleDateFormat> TL_ISO_SDF = new ThreadLocal<SimpleDateFormat>() {
         @Override
@@ -127,43 +131,66 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     public int healEncryptedRecords() {
         String key = this.cloudAnonKey;
         if (key == null || key.isEmpty()) return 0;
+        SQLiteDatabase readDb = getReadableDatabase();
+        ensureChatAndInviteTables(readDb);
+        ensureActivityTable(readDb);
+
+        boolean hasEncExp = false;
+        boolean hasEncMsg = false;
+        try (Cursor c = readDb.rawQuery("SELECT 1 FROM expenses WHERE description LIKE 'e2ee:%' LIMIT 1", null)) {
+            hasEncExp = c.moveToFirst();
+        } catch (Exception ignored) {}
+        try (Cursor c = readDb.rawQuery("SELECT 1 FROM messages WHERE text LIKE 'e2ee:%' LIMIT 1", null)) {
+            hasEncMsg = c.moveToFirst();
+        } catch (Exception ignored) {}
+
+        if (!hasEncExp && !hasEncMsg && sActivityE2eeCleaned) {
+            return 0;
+        }
+
         SQLiteDatabase db = getWritableDatabase();
-        ensureChatAndInviteTables(db);
-        ensureActivityTable(db);
         int healed = 0;
         db.beginTransaction();
         try {
-            try (Cursor c = db.rawQuery("SELECT id, group_id, description, created_by_device FROM expenses WHERE description LIKE 'e2ee:%'", null)) {
-                while (c.moveToNext()) {
-                    String id = c.getString(0);
-                    String gid = c.getString(1);
-                    String rawDesc = c.getString(2);
-                    String dev = c.getString(3);
-                    String plain = tryDecryptExpenseText(gid, id, dev, rawDesc);
-                    if (plain != null && !MessageCrypto.isEncrypted(plain) && !"[Encrypted message]".equals(plain)) {
-                        ContentValues cv = new ContentValues();
-                        cv.put("description", plain);
-                        db.update("expenses", cv, "id = ?", new String[]{id});
-                        healed++;
+            if (hasEncExp) {
+                try (Cursor c = db.rawQuery("SELECT id, group_id, description, created_by_device FROM expenses WHERE description LIKE 'e2ee:%'", null)) {
+                    while (c.moveToNext()) {
+                        String id = c.getString(0);
+                        String gid = c.getString(1);
+                        String rawDesc = c.getString(2);
+                        String dev = c.getString(3);
+                        String plain = tryDecryptExpenseText(gid, id, dev, rawDesc);
+                        if (plain != null && !MessageCrypto.isEncrypted(plain) && !"[Encrypted message]".equals(plain)) {
+                            ContentValues cv = new ContentValues();
+                            cv.put("description", plain);
+                            db.update("expenses", cv, "id = ?", new String[]{id});
+                            healed++;
+                        }
                     }
                 }
             }
-            try (Cursor c = db.rawQuery("SELECT id, group_id, text, sender_device_id FROM messages WHERE text LIKE 'e2ee:%'", null)) {
-                while (c.moveToNext()) {
-                    String id = c.getString(0);
-                    String gid = c.getString(1);
-                    String rawText = c.getString(2);
-                    String dev = c.getString(3);
-                    String plain = tryDecryptMessageText(gid, id, dev, rawText);
-                    if (plain != null && !MessageCrypto.isEncrypted(plain) && !"[Encrypted message]".equals(plain)) {
-                        ContentValues cv = new ContentValues();
-                        cv.put("text", plain);
-                        db.update("messages", cv, "id = ?", new String[]{id});
-                        healed++;
+            if (hasEncMsg) {
+                try (Cursor c = db.rawQuery("SELECT id, group_id, text, sender_device_id FROM messages WHERE text LIKE 'e2ee:%'", null)) {
+                    while (c.moveToNext()) {
+                        String id = c.getString(0);
+                        String gid = c.getString(1);
+                        String rawText = c.getString(2);
+                        String dev = c.getString(3);
+                        String plain = tryDecryptMessageText(gid, id, dev, rawText);
+                        if (plain != null && !MessageCrypto.isEncrypted(plain) && !"[Encrypted message]".equals(plain)) {
+                            ContentValues cv = new ContentValues();
+                            cv.put("text", plain);
+                            db.update("messages", cv, "id = ?", new String[]{id});
+                            healed++;
+                        }
                     }
                 }
             }
-            int removedAct = db.delete("activity_log", "title LIKE '%e2ee:%' OR subtitle LIKE '%e2ee:%' OR title LIKE '%[Encrypted message]%' OR subtitle LIKE '%[Encrypted message]%'", null);
+            int removedAct = 0;
+            if (!sActivityE2eeCleaned || healed > 0) {
+                removedAct = db.delete("activity_log", "title LIKE '%e2ee:%' OR subtitle LIKE '%e2ee:%' OR title LIKE '%[Encrypted message]%' OR subtitle LIKE '%[Encrypted message]%'", null);
+                sActivityE2eeCleaned = true;
+            }
             if (healed > 0 || removedAct > 0) {
                 sActivityBackfilled = false;
             }
@@ -336,7 +363,9 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     }
 
     public void ensureChatAndInviteTables(SQLiteDatabase db) {
+        if (sTablesEnsured) return;
         try {
+            if (db.isReadOnly()) return;
             db.execSQL("CREATE TABLE IF NOT EXISTS messages (" +
                     "id TEXT PRIMARY KEY, " +
                     "group_id TEXT NOT NULL, " +
@@ -390,11 +419,15 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                     "public_key TEXT NOT NULL, " +
                     "first_seen_at TEXT NOT NULL, " +
                     "last_seen_at TEXT NOT NULL);");
+            sTablesEnsured = true;
         } catch (Exception ignored) {}
     }
 
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        sTablesEnsured = false;
+        sGroupColsEnsured = false;
+        sActivityTableEnsured = false;
         try {
             db.execSQL("ALTER TABLE expenses ADD COLUMN category TEXT DEFAULT 'General';");
         } catch (Exception ignored) {}
@@ -408,13 +441,20 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     }
 
     public void ensureGroupColumns(SQLiteDatabase db) {
+        if (sGroupColsEnsured) return;
         try {
+            if (db.isReadOnly()) return;
             db.execSQL("ALTER TABLE groups ADD COLUMN updated_hlc TEXT;");
-        } catch (Exception ignored) {}
+            sGroupColsEnsured = true;
+        } catch (Exception ignored) {
+            sGroupColsEnsured = true;
+        }
     }
 
     public void ensureActivityTable(SQLiteDatabase db) {
+        if (sActivityTableEnsured) return;
         try {
+            if (db.isReadOnly()) return;
             db.execSQL("CREATE TABLE IF NOT EXISTS activity_log (" +
                     "id TEXT PRIMARY KEY, " +
                     "group_id TEXT NOT NULL, " +
@@ -426,6 +466,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                     "raw_amount REAL, " +
                     "timestamp TEXT NOT NULL, " +
                     "date TEXT);");
+            sActivityTableEnsured = true;
         } catch (Exception ignored) {}
     }
 
@@ -1511,14 +1552,26 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         String q = includeDeleted
                 ? "SELECT * FROM expenses WHERE group_id = ? ORDER BY date DESC, hlc DESC"
                 : "SELECT * FROM expenses WHERE group_id = ? AND deleted = 0 ORDER BY date DESC, hlc DESC";
-        Cursor c = db.rawQuery(q, new String[]{groupId});
-        try {
+        try (Cursor c = db.rawQuery(q, new String[]{groupId})) {
+            int idxId = c.getColumnIndexOrThrow("id");
+            int idxGid = c.getColumnIndexOrThrow("group_id");
+            int idxDesc = c.getColumnIndexOrThrow("description");
+            int idxAmt = c.getColumnIndexOrThrow("amount");
+            int idxPaid = c.getColumnIndexOrThrow("paid_by");
+            int idxSplit = c.getColumnIndexOrThrow("split_between");
+            int idxCat = c.getColumnIndex("category");
+            int idxDate = c.getColumnIndex("date");
+            int idxDev = c.getColumnIndexOrThrow("created_by_device");
+            int idxHlc = c.getColumnIndexOrThrow("hlc");
+            int idxDel = c.getColumnIndexOrThrow("deleted");
+            int idxUpdHlc = c.getColumnIndexOrThrow("updated_hlc");
+            String fallbackToday = null;
             while (c.moveToNext()) {
                 JSONObject e = new JSONObject();
-                String expId = c.getString(c.getColumnIndexOrThrow("id"));
-                String expGid = c.getString(c.getColumnIndexOrThrow("group_id"));
-                String rawDesc = c.getString(c.getColumnIndexOrThrow("description"));
-                String creatorDev = c.getString(c.getColumnIndexOrThrow("created_by_device"));
+                String expId = c.getString(idxId);
+                String expGid = c.getString(idxGid);
+                String rawDesc = c.getString(idxDesc);
+                String creatorDev = c.getString(idxDev);
                 String resolvedDesc = MessageCrypto.isEncrypted(rawDesc)
                         ? tryDecryptExpenseText(expGid, expId, creatorDev, rawDesc)
                         : rawDesc;
@@ -1532,26 +1585,23 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                 e.put("id", expId);
                 e.put("group_id", expGid);
                 e.put("description", MessageCrypto.isEncrypted(resolvedDesc) ? "[Encrypted message]" : resolvedDesc);
-                e.put("amount", c.getDouble(c.getColumnIndexOrThrow("amount")));
-                e.put("paid_by", c.getString(c.getColumnIndexOrThrow("paid_by")));
-                e.put("split_between", new JSONArray(c.getString(c.getColumnIndexOrThrow("split_between"))));
-
-                int catIdx = c.getColumnIndex("category");
-                e.put("category", catIdx != -1 && !c.isNull(catIdx) ? c.getString(catIdx) : "General");
-
-                int dateIdx = c.getColumnIndex("date");
-                e.put("date", dateIdx != -1 && !c.isNull(dateIdx) ? c.getString(dateIdx) : todayDate());
-
-                e.put("created_by_device", c.getString(c.getColumnIndexOrThrow("created_by_device")));
-                e.put("hlc", c.getString(c.getColumnIndexOrThrow("hlc")));
-                e.put("deleted", c.getInt(c.getColumnIndexOrThrow("deleted")) == 1);
-                e.put("updated_hlc", c.getString(c.getColumnIndexOrThrow("updated_hlc")));
+                e.put("amount", c.getDouble(idxAmt));
+                e.put("paid_by", c.getString(idxPaid));
+                e.put("split_between", new JSONArray(c.getString(idxSplit)));
+                e.put("category", idxCat != -1 && !c.isNull(idxCat) ? c.getString(idxCat) : "General");
+                if (idxDate != -1 && !c.isNull(idxDate)) {
+                    e.put("date", c.getString(idxDate));
+                } else {
+                    if (fallbackToday == null) fallbackToday = todayDate();
+                    e.put("date", fallbackToday);
+                }
+                e.put("created_by_device", creatorDev);
+                e.put("hlc", c.getString(idxHlc));
+                e.put("deleted", c.getInt(idxDel) == 1);
+                e.put("updated_hlc", c.getString(idxUpdHlc));
                 arr.put(e);
             }
-        } catch (Exception ignored) {
-        } finally {
-            c.close();
-        }
+        } catch (Exception ignored) {}
         return arr;
     }
 
@@ -1627,10 +1677,12 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         }
 
         if (expenses != null) {
+            Map<String, Double> paidMap = new HashMap<>();
+            Map<String, Double> shareMap = new HashMap<>();
             for (int i = 0; i < expenses.length(); i++) {
                 try {
-                    Map<String, Double> paidMap = new HashMap<>();
-                    Map<String, Double> shareMap = new HashMap<>();
+                    paidMap.clear();
+                    shareMap.clear();
                     if (!populateExpenseMaps(expenses.getJSONObject(i), paidMap, shareMap)) continue;
                     for (Map.Entry<String, Double> e : paidMap.entrySet()) {
                         balances.put(e.getKey(), balances.getOrDefault(e.getKey(), 0.0) + e.getValue());
@@ -1659,20 +1711,28 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     public JSONArray computePairwiseDebtsFromExpenses(JSONArray expenses) {
         // Key is "idA\0idB" with idA < idB; positive value means idA owes idB.
         Map<String, Double> pairNet = new HashMap<>();
+        Map<String, Double> paidMap = new HashMap<>();
+        Map<String, Double> shareMap = new HashMap<>();
+        java.util.Set<String> involved = new java.util.HashSet<>();
+        List<String> credIds = new ArrayList<>();
+        List<Double> credAmts = new ArrayList<>();
+        List<String> debtIds = new ArrayList<>();
+        List<Double> debtAmts = new ArrayList<>();
 
         for (int i = 0; i < (expenses != null ? expenses.length() : 0); i++) {
             try {
-                Map<String, Double> paidMap = new HashMap<>();
-                Map<String, Double> shareMap = new HashMap<>();
+                paidMap.clear();
+                shareMap.clear();
                 if (!populateExpenseMaps(expenses.getJSONObject(i), paidMap, shareMap)) continue;
 
-                java.util.Set<String> involved = new java.util.HashSet<>(paidMap.keySet());
+                involved.clear();
+                involved.addAll(paidMap.keySet());
                 involved.addAll(shareMap.keySet());
 
-                List<String> credIds = new ArrayList<>();
-                List<Double> credAmts = new ArrayList<>();
-                List<String> debtIds = new ArrayList<>();
-                List<Double> debtAmts = new ArrayList<>();
+                credIds.clear();
+                credAmts.clear();
+                debtIds.clear();
+                debtAmts.clear();
                 double totalCred = 0.0;
 
                 for (String memId : involved) {
@@ -2744,41 +2804,49 @@ public class DatabaseHelper extends SQLiteOpenHelper {
 
         // 2. Bounded recent tail (up to 30 recent items per active conversation) in reverse order
         Map<String, LinkedList<JSONArray>> tails = new HashMap<>();
-        try (Cursor c = db.rawQuery("SELECT group_id, timestamp, sender_device_id FROM messages ORDER BY timestamp DESC", null)) {
-            while (c.moveToNext()) {
-                String gid = c.getString(0);
-                if (gid == null || gid.isEmpty()) continue;
-                JSONObject summary = out.optJSONObject(gid);
-                if (summary == null) continue;
-                LinkedList<JSONArray> tailList = tails.get(gid);
-                if (tailList != null && tailList.size() >= 30) continue;
+        int targetConvCount = out.length();
+        int completedConvCount = 0;
+        if (targetConvCount > 0) {
+            try (Cursor c = db.rawQuery("SELECT group_id, timestamp, sender_device_id FROM messages ORDER BY timestamp DESC", null)) {
+                while (c.moveToNext()) {
+                    String gid = c.getString(0);
+                    if (gid == null || gid.isEmpty()) continue;
+                    JSONObject summary = out.optJSONObject(gid);
+                    if (summary == null) continue;
+                    LinkedList<JSONArray> tailList = tails.get(gid);
+                    if (tailList != null && tailList.size() >= 30) continue;
 
-                String ts = c.getString(1);
-                String clearedAt = clearedMap.get(gid);
-                if (clearedAt != null && ts.compareTo(clearedAt) <= 0) continue;
+                    String ts = c.getString(1);
+                    String clearedAt = clearedMap.get(gid);
+                    if (clearedAt != null && ts.compareTo(clearedAt) <= 0) continue;
 
-                String sender = c.getString(2);
-                if (!summary.has("lastSenderId")) {
-                    summary.put("lastSenderId", sender);
+                    String sender = c.getString(2);
+                    if (!summary.has("lastSenderId")) {
+                        summary.put("lastSenderId", sender);
+                    }
+                    if (tailList == null) {
+                        tailList = new LinkedList<>();
+                        tails.put(gid, tailList);
+                    }
+                    JSONArray item = new JSONArray();
+                    item.put(ts);
+                    item.put(sender != null ? sender : "");
+                    tailList.addFirst(item);
+                    if (tailList.size() >= 30) {
+                        completedConvCount++;
+                        if (completedConvCount >= targetConvCount) break;
+                    }
                 }
-                if (tailList == null) {
-                    tailList = new LinkedList<>();
-                    tails.put(gid, tailList);
+                for (Map.Entry<String, LinkedList<JSONArray>> entry : tails.entrySet()) {
+                    JSONObject summary = out.optJSONObject(entry.getKey());
+                    if (summary != null) {
+                        JSONArray tailArr = new JSONArray();
+                        for (JSONArray pair : entry.getValue()) tailArr.put(pair);
+                        summary.put("tail", tailArr);
+                    }
                 }
-                JSONArray item = new JSONArray();
-                item.put(ts);
-                item.put(sender != null ? sender : "");
-                tailList.addFirst(item);
-            }
-            for (Map.Entry<String, LinkedList<JSONArray>> entry : tails.entrySet()) {
-                JSONObject summary = out.optJSONObject(entry.getKey());
-                if (summary != null) {
-                    JSONArray tailArr = new JSONArray();
-                    for (JSONArray pair : entry.getValue()) tailArr.put(pair);
-                    summary.put("tail", tailArr);
-                }
-            }
-        } catch (Exception ignored) {}
+            } catch (Exception ignored) {}
+        }
         return out;
     }
 
@@ -2798,14 +2866,20 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                 ? "SELECT * FROM messages WHERE group_id = ? AND timestamp > ? ORDER BY timestamp ASC"
                 : "SELECT * FROM messages WHERE group_id = ? ORDER BY timestamp ASC";
         String[] args = (clearedAt != null) ? new String[]{groupId, clearedAt} : new String[]{groupId};
-        Cursor c = db.rawQuery(sql, args);
-        try {
+        try (Cursor c = db.rawQuery(sql, args)) {
+            int idxId = c.getColumnIndexOrThrow("id");
+            int idxGid = c.getColumnIndexOrThrow("group_id");
+            int idxSenderDev = c.getColumnIndexOrThrow("sender_device_id");
+            int idxSenderName = c.getColumnIndexOrThrow("sender_name");
+            int idxText = c.getColumnIndexOrThrow("text");
+            int idxTs = c.getColumnIndexOrThrow("timestamp");
+            int idxHlc = c.getColumnIndexOrThrow("hlc");
             while (c.moveToNext()) {
                 JSONObject m = new JSONObject();
-                String msgId = c.getString(c.getColumnIndexOrThrow("id"));
-                String msgGid = c.getString(c.getColumnIndexOrThrow("group_id"));
-                String senderDev = c.getString(c.getColumnIndexOrThrow("sender_device_id"));
-                String rawText = c.getString(c.getColumnIndexOrThrow("text"));
+                String msgId = c.getString(idxId);
+                String msgGid = c.getString(idxGid);
+                String senderDev = c.getString(idxSenderDev);
+                String rawText = c.getString(idxText);
                 String resolvedText = MessageCrypto.isEncrypted(rawText)
                         ? tryDecryptMessageText(msgGid, msgId, senderDev, rawText)
                         : rawText;
@@ -2819,16 +2893,13 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                 m.put("id", msgId);
                 m.put("group_id", msgGid);
                 m.put("sender_device_id", senderDev);
-                m.put("sender_name", c.getString(c.getColumnIndexOrThrow("sender_name")));
+                m.put("sender_name", c.getString(idxSenderName));
                 m.put("text", MessageCrypto.isEncrypted(resolvedText) ? "[Encrypted message]" : resolvedText);
-                m.put("timestamp", c.getString(c.getColumnIndexOrThrow("timestamp")));
-                m.put("hlc", c.getString(c.getColumnIndexOrThrow("hlc")));
+                m.put("timestamp", c.getString(idxTs));
+                m.put("hlc", c.getString(idxHlc));
                 arr.put(m);
             }
-        } catch (Exception ignored) {
-        } finally {
-            c.close();
-        }
+        } catch (Exception ignored) {}
         return arr;
     }
 

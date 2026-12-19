@@ -104,6 +104,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     private GmsBarcodeScanner barcodeScanner;
     private ValueCallback<Uri[]> uploadMessage;
     private volatile boolean webViewReady = false;
+    private volatile boolean hasOtaFiles = false;
     private String pendingNotifConvId = null;
     private String pendingNotifConvType = null;
 
@@ -142,6 +143,9 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         nearbySyncService = new NearbySyncService(this, deviceId, deviceName, hlcClock, dbHelper, this);
         supabaseSyncService = new SupabaseSyncService(this, deviceId, deviceName, hlcClock, dbHelper, this);
 
+        File otaDirCheck = new File(getFilesDir(), "ota_www");
+        hasOtaFiles = otaDirCheck.exists() && otaDirCheck.isDirectory();
+
         // 4. Configure Fullscreen WebView immediately so UI paints without blocking
         initWebView();
 
@@ -168,6 +172,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                     }
                     otaDir.delete();
                 }
+                hasOtaFiles = false;
             } catch (Exception ignored) {}
         }, "startup-warmup").start();
     }
@@ -176,7 +181,6 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         webViewReady = false;
         webView = new WebView(this);
         webView.setBackgroundColor(0xFF0F172A);
-        webView.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null);
         webView.setOverScrollMode(android.view.View.OVER_SCROLL_NEVER);
         webView.setVerticalScrollBarEnabled(false);
         webView.setHorizontalScrollBarEnabled(false);
@@ -333,6 +337,9 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
 
     private WebResourceResponse getOtaResource(String url) {
         if (url == null) return null;
+        if (!hasOtaFiles && url.startsWith("file:///android_asset/")) {
+            return null;
+        }
         String filename = null;
         if (url.startsWith("file:///android_asset/www/")) {
             filename = url.substring("file:///android_asset/www/".length());

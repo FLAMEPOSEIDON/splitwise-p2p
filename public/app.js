@@ -377,11 +377,16 @@ function escapeHtml(text) {
     .replace(/'/g, '&#039;');
 }
 
+let _toastHideTimer = null;
 function showToast(msg) {
   if (!el.toast) return;
   el.toast.textContent = msg;
   el.toast.classList.add('show');
-  setTimeout(() => el.toast.classList.remove('show'), 3200);
+  if (_toastHideTimer) clearTimeout(_toastHideTimer);
+  _toastHideTimer = setTimeout(() => {
+    _toastHideTimer = null;
+    if (el.toast) el.toast.classList.remove('show');
+  }, 3000);
 }
 
 // -------------------------------------------------------------
@@ -676,7 +681,9 @@ function switchView(viewId, isBack = false) {
   }
 
   state.activeView = viewId;
-  document.body.classList.toggle('view-chat-active', viewId === 'view-chat');
+  const isChat = viewId === 'view-chat';
+  document.body.classList.toggle('view-chat-active', isChat);
+  document.documentElement.classList.toggle('view-chat-active', isChat);
 
   const rootViews = ['view-groups', 'view-chat', 'view-activity', 'view-group-detail', 'view-menu'];
   for (let i = 0; i < rootViews.length; i++) {
@@ -687,8 +694,9 @@ function switchView(viewId, isBack = false) {
       elem.style.display = v === 'view-chat' ? 'flex' : 'block';
       if (v !== 'view-chat') {
         elem.classList.remove('view-enter');
-        void elem.offsetWidth;
-        elem.classList.add('view-enter');
+        requestAnimationFrame(() => {
+          if (state.activeView === v) elem.classList.add('view-enter');
+        });
       }
     } else {
       elem.style.display = 'none';
@@ -2172,16 +2180,10 @@ function renderExpensesList(expenses, members) {
 
   el.expensesListContainer.innerHTML = activeExpenses
     .map((e) => {
-      const { paidMap, shareMap, splitCount } = parseExpenseFlowsJS(e);
+      const { paidMap, shareMap, splitCount, payerList } = parseExpenseFlowsJS(e);
       let payerText = '';
-      if (typeof e.paid_by === 'string' && e.paid_by.startsWith('[')) {
-        try {
-          const payers = JSON.parse(e.paid_by);
-          const parts = payers.map((p) => `${memberMap[p.memberId] || 'Someone'} (${formatMoney(p.amount)})`);
-          payerText = parts.join(', ');
-        } catch (_) {
-          payerText = memberMap[e.paid_by] || 'Someone';
-        }
+      if (payerList && payerList.length > 0) {
+        payerText = payerList.map((p) => `${memberMap[p.memberId] || 'Someone'} (${formatMoney(p.amount)})`).join(', ');
       } else {
         payerText = memberMap[e.paid_by] || 'Someone';
       }
@@ -2277,23 +2279,31 @@ function renderExpensesList(expenses, members) {
 
 function parseExpenseFlowsJS(exp) {
   const paidMap = {};
+  let payerList = null;
   const amount = Number(exp.amount) || 0;
   if (typeof exp.paid_by === 'string' && exp.paid_by.startsWith('[')) {
     try {
-      JSON.parse(exp.paid_by).forEach((p) => {
-        if (p && p.memberId) {
-          paidMap[p.memberId] = (paidMap[p.memberId] || 0) + (Number(p.amount) || 0);
+      const arr = JSON.parse(exp.paid_by);
+      if (Array.isArray(arr)) {
+        payerList = arr;
+        for (let i = 0; i < arr.length; i++) {
+          const p = arr[i];
+          if (p && p.memberId) {
+            paidMap[p.memberId] = (paidMap[p.memberId] || 0) + (Number(p.amount) || 0);
+          }
         }
-      });
+      }
     } catch (_) {
       if (exp.paid_by) paidMap[exp.paid_by] = (paidMap[exp.paid_by] || 0) + amount;
     }
   } else if (Array.isArray(exp.paid_by)) {
-    exp.paid_by.forEach((p) => {
+    payerList = exp.paid_by;
+    for (let i = 0; i < exp.paid_by.length; i++) {
+      const p = exp.paid_by[i];
       if (p && p.memberId) {
         paidMap[p.memberId] = (paidMap[p.memberId] || 0) + (Number(p.amount) || 0);
       }
-    });
+    }
   } else if (exp.paid_by) {
     paidMap[exp.paid_by] = (paidMap[exp.paid_by] || 0) + amount;
   }
@@ -2320,7 +2330,7 @@ function parseExpenseFlowsJS(exp) {
       }
     });
   }
-  return { paidMap, shareMap, splitCount };
+  return { paidMap, shareMap, splitCount, payerList };
 }
 
 function buildPairwiseBreakdown(fromId, toId, expenses) {
@@ -7249,12 +7259,20 @@ function setupViewportLock() {
     }
   };
 
+  let _vpFocusTimer = null;
+  const scheduleViewportUpdate = (delay) => {
+    if (_vpFocusTimer) clearTimeout(_vpFocusTimer);
+    _vpFocusTimer = setTimeout(() => {
+      _vpFocusTimer = null;
+      updateViewportMetrics();
+    }, delay);
+  };
   if (vv) {
     vv.addEventListener('resize', updateViewportMetrics);
   }
   window.addEventListener('resize', updateViewportMetrics);
-  document.addEventListener('focusin', () => setTimeout(updateViewportMetrics, 60));
-  document.addEventListener('focusout', () => setTimeout(updateViewportMetrics, 80));
+  document.addEventListener('focusin', () => scheduleViewportUpdate(60));
+  document.addEventListener('focusout', () => scheduleViewportUpdate(80));
   updateViewportMetrics();
 }
 
@@ -7311,10 +7329,14 @@ function setupSwipeTabNavigation() {
     if (animate) {
       elToReset.classList.add('swipe-snap-back');
       elToReset.style.transform = '';
-      setTimeout(() => elToReset.classList.remove('swipe-snap-back'), 240);
+      setTimeout(() => {
+        elToReset.classList.remove('swipe-snap-back');
+        elToReset.style.willChange = '';
+      }, 220);
     } else {
       elToReset.classList.remove('swipe-snap-back');
       elToReset.style.transform = '';
+      elToReset.style.willChange = '';
     }
   };
 
@@ -7359,6 +7381,7 @@ function setupSwipeTabNavigation() {
       }
       if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.25) {
         lockedAxis = 'x';
+        if (swipeCtx && swipeCtx.dragEl) swipeCtx.dragEl.style.willChange = 'transform';
       } else {
         return;
       }
