@@ -319,6 +319,16 @@ public class SupabaseSyncService {
                 return runSyncInternal();
             }
 
+            // 3. Lightweight check for new group invites where my device_id was added on Supabase
+            int newInvites = discoverCloudGroupInvites(new HashSet<>(groupIds));
+            if (newInvites > 0) {
+                if (listener != null) {
+                    final int invCount = newInvites;
+                    mainHandler.post(() -> listener.onCloudDataMerged(invCount));
+                }
+                return newInvites;
+            }
+
             this.connected = true;
             this.lastError = "";
             this.lastSyncTime = nowIso();
@@ -697,6 +707,9 @@ public class SupabaseSyncService {
                 if (dmArr.length() < 500) moreDms = false;
             }
 
+            // 1f. Discover cloud group invites where my device_id was added on Supabase
+            totalMerged += discoverCloudGroupInvites(new HashSet<>(groupIds));
+
             // =========================================================================
             // PHASE 2: PUSH LOCAL DELTAS -> SUPABASE (skipped cleanly when idle)
             // =========================================================================
@@ -745,9 +758,10 @@ public class SupabaseSyncService {
                     }
                 }
                 if (otherMembers.length() > 0) {
+                    // Omit on_conflict so Postgres ON CONFLICT DO NOTHING skips both PK(id) and UNIQUE(group_id, device_id) races
                     Map<String, String> hIgnore = new HashMap<>();
                     hIgnore.put("Prefer", "resolution=ignore-duplicates,return=minimal");
-                    httpRequest("POST", supabaseUrl + "/rest/v1/members?on_conflict=id", otherMembers.toString(), hIgnore);
+                    httpRequest("POST", supabaseUrl + "/rest/v1/members", otherMembers.toString(), hIgnore);
                 }
                 if (selfMembers.length() > 0) {
                     Map<String, String> hMerge = new HashMap<>();
@@ -1198,6 +1212,75 @@ public class SupabaseSyncService {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    /**
+     * Checks Supabase members table for any groups where this device_id was already added
+     * by another peer, turning them into local pending invites (zero schema changes required).
+     */
+    private int discoverCloudGroupInvites(Set<String> localGroupIds) {
+        if (!isEnabled() || deviceId == null || deviceId.trim().isEmpty()) return 0;
+        int added = 0;
+        try {
+            String myMembersUrl = supabaseUrl + "/rest/v1/members?device_id=eq." + urlEnc(deviceId) + "&select=group_id";
+            String resp = httpRequest("GET", myMembersUrl, null, null);
+            JSONArray rows = new JSONArray(resp);
+            List<String> newGroupIds = new ArrayList<>();
+            Set<String> seenNew = new HashSet<>();
+            for (int i = 0; i < rows.length(); i++) {
+                String gid = rows.getJSONObject(i).optString("group_id", "").trim();
+                if (gid.isEmpty() || localGroupIds.contains(gid) || seenNew.contains(gid)) continue;
+                if (db.hasInviteRecord(gid)) continue;
+                seenNew.add(gid);
+                newGroupIds.add(gid);
+            }
+            if (newGroupIds.isEmpty()) return 0;
+
+            String gIn = buildInFilter(newGroupIds);
+            String gResp = httpRequest("GET", supabaseUrl + "/rest/v1/groups?id=in." + urlEnc(gIn) + "&select=id,name,created_by", null, null);
+            JSONArray gRows = new JSONArray(gResp);
+
+            Map<String, String> inviterNames = new HashMap<>();
+            List<String> missingCreatorIds = new ArrayList<>();
+            for (int i = 0; i < gRows.length(); i++) {
+                String creator = gRows.getJSONObject(i).optString("created_by", "").trim();
+                if (creator.isEmpty() || creator.equals(deviceId) || inviterNames.containsKey(creator)) continue;
+                String cachedName = db.getCloudPeerName(creator);
+                if (!cachedName.isEmpty()) {
+                    inviterNames.put(creator, cachedName);
+                } else {
+                    missingCreatorIds.add(creator);
+                }
+            }
+            if (!missingCreatorIds.isEmpty()) {
+                try {
+                    String pIn = buildInFilter(missingCreatorIds);
+                    String pResp = httpRequest("GET", supabaseUrl + "/rest/v1/cloud_presence?device_id=in." + urlEnc(pIn) + "&select=device_id,device_name", null, null);
+                    JSONArray pRows = new JSONArray(pResp);
+                    for (int i = 0; i < pRows.length(); i++) {
+                        JSONObject p = pRows.getJSONObject(i);
+                        String pid = p.optString("device_id", "").trim();
+                        String pname = p.optString("device_name", "").trim();
+                        if (!pid.isEmpty() && !pname.isEmpty()) inviterNames.put(pid, pname);
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            for (int i = 0; i < gRows.length(); i++) {
+                JSONObject g = gRows.getJSONObject(i);
+                String gid = g.optString("id", "").trim();
+                String gName = g.optString("name", "").trim();
+                String creator = g.optString("created_by", "").trim();
+                if (gid.isEmpty() || gName.isEmpty() || gName.equalsIgnoreCase("(syncing...)")) continue;
+                if (localGroupIds.contains(gid) || db.hasInviteRecord(gid)) continue;
+                String invName = inviterNames.getOrDefault(creator, "A friend");
+                db.addPendingInvite(gid, gName, invName, creator);
+                added++;
+            }
+        } catch (Exception e) {
+            Log.d(TAG, "Cloud invite discovery skipped: " + e.getMessage());
+        }
+        return added;
     }
 
     private String buildInFilter(List<String> ids) {

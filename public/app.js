@@ -5734,15 +5734,30 @@ async function loadPendingInvites() {
         </div>
       </div>
       <div class="invite-banner-actions">
-        <button class="btn btn-primary btn-sm" onclick="acceptGroupInvite('${inv.groupId}', '${escapeHtml(inv.groupName)}')">
+        <button type="button" class="btn btn-primary btn-sm" data-invite-accept="${escapeHtml(inv.groupId)}" data-invite-name="${escapeHtml(inv.groupName || '')}">
           Accept & Join
         </button>
-        <button class="btn btn-secondary btn-sm" onclick="dismissGroupInvite('${inv.groupId}')">
+        <button type="button" class="btn btn-secondary btn-sm" data-invite-dismiss="${escapeHtml(inv.groupId)}">
           ✕
         </button>
       </div>
     </div>
   `).join('');
+
+  if (!container.dataset.delegatedBound) {
+    container.dataset.delegatedBound = '1';
+    container.addEventListener('click', (e) => {
+      const acceptBtn = e.target.closest('[data-invite-accept]');
+      if (acceptBtn) {
+        acceptGroupInvite(acceptBtn.dataset.inviteAccept || '', acceptBtn.dataset.inviteName || '');
+        return;
+      }
+      const dismissBtn = e.target.closest('[data-invite-dismiss]');
+      if (dismissBtn) {
+        dismissGroupInvite(dismissBtn.dataset.inviteDismiss || '');
+      }
+    });
+  }
 }
 
 window.acceptGroupInvite = async function(groupId, groupName) {
@@ -6268,7 +6283,10 @@ function initSupabaseRealtime(status) {
             (state.groups || []).some((g) => g.id === gid) ||
             (myDevId && gid.startsWith('dm_') && gid.includes(myDevId))
           );
-          if (isRelevantGroup) {
+          const isInvitedMember = Boolean(
+            data.table === 'members' && myDevId && rec.device_id === myDevId
+          );
+          if (isRelevantGroup || isInvitedMember) {
             scheduleRealtimePull();
           }
         }

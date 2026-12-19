@@ -1143,11 +1143,25 @@ function listMessages(groupId) {
 }
 
 function addPendingInvite(groupId, groupName, inviterName, inviterDeviceId) {
+  if (!groupId || !String(groupId).trim()) return;
+  const existingGroup = db.prepare(`SELECT 1 FROM groups WHERE id = ? LIMIT 1`).get(groupId);
+  if (existingGroup) return;
   const now = new Date().toISOString();
   db.prepare(
     `INSERT OR REPLACE INTO group_invites (group_id, group_name, inviter_name, inviter_device_id, received_at, status)
      VALUES (?, ?, ?, ?, ?, 'PENDING')`
-  ).run(groupId, groupName, inviterName, inviterDeviceId, now);
+  ).run(
+    groupId,
+    (groupName && String(groupName).trim()) ? String(groupName).trim() : 'Group',
+    (inviterName && String(inviterName).trim()) ? String(inviterName).trim() : 'A friend',
+    inviterDeviceId || '',
+    now
+  );
+}
+
+function hasInviteRecord(groupId) {
+  if (!groupId) return false;
+  return Boolean(db.prepare(`SELECT 1 FROM group_invites WHERE group_id = ? LIMIT 1`).get(groupId));
 }
 
 function listPendingInvites() {
@@ -1155,7 +1169,13 @@ function listPendingInvites() {
 }
 
 function dismissInvite(groupId) {
-  db.prepare(`DELETE FROM group_invites WHERE group_id = ?`).run(groupId);
+  if (!groupId) return;
+  const joined = db.prepare(`SELECT 1 FROM groups WHERE id = ? LIMIT 1`).get(groupId);
+  if (joined) {
+    db.prepare(`DELETE FROM group_invites WHERE group_id = ?`).run(groupId);
+  } else {
+    db.prepare(`UPDATE group_invites SET status = 'DISMISSED' WHERE group_id = ?`).run(groupId);
+  }
 }
 
 function listDmConversationIds() {
@@ -1495,6 +1515,7 @@ module.exports = {
   mergeExpensesBatch,
   mergeMessagesBatch,
   addPendingInvite,
+  hasInviteRecord,
   listPendingInvites,
   dismissInvite,
   upsertCloudPeersBatch,

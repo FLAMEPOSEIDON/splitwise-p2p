@@ -2662,16 +2662,45 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     }
 
     public void addPendingInvite(String groupId, String groupName, String inviterName, String inviterDeviceId) {
+        if (groupId == null || groupId.trim().isEmpty()) return;
         SQLiteDatabase db = getWritableDatabase();
         ensureChatAndInviteTables(db);
+        // Never show an invite for a group this device has already joined
+        try (Cursor c = db.rawQuery("SELECT 1 FROM groups WHERE id = ? LIMIT 1", new String[]{groupId})) {
+            if (c.moveToFirst()) return;
+        } catch (Exception ignored) {}
         ContentValues cv = new ContentValues();
         cv.put("group_id", groupId);
-        cv.put("group_name", groupName);
-        cv.put("inviter_name", inviterName);
-        cv.put("inviter_device_id", inviterDeviceId);
+        cv.put("group_name", (groupName != null && !groupName.trim().isEmpty()) ? groupName.trim() : "Group");
+        cv.put("inviter_name", (inviterName != null && !inviterName.trim().isEmpty()) ? inviterName.trim() : "A friend");
+        cv.put("inviter_device_id", inviterDeviceId != null ? inviterDeviceId : "");
         cv.put("received_at", nowIso());
         cv.put("status", "PENDING");
         db.insertWithOnConflict("group_invites", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    public boolean hasInviteRecord(String groupId) {
+        if (groupId == null || groupId.trim().isEmpty()) return false;
+        SQLiteDatabase db = getReadableDatabase();
+        ensureChatAndInviteTables(db);
+        try (Cursor c = db.rawQuery("SELECT 1 FROM group_invites WHERE group_id = ? LIMIT 1", new String[]{groupId})) {
+            return c.moveToFirst();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public String getCloudPeerName(String peerDeviceId) {
+        if (peerDeviceId == null || peerDeviceId.trim().isEmpty()) return "";
+        SQLiteDatabase db = getReadableDatabase();
+        ensureChatAndInviteTables(db);
+        try (Cursor c = db.rawQuery("SELECT name FROM cloud_peers WHERE device_id = ? LIMIT 1", new String[]{peerDeviceId.trim()})) {
+            if (c.moveToFirst()) {
+                String n = c.getString(0);
+                if (n != null && !n.trim().isEmpty()) return n.trim();
+            }
+        } catch (Exception ignored) {}
+        return "";
     }
 
     public JSONArray listPendingInvites() {
@@ -2697,9 +2726,20 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     }
 
     public void dismissInvite(String groupId) {
+        if (groupId == null || groupId.trim().isEmpty()) return;
         SQLiteDatabase db = getWritableDatabase();
         ensureChatAndInviteTables(db);
-        db.delete("group_invites", "group_id = ?", new String[]{groupId});
+        boolean joined = false;
+        try (Cursor c = db.rawQuery("SELECT 1 FROM groups WHERE id = ? LIMIT 1", new String[]{groupId})) {
+            joined = c.moveToFirst();
+        } catch (Exception ignored) {}
+        if (joined) {
+            db.delete("group_invites", "group_id = ?", new String[]{groupId});
+        } else {
+            ContentValues cv = new ContentValues();
+            cv.put("status", "DISMISSED");
+            db.update("group_invites", cv, "group_id = ?", new String[]{groupId});
+        }
     }
 
     public int upsertCloudPeersBatch(JSONArray peers) {

@@ -271,6 +271,11 @@ class SupabaseSyncManager {
         if (dmRows.length < 500) moreDms = false;
       }
 
+      // 1f. Discover cloud group invites where my device_id was added by another peer
+      try {
+        totalMerged += await this._discoverCloudGroupInvites(new Set(groupIds));
+      } catch (_) {}
+
       // PHASE 2: PUSH LOCAL DELTAS -> SUPABASE
       for (const gid of groupIds) {
         const pushHlc = expenses.getSyncCheckpoint(gid, CP_PUSH);
@@ -289,7 +294,8 @@ class SupabaseSyncManager {
         const selfMembers = localMembers.filter((m) => m.device_id === this.deviceId);
         const otherMembers = localMembers.filter((m) => m.device_id !== this.deviceId);
         if (otherMembers.length > 0) {
-          await this._httpRequest('POST', `${baseUrl}/rest/v1/members?on_conflict=id`, otherMembers, { Prefer: 'resolution=ignore-duplicates,return=minimal' });
+          // Omit on_conflict so Postgres ON CONFLICT DO NOTHING skips both PK(id) and UNIQUE(group_id, device_id) races
+          await this._httpRequest('POST', `${baseUrl}/rest/v1/members`, otherMembers, { Prefer: 'resolution=ignore-duplicates,return=minimal' });
         }
         if (selfMembers.length > 0) {
           await this._httpRequest('POST', `${baseUrl}/rest/v1/members?on_conflict=group_id,device_id`, selfMembers, { Prefer: 'resolution=merge-duplicates,return=minimal' });
@@ -397,6 +403,50 @@ class SupabaseSyncManager {
         this.scheduleSync();
       }
     }
+  }
+
+  async _discoverCloudGroupInvites(localGroupSet) {
+    if (!this.isEnabled() || !this.deviceId) return 0;
+    const baseUrl = this.config.url;
+    const rows = await this._httpRequest(
+      'GET',
+      `${baseUrl}/rest/v1/members?device_id=eq.${encodeURIComponent(this.deviceId)}&select=group_id`
+    );
+    if (!Array.isArray(rows) || rows.length === 0) return 0;
+    const newIds = [];
+    const seen = new Set();
+    for (const r of rows) {
+      const gid = (r && r.group_id) ? String(r.group_id).trim() : '';
+      if (!gid || localGroupSet.has(gid) || seen.has(gid)) continue;
+      if (expenses.hasInviteRecord(gid)) continue;
+      seen.add(gid);
+      newIds.push(gid);
+    }
+    if (newIds.length === 0) return 0;
+
+    const gRows = await this._httpRequest(
+      'GET',
+      `${baseUrl}/rest/v1/groups?id=in.${encodeURIComponent(`(${newIds.join(',')})`)}&select=id,name,created_by`
+    );
+    if (!Array.isArray(gRows) || gRows.length === 0) return 0;
+
+    const inviterNames = {};
+    const peers = expenses.listCloudPeers() || [];
+    for (const p of peers) {
+      if (p.device_id && p.name) inviterNames[p.device_id] = p.name;
+    }
+
+    let added = 0;
+    for (const g of gRows) {
+      const gid = g.id ? String(g.id).trim() : '';
+      const gName = g.name ? String(g.name).trim() : '';
+      const creator = g.created_by ? String(g.created_by).trim() : '';
+      if (!gid || !gName || gName.toLowerCase() === '(syncing...)') continue;
+      if (localGroupSet.has(gid) || expenses.hasInviteRecord(gid)) continue;
+      expenses.addPendingInvite(gid, gName, inviterNames[creator] || 'A friend', creator);
+      added++;
+    }
+    return added;
   }
 
   async purgeCloudExpiredMessages() {
