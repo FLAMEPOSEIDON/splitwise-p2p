@@ -50,31 +50,40 @@ const state = {
 };
 
 const CATEGORY_ICONS = {
-  'Groceries': '🥦',
-  'Dining out': '🍔',
-  'Drinks / Coffee': '☕',
+  'Swiggy / Zomato': '🛵',
+  'Zepto / Blinkit': '⚡',
+  'Groceries': '🛒',
+  'Dining out': '🍽️',
+  'Drinks / Chai': '☕',
   'Rent': '🏠',
+  'Bills': '💡',
+  'Wi-Fi': '📶',
+  'Maid / Cook': '👩‍🍳',
+  'Household': '🧻',
+  'Cab / Auto': '🚕',
+  'Fuel': '⛽',
+  'Stay / Hotel': '🏨',
+  'Travel': '✈️',
+  'Shopping': '🛍️',
+  'Entertainment': '🎬',
+  'Medical': '🏥',
+  'Payment': '🤝',
+  'General': '🧾',
+  // Legacy category icon mappings so older saved expenses still look clean
+  'Drinks / Coffee': '☕',
   'Electricity': '⚡',
   'Water': '💧',
   'Gas': '🔥',
   'Internet / Wi-Fi': '📶',
   'Utilities': '💡',
-  'Maid / Cook': '👩‍🍳',
   'Household supplies': '🧻',
   'Cleaning': '🧹',
-  'Laundry': '🧺',
   'Maintenance / Repair': '🔧',
   'Subscriptions': '📱',
-  'Transportation': '🚗',
-  'Fuel': '⛽',
+  'Transportation': '🚕',
   'Hotel / Stay': '🏨',
   'Flights / Train': '✈️',
-  'Shopping': '🛍️',
-  'Entertainment': '🎬',
-  'Medical': '🏥',
   'Gifts': '🎁',
-  'Payment': '🤝',
-  'General': '🧾',
 };
 
 // DOM Elements
@@ -3657,46 +3666,40 @@ const EXPENSE_CATEGORY_GROUPS = [
   {
     label: 'Quick',
     items: [
-      { value: 'General', short: 'General' },
-      { value: 'Payment', short: 'Payment' },
+      { value: 'General', short: 'General', keywords: 'misc other general' },
+      { value: 'Payment', short: 'Payment', keywords: 'settle paid upi transfer' },
     ],
   },
   {
-    label: 'Food & Everyday',
+    label: 'Food & Delivery',
     items: [
-      { value: 'Groceries', short: 'Groceries' },
-      { value: 'Dining out', short: 'Dining out' },
-      { value: 'Drinks / Coffee', short: 'Drinks / Coffee' },
-      { value: 'Shopping', short: 'Shopping' },
-      { value: 'Entertainment', short: 'Entertainment' },
-      { value: 'Medical', short: 'Medical' },
-      { value: 'Gifts', short: 'Gifts' },
+      { value: 'Swiggy / Zomato', short: 'Swiggy / Zomato', keywords: 'online food delivery order dinner lunch snacks' },
+      { value: 'Zepto / Blinkit', short: 'Zepto / Blinkit', keywords: 'instamart bigbasket quick commerce instant grocery' },
+      { value: 'Groceries', short: 'Groceries', keywords: 'vegetables milk sabzi supermarket kirana' },
+      { value: 'Dining out', short: 'Dining out', keywords: 'restaurant cafe dinner lunch eat' },
+      { value: 'Drinks / Chai', short: 'Drinks / Chai', keywords: 'coffee tea chai drinks bar beer' },
     ],
   },
   {
     label: 'Home & Bills',
     items: [
-      { value: 'Rent', short: 'Rent' },
-      { value: 'Electricity', short: 'Electricity' },
-      { value: 'Water', short: 'Water' },
-      { value: 'Gas', short: 'Gas' },
-      { value: 'Internet / Wi-Fi', short: 'Internet / Wi-Fi' },
-      { value: 'Utilities', short: 'Utilities' },
-      { value: 'Maid / Cook', short: 'Maid / Cook' },
-      { value: 'Household supplies', short: 'Household' },
-      { value: 'Cleaning', short: 'Cleaning' },
-      { value: 'Laundry', short: 'Laundry' },
-      { value: 'Maintenance / Repair', short: 'Repair' },
-      { value: 'Subscriptions', short: 'Subscriptions' },
+      { value: 'Rent', short: 'Rent', keywords: 'flat house pg hostel' },
+      { value: 'Bills', short: 'Bills', keywords: 'electricity water gas light utility recharge' },
+      { value: 'Wi-Fi', short: 'Wi-Fi', keywords: 'internet broadband airtel jio fiber' },
+      { value: 'Maid / Cook', short: 'Maid / Cook', keywords: 'househelp cleaning didi cook' },
+      { value: 'Household', short: 'Household', keywords: 'cleaning repair supplies soap detergent' },
     ],
   },
   {
-    label: 'Travel & Trip',
+    label: 'Travel & Outings',
     items: [
-      { value: 'Transportation', short: 'Transport' },
-      { value: 'Fuel', short: 'Fuel' },
-      { value: 'Hotel / Stay', short: 'Hotel / Stay' },
-      { value: 'Flights / Train', short: 'Flights / Train' },
+      { value: 'Cab / Auto', short: 'Cab / Auto', keywords: 'uber ola rapido rickshaw taxi metro ride' },
+      { value: 'Fuel', short: 'Fuel', keywords: 'petrol diesel ev charging' },
+      { value: 'Stay / Hotel', short: 'Stay / Hotel', keywords: 'airbnb resort room lodge trip' },
+      { value: 'Travel', short: 'Travel', keywords: 'flight train bus ticket trip' },
+      { value: 'Shopping', short: 'Shopping', keywords: 'amazon flipkart myntra clothes' },
+      { value: 'Entertainment', short: 'Entertainment', keywords: 'movie bookmyshow netflix ott concert fun game' },
+      { value: 'Medical', short: 'Medical', keywords: 'medicine pharmacy doctor hospital' },
     ],
   },
 ];
@@ -3719,7 +3722,11 @@ function renderCategoryPickerGrid(query = '') {
 
   for (const grp of EXPENSE_CATEGORY_GROUPS) {
     const matches = q
-      ? grp.items.filter((it) => it.value.toLowerCase().includes(q) || it.short.toLowerCase().includes(q))
+      ? grp.items.filter((it) =>
+          it.value.toLowerCase().includes(q) ||
+          it.short.toLowerCase().includes(q) ||
+          (it.keywords && it.keywords.includes(q))
+        )
       : grp.items;
     if (matches.length === 0) continue;
     html += `

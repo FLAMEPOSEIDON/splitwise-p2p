@@ -505,25 +505,26 @@ public class DatabaseHelper extends SQLiteOpenHelper {
 
     public String getCategoryIcon(String cat) {
         if (cat == null) return "🧾";
-        if ("Groceries".equalsIgnoreCase(cat)) return "🥦";
-        if ("Dining out".equalsIgnoreCase(cat)) return "🍔";
-        if ("Drinks / Coffee".equalsIgnoreCase(cat)) return "☕";
+        if ("Swiggy / Zomato".equalsIgnoreCase(cat)) return "🛵";
+        if ("Zepto / Blinkit".equalsIgnoreCase(cat)) return "⚡";
+        if ("Groceries".equalsIgnoreCase(cat)) return "🛒";
+        if ("Dining out".equalsIgnoreCase(cat)) return "🍽️";
+        if ("Drinks / Chai".equalsIgnoreCase(cat) || "Drinks / Coffee".equalsIgnoreCase(cat)) return "☕";
         if ("Rent".equalsIgnoreCase(cat)) return "🏠";
+        if ("Bills".equalsIgnoreCase(cat) || "Utilities".equalsIgnoreCase(cat)) return "💡";
         if ("Electricity".equalsIgnoreCase(cat)) return "⚡";
         if ("Water".equalsIgnoreCase(cat)) return "💧";
         if ("Gas".equalsIgnoreCase(cat)) return "🔥";
-        if ("Internet / Wi-Fi".equalsIgnoreCase(cat)) return "📶";
-        if ("Utilities".equalsIgnoreCase(cat)) return "💡";
+        if ("Wi-Fi".equalsIgnoreCase(cat) || "Internet / Wi-Fi".equalsIgnoreCase(cat)) return "📶";
         if ("Maid / Cook".equalsIgnoreCase(cat)) return "👩‍🍳";
-        if ("Household supplies".equalsIgnoreCase(cat)) return "🧻";
+        if ("Household".equalsIgnoreCase(cat) || "Household supplies".equalsIgnoreCase(cat)) return "🧻";
         if ("Cleaning".equalsIgnoreCase(cat)) return "🧹";
-        if ("Laundry".equalsIgnoreCase(cat)) return "🧺";
         if ("Maintenance / Repair".equalsIgnoreCase(cat)) return "🔧";
         if ("Subscriptions".equalsIgnoreCase(cat)) return "📱";
-        if ("Transportation".equalsIgnoreCase(cat)) return "🚗";
+        if ("Cab / Auto".equalsIgnoreCase(cat) || "Transportation".equalsIgnoreCase(cat)) return "🚕";
         if ("Fuel".equalsIgnoreCase(cat)) return "⛽";
-        if ("Hotel / Stay".equalsIgnoreCase(cat)) return "🏨";
-        if ("Flights / Train".equalsIgnoreCase(cat)) return "✈️";
+        if ("Stay / Hotel".equalsIgnoreCase(cat) || "Hotel / Stay".equalsIgnoreCase(cat)) return "🏨";
+        if ("Travel".equalsIgnoreCase(cat) || "Flights / Train".equalsIgnoreCase(cat)) return "✈️";
         if ("Shopping".equalsIgnoreCase(cat)) return "🛍️";
         if ("Entertainment".equalsIgnoreCase(cat)) return "🎬";
         if ("Medical".equalsIgnoreCase(cat)) return "🏥";
