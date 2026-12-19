@@ -32,6 +32,7 @@ const state = {
   splitMode: 'EQUAL', // 'EQUAL', 'CUSTOM', 'PERCENT', 'SHARES'
   payerMode: 'SINGLE', // 'SINGLE' or 'MULTI'
   homeGroupFilter: 'ACTIVE', // 'ACTIVE' or 'ARCHIVED'
+  homeBalanceFilter: localStorage.getItem('settlemint_home_balance_filter') || 'ALL', // 'ALL', 'OUTSTANDING', 'YOU_OWE', 'OWED_TO_YOU'
   chatSummaries: {},
   activeChatRetention: 0,
   activeActivityGroupFilter: 'ALL',
@@ -51,13 +52,28 @@ const state = {
 const CATEGORY_ICONS = {
   'Groceries': '🥦',
   'Dining out': '🍔',
+  'Drinks / Coffee': '☕',
   'Rent': '🏠',
+  'Electricity': '⚡',
+  'Water': '💧',
+  'Gas': '🔥',
+  'Internet / Wi-Fi': '📶',
+  'Utilities': '💡',
+  'Maid / Cook': '👩‍🍳',
   'Household supplies': '🧻',
   'Cleaning': '🧹',
-  'Payment': '🤝',
-  'Utilities': '💡',
+  'Laundry': '🧺',
+  'Maintenance / Repair': '🔧',
+  'Subscriptions': '📱',
   'Transportation': '🚗',
+  'Fuel': '⛽',
+  'Hotel / Stay': '🏨',
+  'Flights / Train': '✈️',
+  'Shopping': '🛍️',
   'Entertainment': '🎬',
+  'Medical': '🏥',
+  'Gifts': '🎁',
+  'Payment': '🤝',
   'General': '🧾',
 };
 
@@ -426,6 +442,7 @@ function openModal(modalId) {
   if (modalId === 'modal-create-group') {
     populateCreateGroupNearbyPeers();
     if (typeof resetCreateGroupGuests === 'function') resetCreateGroupGuests();
+    if (typeof resetGroupCustomizer === 'function') resetGroupCustomizer('create');
     if (el.createYourName && curName) el.createYourName.value = curName;
   } else if (modalId === 'modal-join-group') {
     if (el.joinYourName && curName) el.joinYourName.value = curName;
@@ -941,6 +958,20 @@ async function fetchApi(endpoint, options = {}) {
         const body = JSON.parse(options.body || '{}');
         window.AndroidBridge.sendGroupInvite(matchInvite[1], body.groupName || 'Group', body.targetDeviceId || '');
         return { success: true };
+      }
+      const matchGroupMeta = endpoint.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/meta$/);
+      if (matchGroupMeta && options.method === 'PUT') {
+        const body = JSON.parse(options.body || '{}');
+        if (typeof window.AndroidBridge.setGroupMeta === 'function') {
+          return JSON.parse(window.AndroidBridge.setGroupMeta(
+            matchGroupMeta[1],
+            body.groupType || body.group_type || 'other',
+            body.icon || '',
+            body.tripStart || body.trip_start || '',
+            body.tripEnd || body.trip_end || ''
+          ) || '{"success":true}');
+        }
+        return { success: false, error: 'Update APK to save group customization' };
       }
       const matchDetail = endpoint.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)$/);
       if (matchDetail && (!options.method || options.method === 'GET')) {
@@ -1464,11 +1495,118 @@ async function refreshData() {
 
 let currentActionGroupId = null;
 
+const GROUP_TYPE_DEFAULTS = {
+  trip: { label: 'Trip', icon: '✈️', cls: 'type-trip' },
+  home: { label: 'Home', icon: '🏠', cls: 'type-home' },
+  couple: { label: 'Couple', icon: '❤️', cls: 'type-couple' },
+  other: { label: 'Other', icon: '🧾', cls: 'type-other' },
+};
+
+const GROUP_EMOJI_OPTIONS = [
+  '✈️', '🏖️', '🏔️', '🚗', '🚂', '⛺', '🗺️',
+  '🏠', '🏢', '🛋️', '🧹', '🛒', '🍕', '🍻',
+  '❤️', '💍', '💑', '🎉', '🎂', '🎬', '☕',
+  '🧾', '💼', '💰', '🎮', '⚽', '💡', '📱',
+];
+
+function sanitizeGroupType(raw) {
+  const t = raw ? String(raw).trim().toLowerCase() : 'other';
+  return GROUP_TYPE_DEFAULTS[t] ? t : 'other';
+}
+
+function getGroupVisual(group) {
+  const type = sanitizeGroupType(group && (group.group_type || group.groupType));
+  const def = GROUP_TYPE_DEFAULTS[type];
+  const customIcon = group && group.icon ? String(group.icon).trim() : '';
+  return {
+    type,
+    label: def.label,
+    cls: def.cls,
+    icon: customIcon || def.icon,
+    customIcon,
+    defaultIcon: def.icon,
+  };
+}
+
+function formatShortTripDate(ymd) {
+  if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(String(ymd))) return '';
+  const [y, m, d] = String(ymd).split('-').map(Number);
+  try {
+    return new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'short' }).format(new Date(y, m - 1, d));
+  } catch (_) {
+    return ymd;
+  }
+}
+
+function formatTripDateRange(group) {
+  if (!group || sanitizeGroupType(group.group_type || group.groupType) !== 'trip') return '';
+  const start = (group.trip_start || group.tripStart || '').trim();
+  const end = (group.trip_end || group.tripEnd || '').trim();
+  if (!start && !end) return '';
+  const sTxt = formatShortTripDate(start);
+  const eTxt = formatShortTripDate(end);
+  if (sTxt && eTxt) return `${sTxt} – ${eTxt}`;
+  if (sTxt) return `From ${sTxt}`;
+  return `Until ${eTxt}`;
+}
+
 function setHomeGroupFilter(mode) {
   state.homeGroupFilter = mode === 'ARCHIVED' ? 'ARCHIVED' : 'ACTIVE';
   renderGroups();
 }
 window.setHomeGroupFilter = setHomeGroupFilter;
+
+function setHomeBalanceFilter(mode) {
+  const allowed = ['ALL', 'OUTSTANDING', 'YOU_OWE', 'OWED_TO_YOU'];
+  const clean = allowed.includes(mode) ? mode : 'ALL';
+  state.homeBalanceFilter = clean;
+  try { localStorage.setItem('settlemint_home_balance_filter', clean); } catch (_) {}
+  const menu = document.getElementById('home-balance-filter-menu');
+  const btn = document.getElementById('btn-home-balance-filter');
+  if (menu) menu.classList.remove('open');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+  triggerHaptic();
+  renderGroups();
+}
+window.setHomeBalanceFilter = setHomeBalanceFilter;
+
+function syncHomeBalanceFilterUI() {
+  const activeMode = state.homeBalanceFilter || 'ALL';
+  const btn = document.getElementById('btn-home-balance-filter');
+  const dot = document.getElementById('home-balance-filter-dot');
+  if (btn) btn.classList.toggle('filtered', activeMode !== 'ALL');
+  if (dot) dot.style.display = activeMode !== 'ALL' ? 'block' : 'none';
+  document.querySelectorAll('#home-balance-filter-menu .home-filter-option').forEach((opt) => {
+    const isMatch = opt.getAttribute('data-balance-filter') === activeMode;
+    opt.classList.toggle('active', isMatch);
+    opt.setAttribute('aria-checked', isMatch ? 'true' : 'false');
+  });
+}
+
+(function bindHomeBalanceFilterDropdown() {
+  const btn = document.getElementById('btn-home-balance-filter');
+  const menu = document.getElementById('home-balance-filter-menu');
+  const wrap = document.getElementById('home-balance-filter-wrap');
+  if (!btn || !menu) return;
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const isOpen = menu.classList.toggle('open');
+    btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    triggerHaptic();
+  });
+  menu.addEventListener('click', (e) => {
+    const opt = e.target.closest('[data-balance-filter]');
+    if (!opt) return;
+    e.stopPropagation();
+    setHomeBalanceFilter(opt.getAttribute('data-balance-filter'));
+  });
+  document.addEventListener('click', (e) => {
+    if (wrap && !wrap.contains(e.target) && menu.classList.contains('open')) {
+      menu.classList.remove('open');
+      btn.setAttribute('aria-expanded', 'false');
+    }
+  });
+})();
 
 function openGroupActions(groupId) {
   currentActionGroupId = groupId;
@@ -1479,10 +1617,14 @@ function openGroupActions(groupId) {
   const actionSubtitle = document.getElementById('action-sheet-subtitle');
   const actionAvatar = document.getElementById('action-sheet-avatar');
   const archiveLabel = document.getElementById('btn-sheet-archive-label');
+  const vis = getGroupVisual(group);
 
   if (actionTitle) actionTitle.textContent = group.name;
-  if (actionSubtitle) actionSubtitle.textContent = `${group.members ? group.members.length : 0} members • ${group.expenseCount || 0} expenses`;
-  if (actionAvatar) actionAvatar.textContent = (group.name || 'G')[0].toUpperCase();
+  if (actionSubtitle) actionSubtitle.textContent = `${vis.label} • ${group.members ? group.members.length : 0} members • ${group.expenseCount || 0} expenses`;
+  if (actionAvatar) {
+    actionAvatar.textContent = vis.icon;
+    actionAvatar.className = `group-avatar ${vis.cls}`;
+  }
   if (archiveLabel) archiveLabel.textContent = group.archived ? 'Unarchive Group' : 'Archive Group';
 
   openModal('modal-group-actions');
@@ -1501,8 +1643,12 @@ function openGroupInfo(groupId) {
   const infoExpensesCount = document.getElementById('info-modal-expenses-count');
   const infoTotalSpend = document.getElementById('info-modal-total-spend');
   const infoMembersList = document.getElementById('info-modal-members-list');
+  const vis = getGroupVisual(group);
 
-  if (infoAvatar) infoAvatar.textContent = (group.name || 'G')[0].toUpperCase();
+  if (infoAvatar) {
+    infoAvatar.textContent = vis.icon;
+    infoAvatar.className = `group-avatar ${vis.cls}`;
+  }
   if (infoName) infoName.textContent = group.name;
   if (infoIdBadge) {
     infoIdBadge.textContent = `ID: ${group.id.slice(0, 8)}... (Tap to copy)`;
@@ -1654,18 +1800,40 @@ function renderGroups() {
   }
   updateHeroBalance(totalOwed, totalOwe);
 
-  const visibleGroups = state.groups.filter((g) =>
+  const myDevId = state.info ? state.info.deviceId : '';
+  const balFilter = state.homeBalanceFilter || 'ALL';
+  syncHomeBalanceFilterUI();
+
+  const getMyBal = (g) => {
+    if (myDevId && g.members) {
+      const me = g.members.find((m) => m.device_id === myDevId);
+      if (me && g.balances && g.balances[me.id] !== undefined) {
+        return Number(g.balances[me.id]) || 0;
+      }
+    }
+    return 0;
+  };
+
+  const tabGroups = state.groups.filter((g) =>
     state.homeGroupFilter === 'ARCHIVED' ? Boolean(g.archived) : !g.archived
   );
 
-  const myDevId = state.info ? state.info.deviceId : '';
+  const visibleGroups = tabGroups.filter((g) => {
+    if (balFilter === 'ALL') return true;
+    const b = getMyBal(g);
+    if (balFilter === 'OUTSTANDING') return Math.abs(b) > 0.01;
+    if (balFilter === 'YOU_OWE') return b < -0.01;
+    if (balFilter === 'OWED_TO_YOU') return b > 0.01;
+    return true;
+  });
+
   const groupsSig = JSON.stringify([
     state.homeGroupFilter,
+    balFilter,
     myDevId,
     visibleGroups.map((g) => {
-      const me = g.members ? g.members.find((m) => m.device_id === myDevId) : null;
-      const myBal = me && g.balances ? g.balances[me.id] : 0;
-      return `${g.id}|${g.name}|${g.members ? g.members.length : 0}|${g.expenseCount || 0}|${myBal}|${g.archived ? 1 : 0}`;
+      const myBal = getMyBal(g);
+      return `${g.id}|${g.name}|${g.group_type || 'other'}|${g.icon || ''}|${g.trip_start || ''}|${g.trip_end || ''}|${g.members ? g.members.length : 0}|${g.expenseCount || 0}|${myBal}|${g.archived ? 1 : 0}`;
     }),
   ]);
   if (el.groupListContainer.dataset.renderSig === groupsSig) {
@@ -1674,8 +1842,8 @@ function renderGroups() {
   el.groupListContainer.dataset.renderSig = groupsSig;
 
   if (visibleGroups.length === 0) {
-    el.groupListContainer.innerHTML = state.groups.length === 0
-      ? `
+    if (state.groups.length === 0) {
+      el.groupListContainer.innerHTML = `
       <div class="empty-state">
         <div class="empty-state-icon">👥</div>
         <h3>No groups yet</h3>
@@ -1685,26 +1853,36 @@ function renderGroups() {
           <button class="btn btn-secondary" onclick="openModal('modal-import-csv')">📥 Import export.csv</button>
         </div>
       </div>
-    `
-      : `
+    `;
+    } else if (balFilter !== 'ALL' && tabGroups.length > 0) {
+      const filterLabel = balFilter === 'OUTSTANDING'
+        ? 'outstanding balances'
+        : (balFilter === 'YOU_OWE' ? 'groups you owe' : 'groups that owe you');
+      el.groupListContainer.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-state-icon">✨</div>
+        <h3>No ${filterLabel}</h3>
+        <p>You're all clear for this filter.</p>
+        <button type="button" class="btn btn-secondary btn-sm" style="margin-top: 10px;" onclick="setHomeBalanceFilter('ALL')">Show all groups</button>
+      </div>
+    `;
+    } else {
+      el.groupListContainer.innerHTML = `
       <div class="empty-state">
         <div class="empty-state-icon">📦</div>
         <h3>No active groups</h3>
         <p>All your groups are archived. Switch to the Archived tab above to view or restore them.</p>
       </div>
     `;
+    }
     return;
   }
 
   let html = '';
   for (const g of visibleGroups) {
-    let myBalance = 0;
-    if (state.info && g.members) {
-      const me = g.members.find((m) => m.device_id === state.info.deviceId);
-      if (me && g.balances && g.balances[me.id] !== undefined) {
-        myBalance = g.balances[me.id];
-      }
-    }
+    const myBalance = getMyBal(g);
+    const vis = getGroupVisual(g);
+    const tripRange = formatTripDateRange(g);
 
     let balanceHtml = '';
     if (myBalance > 0.01) {
@@ -1727,10 +1905,11 @@ function renderGroups() {
     html += `
       <div class="group-card" data-group-id="${g.id}">
         <div class="group-info">
-          <div class="group-avatar">${escapeHtml((g.name || 'G')[0]).toUpperCase()}</div>
+          <div class="group-avatar ${vis.cls}">${escapeHtml(vis.icon)}</div>
           <div style="min-width: 0;">
             <div class="group-name">${escapeHtml(g.name)}</div>
             <div class="group-meta">${g.members ? g.members.length : 0} members • ${g.expenseCount || 0} expenses</div>
+            ${tripRange ? `<div class="group-trip-date-pill">📅 ${escapeHtml(tripRange)}</div>` : ''}
           </div>
         </div>
         <div class="group-card-right">
@@ -1820,6 +1999,23 @@ function renderGroupDetail() {
   el.detailGroupName.textContent = data.group.name;
   el.detailGroupId.textContent = `ID: ${data.group.id.slice(0, 8)}...`;
   el.detailGroupId.setAttribute('data-id', data.group.id);
+  const detailAvatar = document.getElementById('detail-group-avatar');
+  const detailDates = document.getElementById('detail-group-dates');
+  const vis = getGroupVisual(data.group);
+  if (detailAvatar) {
+    detailAvatar.textContent = vis.icon;
+    detailAvatar.className = `group-avatar ${vis.cls} detail-group-avatar`;
+  }
+  if (detailDates) {
+    const tripRange = formatTripDateRange(data.group);
+    if (tripRange) {
+      detailDates.textContent = `📅 ${tripRange}`;
+      detailDates.style.display = 'inline-flex';
+    } else {
+      detailDates.textContent = '';
+      detailDates.style.display = 'none';
+    }
+  }
 
   const totalSpend = (data.expenses || []).reduce((acc, e) => acc + (e.deleted ? 0 : e.amount), 0);
   el.detailGroupMeta.textContent = `${data.members.length} members • Total spend: ${formatMoney(totalSpend)}`;
@@ -4241,29 +4437,178 @@ async function deleteCurrentGroup() {
 safeOn(el.btnDeleteGroup, 'click', deleteCurrentGroup);
 window.deleteCurrentGroup = deleteCurrentGroup;
 
+const groupCustomizerState = {
+  create: { groupType: 'other', icon: '', tripDatesEnabled: false, tripStart: '', tripEnd: '' },
+  edit: { groupType: 'other', icon: '', tripDatesEnabled: false, tripStart: '', tripEnd: '' },
+};
+
+function renderGroupCustomizerUI(prefix) {
+  const st = groupCustomizerState[prefix];
+  if (!st) return;
+  const def = GROUP_TYPE_DEFAULTS[sanitizeGroupType(st.groupType)];
+  const iconBtn = document.getElementById(`${prefix}-group-icon-btn`);
+  const iconPreview = document.getElementById(`${prefix}-group-icon-preview`);
+  const customInput = document.getElementById(`${prefix}-group-custom-emoji`);
+  const typeGrid = document.getElementById(`${prefix}-group-type-grid`);
+  const tripSection = document.getElementById(`${prefix}-trip-dates-section`);
+  const tripToggle = document.getElementById(`${prefix}-trip-dates-toggle`);
+  const tripInputs = document.getElementById(`${prefix}-trip-dates-inputs`);
+  const startInp = document.getElementById(`${prefix}-trip-start`);
+  const endInp = document.getElementById(`${prefix}-trip-end`);
+  const emojiGrid = document.getElementById(`${prefix}-group-emoji-grid`);
+
+  if (iconBtn) iconBtn.className = `group-icon-picker-btn ${def.cls}`;
+  if (iconPreview) iconPreview.textContent = st.icon || def.icon;
+  if (customInput && document.activeElement !== customInput) customInput.value = st.icon || '';
+  if (typeGrid) {
+    typeGrid.querySelectorAll('.group-type-card').forEach((card) => {
+      card.classList.toggle('active', card.getAttribute('data-group-type') === st.groupType);
+    });
+  }
+  const isTrip = st.groupType === 'trip';
+  if (tripSection) tripSection.style.display = isTrip ? 'block' : 'none';
+  if (tripToggle) tripToggle.checked = Boolean(isTrip && st.tripDatesEnabled);
+  if (tripInputs) tripInputs.style.display = (isTrip && st.tripDatesEnabled) ? 'flex' : 'none';
+  if (startInp) startInp.value = st.tripStart || '';
+  if (endInp) endInp.value = st.tripEnd || '';
+  if (emojiGrid) {
+    emojiGrid.querySelectorAll('.emoji-option-btn').forEach((b) => {
+      b.classList.toggle('selected', b.dataset.emoji === (st.icon || def.icon));
+    });
+  }
+}
+
+function resetGroupCustomizer(prefix, meta = null) {
+  const st = groupCustomizerState[prefix];
+  if (!st) return;
+  const groupType = sanitizeGroupType(meta && (meta.group_type || meta.groupType));
+  const icon = meta && meta.icon ? String(meta.icon).trim() : '';
+  const tripStart = (groupType === 'trip' && meta) ? (meta.trip_start || meta.tripStart || '').trim() : '';
+  const tripEnd = (groupType === 'trip' && meta) ? (meta.trip_end || meta.tripEnd || '').trim() : '';
+  st.groupType = groupType;
+  st.icon = icon;
+  st.tripStart = tripStart;
+  st.tripEnd = tripEnd;
+  st.tripDatesEnabled = Boolean(groupType === 'trip' && (tripStart || tripEnd));
+  const tray = document.getElementById(`${prefix}-group-emoji-picker`);
+  if (tray) tray.style.display = 'none';
+  renderGroupCustomizerUI(prefix);
+}
+window.resetGroupCustomizer = resetGroupCustomizer;
+
+function getGroupCustomizerMeta(prefix) {
+  const st = groupCustomizerState[prefix];
+  if (!st) return { groupType: 'other', icon: '', tripStart: '', tripEnd: '' };
+  const startInp = document.getElementById(`${prefix}-trip-start`);
+  const endInp = document.getElementById(`${prefix}-trip-end`);
+  const customInput = document.getElementById(`${prefix}-group-custom-emoji`);
+  const groupType = sanitizeGroupType(st.groupType);
+  const icon = customInput && customInput.value.trim() ? customInput.value.trim() : (st.icon || '');
+  const tripStart = (groupType === 'trip' && st.tripDatesEnabled && startInp) ? startInp.value.trim() : '';
+  const tripEnd = (groupType === 'trip' && st.tripDatesEnabled && endInp) ? endInp.value.trim() : '';
+  return { groupType, icon, tripStart, tripEnd };
+}
+
+function bindGroupCustomizer(prefix) {
+  const iconBtn = document.getElementById(`${prefix}-group-icon-btn`);
+  const tray = document.getElementById(`${prefix}-group-emoji-picker`);
+  const emojiGrid = document.getElementById(`${prefix}-group-emoji-grid`);
+  const customInput = document.getElementById(`${prefix}-group-custom-emoji`);
+  const resetBtn = document.getElementById(`btn-${prefix}-emoji-reset`);
+  const typeGrid = document.getElementById(`${prefix}-group-type-grid`);
+  const tripToggle = document.getElementById(`${prefix}-trip-dates-toggle`);
+  const startInp = document.getElementById(`${prefix}-trip-start`);
+  const endInp = document.getElementById(`${prefix}-trip-end`);
+  const st = groupCustomizerState[prefix];
+  if (!st) return;
+
+  if (emojiGrid && !emojiGrid.dataset.built) {
+    emojiGrid.dataset.built = '1';
+    emojiGrid.innerHTML = GROUP_EMOJI_OPTIONS.map(
+      (em) => `<button type="button" class="emoji-option-btn" data-emoji="${em}">${em}</button>`
+    ).join('');
+    emojiGrid.addEventListener('click', (e) => {
+      const btn = e.target.closest('.emoji-option-btn[data-emoji]');
+      if (!btn) return;
+      st.icon = btn.dataset.emoji;
+      if (customInput) customInput.value = st.icon;
+      renderGroupCustomizerUI(prefix);
+      triggerHaptic();
+    });
+  }
+
+  safeOn(iconBtn, 'click', () => {
+    if (!tray) return;
+    tray.style.display = tray.style.display === 'none' ? 'block' : 'none';
+    triggerHaptic();
+  });
+
+  if (customInput) {
+    customInput.addEventListener('input', () => {
+      st.icon = customInput.value.trim();
+      renderGroupCustomizerUI(prefix);
+    });
+  }
+
+  safeOn(resetBtn, 'click', () => {
+    st.icon = '';
+    if (customInput) customInput.value = '';
+    renderGroupCustomizerUI(prefix);
+    triggerHaptic();
+  });
+
+  if (typeGrid) {
+    typeGrid.addEventListener('click', (e) => {
+      const card = e.target.closest('.group-type-card[data-group-type]');
+      if (!card) return;
+      st.groupType = sanitizeGroupType(card.getAttribute('data-group-type'));
+      if (st.groupType !== 'trip') {
+        st.tripDatesEnabled = false;
+      }
+      renderGroupCustomizerUI(prefix);
+      triggerHaptic();
+    });
+  }
+
+  if (tripToggle) {
+    tripToggle.addEventListener('change', () => {
+      st.tripDatesEnabled = tripToggle.checked;
+      if (st.tripDatesEnabled && !st.tripStart) {
+        st.tripStart = new Date().toISOString().split('T')[0];
+      }
+      renderGroupCustomizerUI(prefix);
+      triggerHaptic();
+    });
+  }
+
+  if (startInp) startInp.addEventListener('change', () => { st.tripStart = startInp.value; });
+  if (endInp) endInp.addEventListener('change', () => { st.tripEnd = endInp.value; });
+}
+
+bindGroupCustomizer('create');
+bindGroupCustomizer('edit');
+
 let renameTargetGroupId = null;
 
 function openRenameGroupModal(groupId) {
   renameTargetGroupId = groupId || state.activeGroupId || currentActionGroupId;
   if (!renameTargetGroupId) return;
 
-  let currentName = '';
+  let targetGroup = null;
   if (state.currentGroupData && state.currentGroupData.group && state.currentGroupData.group.id === renameTargetGroupId) {
-    currentName = state.currentGroupData.group.name;
+    targetGroup = state.currentGroupData.group;
   } else if (state.groups) {
-    const g = state.groups.find((x) => x.id === renameTargetGroupId);
-    if (g) currentName = g.name;
+    targetGroup = state.groups.find((x) => x.id === renameTargetGroupId) || null;
   }
+  const currentName = targetGroup ? targetGroup.name : '';
 
   if (el.inputRenameGroupName) {
     el.inputRenameGroupName.value = (currentName && currentName !== '(syncing...)') ? currentName : '';
   }
+  resetGroupCustomizer('edit', targetGroup);
   closeModal('modal-group-actions');
   closeModal('modal-group-info');
   openModal('modal-rename-group');
-  setTimeout(() => {
-    if (el.inputRenameGroupName) el.inputRenameGroupName.focus();
-  }, 150);
 }
 window.openRenameGroupModal = openRenameGroupModal;
 
@@ -4282,25 +4627,45 @@ safeOn(el.formRenameGroup, 'submit', async (e) => {
     return;
   }
 
+  const meta = getGroupCustomizerMeta('edit');
+  if (meta.groupType === 'trip' && meta.tripStart && meta.tripEnd && meta.tripEnd < meta.tripStart) {
+    showToast('Trip end date cannot be before start date');
+    return;
+  }
+
   const targetGid = renameTargetGroupId || state.activeGroupId;
   if (!targetGid) return;
 
+  const existing = (state.currentGroupData && state.currentGroupData.group && state.currentGroupData.group.id === targetGid)
+    ? state.currentGroupData.group
+    : (state.groups || []).find((x) => x.id === targetGid);
+  const nameChanged = !existing || existing.name !== newName;
+
   closeModal('modal-rename-group');
-  showToast(`Updating group name to "${newName}"...`);
+  showToast('Saving group settings...');
 
-  const res = await fetchApi(`/api/groups/${targetGid}`, {
+  let ok = true;
+  if (nameChanged) {
+    const res = await fetchApi(`/api/groups/${targetGid}`, {
+      method: 'PUT',
+      body: JSON.stringify({ name: newName }),
+    });
+    ok = Boolean(res && res.success !== false);
+  }
+  const metaRes = await fetchApi(`/api/groups/${targetGid}/meta`, {
     method: 'PUT',
-    body: JSON.stringify({ name: newName }),
+    body: JSON.stringify(meta),
   });
+  ok = ok && Boolean(metaRes && metaRes.success !== false);
 
-  if (res && res.success !== false) {
-    showToast(`🎉 Group renamed to "${newName}" and synced with all members!`);
+  if (ok) {
+    showToast(`✅ Group "${newName}" updated!`);
     await refreshData();
     if (state.activeGroupId === targetGid) {
       await loadGroupDetail(targetGid, false);
     }
   } else {
-    showToast((res && res.error) || 'Failed to rename group');
+    showToast('Failed to update group settings');
   }
 });
 
@@ -4688,6 +5053,11 @@ safeOn(el.formCreateGroup, 'submit', async (e) => {
   e.preventDefault();
   const name = el.createGroupName.value.trim();
   const yourName = el.createYourName.value.trim();
+  const meta = getGroupCustomizerMeta('create');
+  if (meta.groupType === 'trip' && meta.tripStart && meta.tripEnd && meta.tripEnd < meta.tripStart) {
+    showToast('Trip end date cannot be before start date');
+    return;
+  }
 
   // Auto-add a guest if the user typed a name and tapped Create Group directly
   addCreateGroupGuest(true);
@@ -4709,11 +5079,16 @@ safeOn(el.formCreateGroup, 'submit', async (e) => {
   closeModal('modal-create-group');
   const res = await fetchApi('/api/groups', {
     method: 'POST',
-    body: JSON.stringify({ name, yourName, initialMembers }),
+    body: JSON.stringify({ name, yourName, initialMembers, meta }),
   });
 
   if (res && res.id) {
+    await fetchApi(`/api/groups/${res.id}/meta`, {
+      method: 'PUT',
+      body: JSON.stringify(meta),
+    });
     resetCreateGroupGuests();
+    resetGroupCustomizer('create');
     if (el.createGroupName) el.createGroupName.value = '';
     const totalCount = initialMembers.length + 1;
     const guestNote = guestsToAdd.length > 0 ? ` (${guestsToAdd.length} guest${guestsToAdd.length === 1 ? '' : 's'})` : '';
@@ -5067,13 +5442,14 @@ function renderChatConversationChips(selectedConvId, autoSelect = true) {
   groups.forEach((g) => {
     const isSelected = g.id === selectedConvId;
     const unread = getConvUnreadCount(g.id);
+    const vis = getGroupVisual(g);
     const badge = unread > 0 ? `<span class="chip-unread-badge">${unread > 99 ? '99+' : unread}</span>` : '';
     html += `
       <div class="chat-conv-chip ${isSelected ? 'active' : ''}" 
            data-conv-id="${escapeHtml(g.id)}" 
            data-conv-type="GROUP"
            data-conv-title="${escapeHtml(g.name)}">
-        <span>👥</span>
+        <span>${escapeHtml(vis.icon)}</span>
         <span>${escapeHtml(g.name)}</span>
         ${badge}
       </div>

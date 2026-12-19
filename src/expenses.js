@@ -192,13 +192,51 @@ function deleteGroup(groupId) {
   try { db.prepare('DELETE FROM chat_clear_state WHERE group_id = ?').run(groupId); } catch (_) {}
   try { db.prepare('DELETE FROM chat_retention WHERE group_id = ?').run(groupId); } catch (_) {}
   try { db.prepare('DELETE FROM group_archives WHERE group_id = ?').run(groupId); } catch (_) {}
+  try { db.prepare('DELETE FROM group_meta WHERE group_id = ?').run(groupId); } catch (_) {}
   try { db.prepare('DELETE FROM recurring_expenses WHERE group_id = ?').run(groupId); } catch (_) {}
   db.prepare('DELETE FROM groups WHERE id = ?').run(groupId);
   logActivity('', 'GROUP_DELETED', '🗑️', 'Group deleted', `"${gName}" and all its data were deleted`, null, 0, new Date().toISOString(), new Date().toISOString().split('T')[0]);
 }
 
+function sanitizeGroupType(raw) {
+  const t = raw ? String(raw).trim().toLowerCase() : 'other';
+  return (t === 'trip' || t === 'home' || t === 'couple' || t === 'other') ? t : 'other';
+}
+
+function setGroupMeta(groupId, groupType, icon = '', tripStart = '', tripEnd = '') {
+  if (!groupId || !String(groupId).trim()) return { group_type: 'other', icon: '', trip_start: '', trip_end: '' };
+  const cleanType = sanitizeGroupType(groupType);
+  const cleanIcon = icon ? String(icon).trim().slice(0, 16) : '';
+  const cleanStart = (cleanType === 'trip' && tripStart) ? String(tripStart).trim() : '';
+  const cleanEnd = (cleanType === 'trip' && tripEnd) ? String(tripEnd).trim() : '';
+  db.prepare(
+    `INSERT OR REPLACE INTO group_meta (group_id, group_type, icon, trip_start, trip_end, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(String(groupId).trim(), cleanType, cleanIcon, cleanStart, cleanEnd, new Date().toISOString());
+  return { group_type: cleanType, icon: cleanIcon, trip_start: cleanStart, trip_end: cleanEnd };
+}
+
+function getGroupMeta(groupId) {
+  const fallback = { group_type: 'other', icon: '', trip_start: '', trip_end: '' };
+  if (!groupId) return fallback;
+  try {
+    const row = db.prepare(`SELECT group_type, icon, trip_start, trip_end FROM group_meta WHERE group_id = ?`).get(groupId);
+    if (!row) return fallback;
+    return {
+      group_type: sanitizeGroupType(row.group_type),
+      icon: row.icon || '',
+      trip_start: row.trip_start || '',
+      trip_end: row.trip_end || '',
+    };
+  } catch (_) {
+    return fallback;
+  }
+}
+
 function getGroup(groupId) {
-  return db.prepare(`SELECT * FROM groups WHERE id = ?`).get(groupId);
+  const g = db.prepare(`SELECT * FROM groups WHERE id = ?`).get(groupId);
+  if (!g) return g;
+  return { ...g, ...getGroupMeta(groupId) };
 }
 
 function renameGroup(groupId, newName, hlcClock = null) {
@@ -222,12 +260,24 @@ function setGroupArchived(groupId, archived) {
 
 function listGroups() {
   let archivedSet = new Set();
+  const metaMap = new Map();
   try {
     archivedSet = new Set(db.prepare(`SELECT group_id FROM group_archives`).all().map((r) => r.group_id));
+  } catch (_) {}
+  try {
+    for (const r of db.prepare(`SELECT group_id, group_type, icon, trip_start, trip_end FROM group_meta`).all()) {
+      metaMap.set(r.group_id, {
+        group_type: sanitizeGroupType(r.group_type),
+        icon: r.icon || '',
+        trip_start: r.trip_start || '',
+        trip_end: r.trip_end || '',
+      });
+    }
   } catch (_) {}
   return db.prepare(`SELECT * FROM groups ORDER BY created_at DESC`).all().map((g) => ({
     ...g,
     archived: archivedSet.has(g.id),
+    ...(metaMap.get(g.id) || { group_type: 'other', icon: '', trip_start: '', trip_end: '' }),
   }));
 }
 
@@ -273,10 +323,27 @@ function getCategoryIcon(category) {
   const c = category.toLowerCase();
   if (c === 'groceries') return '🥦';
   if (c === 'dining out') return '🍔';
+  if (c === 'drinks / coffee') return '☕';
   if (c === 'rent') return '🏠';
+  if (c === 'electricity') return '⚡';
+  if (c === 'water') return '💧';
+  if (c === 'gas') return '🔥';
+  if (c === 'internet / wi-fi') return '📶';
+  if (c === 'utilities') return '💡';
+  if (c === 'maid / cook') return '👩‍🍳';
   if (c === 'household supplies') return '🧻';
   if (c === 'cleaning') return '🧹';
+  if (c === 'laundry') return '🧺';
+  if (c === 'maintenance / repair') return '🔧';
+  if (c === 'subscriptions') return '📱';
   if (c === 'transportation') return '🚗';
+  if (c === 'fuel') return '⛽';
+  if (c === 'hotel / stay') return '🏨';
+  if (c === 'flights / train') return '✈️';
+  if (c === 'shopping') return '🛍️';
+  if (c === 'entertainment') return '🎬';
+  if (c === 'medical') return '🏥';
+  if (c === 'gifts') return '🎁';
   if (c === 'payment') return '🤝';
   return '🧾';
 }
@@ -1408,8 +1475,12 @@ function exportFullBackupJson(deviceId) {
     retentionObj[r.group_id] = r.ttl_seconds;
   }
   let archivedGroups = [];
+  let groupMetaList = [];
   try {
     archivedGroups = db.prepare(`SELECT group_id FROM group_archives`).all().map((r) => r.group_id);
+  } catch (_) {}
+  try {
+    groupMetaList = db.prepare(`SELECT group_id, group_type, icon, trip_start, trip_end FROM group_meta`).all();
   } catch (_) {}
 
   return {
@@ -1423,6 +1494,7 @@ function exportFullBackupJson(deviceId) {
     messages: db.prepare(`SELECT * FROM messages`).all(),
     chat_retention: retentionObj,
     archived_groups: archivedGroups,
+    group_meta: groupMetaList,
   };
 }
 
@@ -1465,6 +1537,11 @@ function importFullBackupJson(hlcClock, backup) {
   for (const agid of (data.archived_groups || [])) {
     setGroupArchived(agid, true);
   }
+  for (const mo of (data.group_meta || [])) {
+    if (mo && mo.group_id) {
+      setGroupMeta(mo.group_id, mo.group_type || 'other', mo.icon || '', mo.trip_start || '', mo.trip_end || '');
+    }
+  }
   return { success: true, groups: groupsCount, expenses: expensesMerged, messages: messagesMerged };
 }
 
@@ -1473,6 +1550,8 @@ module.exports = {
   renameGroup,
   deleteGroup,
   setGroupArchived,
+  setGroupMeta,
+  getGroupMeta,
   joinGroupStub,
   updateGroupInfo,
   addMember,

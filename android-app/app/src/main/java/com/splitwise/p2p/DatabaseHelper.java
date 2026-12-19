@@ -367,6 +367,13 @@ public class DatabaseHelper extends SQLiteOpenHelper {
             db.execSQL("CREATE TABLE IF NOT EXISTS group_archives (" +
                     "group_id TEXT PRIMARY KEY, " +
                     "archived_at TEXT NOT NULL);");
+            db.execSQL("CREATE TABLE IF NOT EXISTS group_meta (" +
+                    "group_id TEXT PRIMARY KEY, " +
+                    "group_type TEXT NOT NULL DEFAULT 'other', " +
+                    "icon TEXT NOT NULL DEFAULT '', " +
+                    "trip_start TEXT NOT NULL DEFAULT '', " +
+                    "trip_end TEXT NOT NULL DEFAULT '', " +
+                    "updated_at TEXT NOT NULL);");
             db.execSQL("CREATE TABLE IF NOT EXISTS recurring_expenses (" +
                     "id TEXT PRIMARY KEY, " +
                     "group_id TEXT NOT NULL, " +
@@ -500,13 +507,28 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         if (cat == null) return "🧾";
         if ("Groceries".equalsIgnoreCase(cat)) return "🥦";
         if ("Dining out".equalsIgnoreCase(cat)) return "🍔";
+        if ("Drinks / Coffee".equalsIgnoreCase(cat)) return "☕";
         if ("Rent".equalsIgnoreCase(cat)) return "🏠";
+        if ("Electricity".equalsIgnoreCase(cat)) return "⚡";
+        if ("Water".equalsIgnoreCase(cat)) return "💧";
+        if ("Gas".equalsIgnoreCase(cat)) return "🔥";
+        if ("Internet / Wi-Fi".equalsIgnoreCase(cat)) return "📶";
+        if ("Utilities".equalsIgnoreCase(cat)) return "💡";
+        if ("Maid / Cook".equalsIgnoreCase(cat)) return "👩‍🍳";
         if ("Household supplies".equalsIgnoreCase(cat)) return "🧻";
         if ("Cleaning".equalsIgnoreCase(cat)) return "🧹";
-        if ("Payment".equalsIgnoreCase(cat)) return "🤝";
-        if ("Utilities".equalsIgnoreCase(cat)) return "💡";
+        if ("Laundry".equalsIgnoreCase(cat)) return "🧺";
+        if ("Maintenance / Repair".equalsIgnoreCase(cat)) return "🔧";
+        if ("Subscriptions".equalsIgnoreCase(cat)) return "📱";
         if ("Transportation".equalsIgnoreCase(cat)) return "🚗";
+        if ("Fuel".equalsIgnoreCase(cat)) return "⛽";
+        if ("Hotel / Stay".equalsIgnoreCase(cat)) return "🏨";
+        if ("Flights / Train".equalsIgnoreCase(cat)) return "✈️";
+        if ("Shopping".equalsIgnoreCase(cat)) return "🛍️";
         if ("Entertainment".equalsIgnoreCase(cat)) return "🎬";
+        if ("Medical".equalsIgnoreCase(cat)) return "🏥";
+        if ("Gifts".equalsIgnoreCase(cat)) return "🎁";
+        if ("Payment".equalsIgnoreCase(cat)) return "🤝";
         return "🧾";
     }
 
@@ -872,6 +894,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         try { db.delete("chat_clear_state", "group_id = ?", new String[]{groupId}); } catch (Exception ignored) {}
         try { db.delete("chat_retention", "group_id = ?", new String[]{groupId}); } catch (Exception ignored) {}
         try { db.delete("group_archives", "group_id = ?", new String[]{groupId}); } catch (Exception ignored) {}
+        try { db.delete("group_meta", "group_id = ?", new String[]{groupId}); } catch (Exception ignored) {}
         try { db.delete("recurring_expenses", "group_id = ?", new String[]{groupId}); } catch (Exception ignored) {}
         db.delete("groups", "id = ?", new String[]{groupId});
         logActivity("", "GROUP_DELETED", "🗑️", "Group deleted", "\"" + groupName + "\" and all its data were deleted", null, 0, nowIso(), todayDate());
@@ -902,6 +925,78 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         }
     }
 
+    private String sanitizeGroupType(String raw) {
+        if (raw == null) return "other";
+        String t = raw.trim().toLowerCase(Locale.US);
+        if ("trip".equals(t) || "home".equals(t) || "couple".equals(t) || "other".equals(t)) {
+            return t;
+        }
+        return "other";
+    }
+
+    public void setGroupMeta(String groupId, String groupType, String icon, String tripStart, String tripEnd) {
+        if (groupId == null || groupId.trim().isEmpty()) return;
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        String cleanType = sanitizeGroupType(groupType);
+        String cleanIcon = icon != null ? icon.trim() : "";
+        if (cleanIcon.length() > 16) cleanIcon = cleanIcon.substring(0, 16);
+        String cleanStart = ("trip".equals(cleanType) && tripStart != null) ? tripStart.trim() : "";
+        String cleanEnd = ("trip".equals(cleanType) && tripEnd != null) ? tripEnd.trim() : "";
+        ContentValues cv = new ContentValues();
+        cv.put("group_id", groupId.trim());
+        cv.put("group_type", cleanType);
+        cv.put("icon", cleanIcon);
+        cv.put("trip_start", cleanStart);
+        cv.put("trip_end", cleanEnd);
+        cv.put("updated_at", nowIso());
+        db.insertWithOnConflict("group_meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        noteLocalMutation();
+    }
+
+    public JSONObject getGroupMeta(String groupId) {
+        JSONObject meta = new JSONObject();
+        try {
+            meta.put("group_type", "other");
+            meta.put("icon", "");
+            meta.put("trip_start", "");
+            meta.put("trip_end", "");
+            if (groupId == null || groupId.trim().isEmpty()) return meta;
+            SQLiteDatabase db = getReadableDatabase();
+            ensureChatAndInviteTables(db);
+            try (Cursor c = db.rawQuery(
+                    "SELECT group_type, icon, trip_start, trip_end FROM group_meta WHERE group_id = ?",
+                    new String[]{groupId.trim()})) {
+                if (c.moveToFirst()) {
+                    meta.put("group_type", sanitizeGroupType(c.getString(0)));
+                    meta.put("icon", c.isNull(1) ? "" : c.getString(1));
+                    meta.put("trip_start", c.isNull(2) ? "" : c.getString(2));
+                    meta.put("trip_end", c.isNull(3) ? "" : c.getString(3));
+                }
+            }
+        } catch (Exception ignored) {}
+        return meta;
+    }
+
+    private Map<String, JSONObject> getAllGroupMetaMap(SQLiteDatabase db) {
+        Map<String, JSONObject> map = new HashMap<>();
+        ensureChatAndInviteTables(db);
+        try (Cursor c = db.rawQuery("SELECT group_id, group_type, icon, trip_start, trip_end FROM group_meta", null)) {
+            while (c.moveToNext()) {
+                try {
+                    JSONObject meta = new JSONObject();
+                    String gid = c.getString(0);
+                    meta.put("group_type", sanitizeGroupType(c.getString(1)));
+                    meta.put("icon", c.isNull(2) ? "" : c.getString(2));
+                    meta.put("trip_start", c.isNull(3) ? "" : c.getString(3));
+                    meta.put("trip_end", c.isNull(4) ? "" : c.getString(4));
+                    map.put(gid, meta);
+                } catch (Exception ignored) {}
+            }
+        } catch (Exception ignored) {}
+        return map;
+    }
+
     public JSONArray listGroupIdsAndMeta() {
         SQLiteDatabase db = getReadableDatabase();
         ensureGroupColumns(db);
@@ -924,6 +1019,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         SQLiteDatabase db = getReadableDatabase();
         ensureGroupColumns(db);
         Set<String> archivedIds = getArchivedGroupIds(db);
+        Map<String, JSONObject> metaByGroup = getAllGroupMetaMap(db);
 
         Map<String, JSONArray> membersByGroup = new HashMap<>();
         Map<String, Map<String, Double>> balancesByGroup = new HashMap<>();
@@ -1022,6 +1118,11 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                 g.put("created_by", c.getString(c.getColumnIndexOrThrow("created_by")));
                 g.put("created_at", c.getString(c.getColumnIndexOrThrow("created_at")));
                 g.put("archived", archivedIds.contains(gid));
+                JSONObject meta = metaByGroup.get(gid);
+                g.put("group_type", meta != null ? meta.optString("group_type", "other") : "other");
+                g.put("icon", meta != null ? meta.optString("icon", "") : "");
+                g.put("trip_start", meta != null ? meta.optString("trip_start", "") : "");
+                g.put("trip_end", meta != null ? meta.optString("trip_end", "") : "");
                 int idxHlc = c.getColumnIndex("updated_hlc");
                 if (idxHlc >= 0) {
                     g.put("updated_hlc", c.getString(idxHlc));
@@ -1071,6 +1172,11 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                 if (idxHlc >= 0) {
                     obj.put("updated_hlc", c.getString(idxHlc));
                 }
+                JSONObject meta = getGroupMeta(groupId);
+                obj.put("group_type", meta.optString("group_type", "other"));
+                obj.put("icon", meta.optString("icon", ""));
+                obj.put("trip_start", meta.optString("trip_start", ""));
+                obj.put("trip_end", meta.optString("trip_end", ""));
             }
         } catch (Exception ignored) {
         } finally {
@@ -3005,6 +3111,14 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                 archivedArr.put(agid);
             }
             backup.put("archived_groups", archivedArr);
+
+            JSONArray metaArr = new JSONArray();
+            for (Map.Entry<String, JSONObject> entry : getAllGroupMetaMap(db).entrySet()) {
+                JSONObject mo = new JSONObject(entry.getValue().toString());
+                mo.put("group_id", entry.getKey());
+                metaArr.put(mo);
+            }
+            backup.put("group_meta", metaArr);
         } catch (Exception ignored) {}
         return backup;
     }
@@ -3069,6 +3183,19 @@ public class DatabaseHelper extends SQLiteOpenHelper {
             if (archArr != null) {
                 for (int i = 0; i < archArr.length(); i++) {
                     setGroupArchived(archArr.optString(i, ""), true);
+                }
+            }
+            JSONArray metaArr = backup.optJSONArray("group_meta");
+            if (metaArr != null) {
+                for (int i = 0; i < metaArr.length(); i++) {
+                    JSONObject mo = metaArr.getJSONObject(i);
+                    setGroupMeta(
+                            mo.optString("group_id", ""),
+                            mo.optString("group_type", "other"),
+                            mo.optString("icon", ""),
+                            mo.optString("trip_start", ""),
+                            mo.optString("trip_end", "")
+                    );
                 }
             }
             sActivityBackfilled = false;

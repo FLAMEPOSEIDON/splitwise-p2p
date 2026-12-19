@@ -85,12 +85,45 @@
       </section>
 
       <!-- Section Actions -->
-      <div class="section-header">
-        <h2 class="section-title">Your Groups</h2>
+      <div class="section-header" style="position: relative;">
+        <div style="display: flex; align-items: center; gap: 8px;">
+          <h2 class="section-title">Your Groups</h2>
+          <div class="home-filter-dropdown-wrap" id="home-balance-filter-wrap">
+            <button type="button" class="btn-home-filter" id="btn-home-balance-filter" aria-label="Filter groups" aria-expanded="false" title="Filter groups by balance">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                <line x1="4" y1="6" x2="20" y2="6"></line>
+                <circle cx="9" cy="6" r="2" fill="var(--bg-body)"></circle>
+                <line x1="4" y1="12" x2="20" y2="12"></line>
+                <circle cx="15" cy="12" r="2" fill="var(--bg-body)"></circle>
+                <line x1="4" y1="18" x2="20" y2="18"></line>
+                <circle cx="10" cy="18" r="2" fill="var(--bg-body)"></circle>
+              </svg>
+              <span class="home-filter-dot" id="home-balance-filter-dot" style="display: none;"></span>
+            </button>
+            <div class="home-filter-menu" id="home-balance-filter-menu" role="menu">
+              <button type="button" class="home-filter-option active" data-balance-filter="ALL" role="menuitemradio" aria-checked="true">
+                <span class="home-filter-radio"></span>
+                <span>All groups</span>
+              </button>
+              <button type="button" class="home-filter-option" data-balance-filter="OUTSTANDING" role="menuitemradio" aria-checked="false">
+                <span class="home-filter-radio"></span>
+                <span>Outstanding balances</span>
+              </button>
+              <button type="button" class="home-filter-option" data-balance-filter="YOU_OWE" role="menuitemradio" aria-checked="false">
+                <span class="home-filter-radio"></span>
+                <span>Groups you owe</span>
+              </button>
+              <button type="button" class="home-filter-option" data-balance-filter="OWED_TO_YOU" role="menuitemradio" aria-checked="false">
+                <span class="home-filter-radio"></span>
+                <span>Groups that owe you</span>
+              </button>
+            </div>
+          </div>
+        </div>
         <div class="section-actions" style="display: flex; gap: 8px;">
-          <button class="btn btn-secondary btn-sm" id="btn-import-csv-home" onclick="openModal('modal-import-csv')" title="Import Splitwise CSV">📥 Import CSV</button>
+          <button class="btn btn-secondary btn-sm" id="btn-import-csv-home" onclick="openModal('modal-import-csv')" title="Import Splitwise CSV">📥 Import</button>
           <button class="btn btn-secondary btn-sm" id="btn-join-group-modal" onclick="openModal('modal-join-group')">+ Join</button>
-          <button class="btn btn-primary btn-sm" id="btn-create-group-modal" onclick="openModal('modal-create-group')">+ New Group</button>
+          <button class="btn btn-primary btn-sm" id="btn-create-group-modal" onclick="openModal('modal-create-group')">+ New</button>
         </div>
       </div>
 
@@ -215,19 +248,25 @@
 
       <div class="group-header-card">
         <div class="group-title-row">
-          <div style="display: flex; align-items: center; gap: 8px;">
-            <h2 class="section-title" id="detail-group-name" style="margin-bottom: 0;">Group Name</h2>
-            <button class="btn-icon-tiny" id="btn-rename-title-pencil" onclick="openRenameGroupModal()" title="Rename this group" style="background: none; border: none; cursor: pointer; font-size: 0.95rem; color: var(--text-muted); padding: 4px;">✏️</button>
+          <div style="display: flex; align-items: center; gap: 10px; min-width: 0;">
+            <div class="group-avatar type-other detail-group-avatar" id="detail-group-avatar">🧾</div>
+            <div style="min-width: 0;">
+              <div style="display: flex; align-items: center; gap: 6px;">
+                <h2 class="section-title" id="detail-group-name" style="margin-bottom: 0;">Group Name</h2>
+                <button class="btn-icon-tiny" id="btn-rename-title-pencil" onclick="openRenameGroupModal()" title="Customize this group" style="background: none; border: none; cursor: pointer; font-size: 0.95rem; color: var(--text-muted); padding: 4px;">✏️</button>
+              </div>
+              <div class="group-trip-date-pill" id="detail-group-dates" style="display: none;"></div>
+            </div>
           </div>
           <span class="group-id-badge" id="detail-group-id" title="Tap to copy Group ID">ID: ...</span>
         </div>
         <div class="hero-subtitle" id="detail-group-meta">0 members • Total spend: ₹0.00</div>
         <div class="hero-balance zero" id="detail-group-balance" style="font-size: 1.5rem; margin-top: 10px;">₹0.00</div>
 
-        <!-- Group Quick Actions: Rename, QR, Import, Export -->
+        <!-- Group Quick Actions: Customize, QR, Import, Export -->
         <div class="group-action-row">
           <button class="btn-action-pill" id="btn-rename-group" onclick="openRenameGroupModal()" style="color: var(--primary); border-color: rgba(16, 185, 129, 0.4);">
-            <span>✏️ Rename</span>
+            <span>🎨 Customize</span>
           </button>
           <button class="btn-action-pill" id="btn-show-group-qr" onclick="openModal('modal-group-qr')" style="color: var(--cyan); border-color: var(--cyan);">
             <span>📱 Show QR</span>
@@ -264,9 +303,27 @@
             <div class="filter-chip active" data-cat="ALL">All</div>
             <div class="filter-chip" data-cat="Groceries">🥦 Groceries</div>
             <div class="filter-chip" data-cat="Dining out">🍔 Dining out</div>
+            <div class="filter-chip" data-cat="Drinks / Coffee">☕ Drinks</div>
             <div class="filter-chip" data-cat="Rent">🏠 Rent</div>
+            <div class="filter-chip" data-cat="Electricity">⚡ Electricity</div>
+            <div class="filter-chip" data-cat="Internet / Wi-Fi">📶 Wi-Fi</div>
+            <div class="filter-chip" data-cat="Water">💧 Water</div>
+            <div class="filter-chip" data-cat="Gas">🔥 Gas</div>
+            <div class="filter-chip" data-cat="Maid / Cook">👩‍🍳 Maid/Cook</div>
             <div class="filter-chip" data-cat="Household supplies">🧻 Household</div>
             <div class="filter-chip" data-cat="Cleaning">🧹 Cleaning</div>
+            <div class="filter-chip" data-cat="Laundry">🧺 Laundry</div>
+            <div class="filter-chip" data-cat="Transportation">🚗 Transport</div>
+            <div class="filter-chip" data-cat="Fuel">⛽ Fuel</div>
+            <div class="filter-chip" data-cat="Hotel / Stay">🏨 Stay</div>
+            <div class="filter-chip" data-cat="Flights / Train">✈️ Travel</div>
+            <div class="filter-chip" data-cat="Shopping">🛍️ Shopping</div>
+            <div class="filter-chip" data-cat="Entertainment">🎬 Fun</div>
+            <div class="filter-chip" data-cat="Medical">🏥 Medical</div>
+            <div class="filter-chip" data-cat="Subscriptions">📱 Subs</div>
+            <div class="filter-chip" data-cat="Utilities">💡 Utilities</div>
+            <div class="filter-chip" data-cat="Maintenance / Repair">🔧 Repair</div>
+            <div class="filter-chip" data-cat="Gifts">🎁 Gifts</div>
             <div class="filter-chip" data-cat="General">🧾 General</div>
             <div class="filter-chip" data-cat="Payment">🤝 Payments</div>
           </div>
@@ -688,14 +745,35 @@
           <select class="form-select" id="exp-category">
             <option value="General">🧾 General</option>
             <option value="Payment">🤝 Payment / Settlement</option>
-            <option value="Groceries">🥦 Groceries</option>
-            <option value="Dining out">🍔 Dining out</option>
-            <option value="Rent">🏠 Rent</option>
-            <option value="Household supplies">🧻 Household supplies</option>
-            <option value="Cleaning">🧹 Cleaning</option>
-            <option value="Utilities">💡 Utilities</option>
-            <option value="Transportation">🚗 Transportation</option>
-            <option value="Entertainment">🎬 Entertainment</option>
+            <optgroup label="Food &amp; Everyday">
+              <option value="Groceries">🥦 Groceries</option>
+              <option value="Dining out">🍔 Dining out</option>
+              <option value="Drinks / Coffee">☕ Drinks / Coffee</option>
+              <option value="Shopping">🛍️ Shopping</option>
+              <option value="Entertainment">🎬 Entertainment</option>
+              <option value="Medical">🏥 Medical</option>
+              <option value="Gifts">🎁 Gifts</option>
+            </optgroup>
+            <optgroup label="Home &amp; Bills">
+              <option value="Rent">🏠 Rent</option>
+              <option value="Electricity">⚡ Electricity</option>
+              <option value="Water">💧 Water</option>
+              <option value="Gas">🔥 Gas</option>
+              <option value="Internet / Wi-Fi">📶 Internet / Wi-Fi</option>
+              <option value="Utilities">💡 Utilities</option>
+              <option value="Maid / Cook">👩‍🍳 Maid / Cook</option>
+              <option value="Household supplies">🧻 Household supplies</option>
+              <option value="Cleaning">🧹 Cleaning</option>
+              <option value="Laundry">🧺 Laundry</option>
+              <option value="Maintenance / Repair">🔧 Maintenance / Repair</option>
+              <option value="Subscriptions">📱 Subscriptions</option>
+            </optgroup>
+            <optgroup label="Travel &amp; Trip">
+              <option value="Transportation">🚗 Transportation</option>
+              <option value="Fuel">⛽ Fuel</option>
+              <option value="Hotel / Stay">🏨 Hotel / Stay</option>
+              <option value="Flights / Train">✈️ Flights / Train</option>
+            </optgroup>
           </select>
         </div>
 
@@ -824,11 +902,71 @@
         <button class="btn-close" data-close="modal-create-group">&times;</button>
       </div>
       <form id="form-create-group">
-        <div class="form-group">
-          <label class="form-label">Group Name</label>
-          <input type="text" class="form-input" id="create-group-name" placeholder="e.g. Goa Trip, Roommates, Flat Expenses" required>
+        <div class="group-customize-header">
+          <button type="button" class="group-icon-picker-btn type-other" id="create-group-icon-btn" title="Choose group icon or emoji" aria-label="Choose group icon">
+            <span id="create-group-icon-preview">🧾</span>
+            <span class="group-icon-edit-dot">+</span>
+          </button>
+          <div class="form-group" style="flex: 1; min-width: 0; margin-bottom: 0;">
+            <label class="form-label" for="create-group-name">Group Name</label>
+            <input type="text" class="form-input" id="create-group-name" placeholder="e.g. Goa Trip, Flat Noida" required>
+          </div>
         </div>
-        <div class="form-group">
+
+        <div class="emoji-picker-tray" id="create-group-emoji-picker" style="display: none;">
+          <div class="emoji-custom-row">
+            <input type="text" class="form-input" id="create-group-custom-emoji" placeholder="Type any emoji…" maxlength="8" autocomplete="off">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-create-emoji-reset">Default</button>
+          </div>
+          <div class="emoji-grid" id="create-group-emoji-grid"></div>
+        </div>
+
+        <div class="form-group" style="margin-top: 14px;">
+          <label class="form-label">Type</label>
+          <div class="group-type-grid" id="create-group-type-grid">
+            <button type="button" class="group-type-card" data-group-type="trip">
+              <span class="group-type-icon">✈️</span>
+              <span class="group-type-label">Trip</span>
+            </button>
+            <button type="button" class="group-type-card" data-group-type="home">
+              <span class="group-type-icon">🏠</span>
+              <span class="group-type-label">Home</span>
+            </button>
+            <button type="button" class="group-type-card" data-group-type="couple">
+              <span class="group-type-icon">❤️</span>
+              <span class="group-type-label">Couple</span>
+            </button>
+            <button type="button" class="group-type-card active" data-group-type="other">
+              <span class="group-type-icon">🧾</span>
+              <span class="group-type-label">Other</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="trip-dates-section" id="create-trip-dates-section" style="display: none;">
+          <div class="trip-dates-toggle-row">
+            <div>
+              <div class="trip-dates-title">Add trip dates</div>
+              <div class="trip-dates-sub">Track start &amp; end dates on your home cards</div>
+            </div>
+            <label class="toggle-switch" aria-label="Add trip dates">
+              <input type="checkbox" id="create-trip-dates-toggle">
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <div class="trip-dates-inputs" id="create-trip-dates-inputs" style="display: none;">
+            <div class="form-group" style="flex: 1; margin-bottom: 0;">
+              <label class="form-label" for="create-trip-start">Start</label>
+              <input type="date" class="form-input" id="create-trip-start">
+            </div>
+            <div class="form-group" style="flex: 1; margin-bottom: 0;">
+              <label class="form-label" for="create-trip-end">End</label>
+              <input type="date" class="form-input" id="create-trip-end">
+            </div>
+          </div>
+        </div>
+
+        <div class="form-group" style="margin-top: 12px;">
           <label class="form-label">Your Name</label>
           <input type="text" class="form-input" id="create-your-name" placeholder="e.g. Chandan" required>
         </div>
@@ -1095,10 +1233,10 @@
         </button>
 
         <button type="button" class="sheet-action-item" id="btn-sheet-rename">
-          <span class="sheet-action-icon">✏️</span>
+          <span class="sheet-action-icon">🎨</span>
           <div class="sheet-action-text">
-            <div class="sheet-action-label">Rename Group</div>
-            <div class="sheet-action-sub">Change group name and sync with all members</div>
+            <div class="sheet-action-label">Customize Group</div>
+            <div class="sheet-action-sub">Change name, type, emoji icon, or trip dates</div>
           </div>
         </button>
 
@@ -1137,22 +1275,79 @@
     </div>
   </div>
 
-  <!-- MODAL: Rename Group -->
+  <!-- MODAL: Customize Group (Name, Type, Emoji Icon, Trip Dates) -->
   <div class="modal-overlay" id="modal-rename-group">
     <div class="modal-content">
       <div class="modal-header">
-        <h3 class="modal-title">Rename Group</h3>
+        <h3 class="modal-title">Customize group</h3>
         <button class="btn-close" data-close="modal-rename-group">&times;</button>
       </div>
       <form id="form-rename-group">
-        <div class="form-group">
-          <label class="form-label">New Group Name</label>
-          <input type="text" class="form-input" id="input-rename-group-name" placeholder="e.g. Flat Expenses, Goa Trip" required autocomplete="off">
+        <div class="group-customize-header">
+          <button type="button" class="group-icon-picker-btn type-other" id="edit-group-icon-btn" title="Choose group icon or emoji" aria-label="Choose group icon">
+            <span id="edit-group-icon-preview">🧾</span>
+            <span class="group-icon-edit-dot">+</span>
+          </button>
+          <div class="form-group" style="flex: 1; min-width: 0; margin-bottom: 0;">
+            <label class="form-label" for="input-rename-group-name">Group name</label>
+            <input type="text" class="form-input" id="input-rename-group-name" placeholder="e.g. Flat Noida, Goa Trip" required autocomplete="off">
+          </div>
         </div>
-        <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 14px; line-height: 1.4;">
-          ⚡ The updated name will instantly sync to all group members across Wi-Fi & Quick Share mesh!
-        </p>
-        <button type="submit" class="btn btn-primary btn-block">Update & Sync with All Members</button>
+
+        <div class="emoji-picker-tray" id="edit-group-emoji-picker" style="display: none;">
+          <div class="emoji-custom-row">
+            <input type="text" class="form-input" id="edit-group-custom-emoji" placeholder="Type any emoji…" maxlength="8" autocomplete="off">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-edit-emoji-reset">Default</button>
+          </div>
+          <div class="emoji-grid" id="edit-group-emoji-grid"></div>
+        </div>
+
+        <div class="form-group" style="margin-top: 14px;">
+          <label class="form-label">Type</label>
+          <div class="group-type-grid" id="edit-group-type-grid">
+            <button type="button" class="group-type-card" data-group-type="trip">
+              <span class="group-type-icon">✈️</span>
+              <span class="group-type-label">Trip</span>
+            </button>
+            <button type="button" class="group-type-card" data-group-type="home">
+              <span class="group-type-icon">🏠</span>
+              <span class="group-type-label">Home</span>
+            </button>
+            <button type="button" class="group-type-card" data-group-type="couple">
+              <span class="group-type-icon">❤️</span>
+              <span class="group-type-label">Couple</span>
+            </button>
+            <button type="button" class="group-type-card" data-group-type="other">
+              <span class="group-type-icon">🧾</span>
+              <span class="group-type-label">Other</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="trip-dates-section" id="edit-trip-dates-section" style="display: none;">
+          <div class="trip-dates-toggle-row">
+            <div>
+              <div class="trip-dates-title">Add trip dates</div>
+              <div class="trip-dates-sub">Track start &amp; end dates on your home cards</div>
+            </div>
+            <label class="toggle-switch" aria-label="Add trip dates">
+              <input type="checkbox" id="edit-trip-dates-toggle">
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+          <div class="trip-dates-inputs" id="edit-trip-dates-inputs" style="display: none;">
+            <div class="form-group" style="flex: 1; margin-bottom: 0;">
+              <label class="form-label" for="edit-trip-start">Start</label>
+              <input type="date" class="form-input" id="edit-trip-start">
+            </div>
+            <div class="form-group" style="flex: 1; margin-bottom: 0;">
+              <label class="form-label" for="edit-trip-end">End</label>
+              <input type="date" class="form-input" id="edit-trip-end">
+            </div>
+          </div>
+        </div>
+
+        <button type="submit" class="btn btn-primary btn-block" style="margin-top: 14px;">Save Changes</button>
       </form>
     </div>
   </div>

@@ -402,8 +402,17 @@ class WebServer {
         const memberName = body.yourName || this.deviceName;
         const initialMembers = Array.isArray(body.initialMembers) ? body.initialMembers : [];
         const group = expenses.createGroup(body.name, this.deviceId, memberName, initialMembers);
+        if (body.meta && typeof body.meta === 'object') {
+          expenses.setGroupMeta(
+            group.id,
+            body.meta.groupType || body.meta.group_type || 'other',
+            body.meta.icon || '',
+            body.meta.tripStart || body.meta.trip_start || '',
+            body.meta.tripEnd || body.meta.trip_end || ''
+          );
+        }
         this.broadcastUpdate('GROUP_CREATED', { groupId: group.id });
-        sendJson(201, group);
+        sendJson(201, expenses.getGroup(group.id) || group);
       });
       return;
     }
@@ -471,6 +480,28 @@ class WebServer {
         balances,
         settlements,
         simplifiedSettlements,
+      });
+      return;
+    }
+
+    // PUT /api/groups/:id/meta (Customize group type, icon, and trip dates)
+    const groupMetaMatch = pathname.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/meta$/);
+    if (groupMetaMatch && req.method === 'PUT') {
+      const groupId = groupMetaMatch[1];
+      parseBody((err, body) => {
+        if (err || !body) {
+          sendJson(400, { error: 'Invalid payload' });
+          return;
+        }
+        const meta = expenses.setGroupMeta(
+          groupId,
+          body.groupType || body.group_type || 'other',
+          body.icon || '',
+          body.tripStart || body.trip_start || '',
+          body.tripEnd || body.trip_end || ''
+        );
+        this.broadcastUpdate('GROUP_UPDATED', { groupId });
+        sendJson(200, { success: true, ...meta });
       });
       return;
     }

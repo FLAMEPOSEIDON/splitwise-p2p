@@ -161,6 +161,17 @@ db.exec(`
 `);
 
 db.exec(`
+  CREATE TABLE IF NOT EXISTS group_meta (
+    group_id TEXT PRIMARY KEY,
+    group_type TEXT NOT NULL DEFAULT 'other',
+    icon TEXT NOT NULL DEFAULT '',
+    trip_start TEXT NOT NULL DEFAULT '',
+    trip_end TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+  );
+`);
+
+db.exec(`
   CREATE TABLE IF NOT EXISTS recurring_expenses (
     id TEXT PRIMARY KEY,
     group_id TEXT NOT NULL,

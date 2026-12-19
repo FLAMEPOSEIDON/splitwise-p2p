@@ -1475,6 +1475,19 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         }
 
         @JavascriptInterface
+        public String setGroupMeta(String groupId, String groupType, String icon, String tripStart, String tripEnd) {
+            dbHelper.setGroupMeta(groupId, groupType, icon, tripStart, tripEnd);
+            notifyWebView("DATA_MERGED");
+            try {
+                JSONObject res = dbHelper.getGroupMeta(groupId);
+                res.put("success", true);
+                return res.toString();
+            } catch (Exception e) {
+                return "{\"success\":true}";
+            }
+        }
+
+        @JavascriptInterface
         public String addRecurringExpense(String groupId, String desc, double amount, String paidBy, String splitJson, String category, String frequency, String firstDueDate) {
             try {
                 JSONArray splitArr = new JSONArray(splitJson);
