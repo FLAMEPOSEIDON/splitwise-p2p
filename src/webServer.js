@@ -400,7 +400,8 @@ class WebServer {
           return;
         }
         const memberName = body.yourName || this.deviceName;
-        const group = expenses.createGroup(body.name, this.deviceId, memberName);
+        const initialMembers = Array.isArray(body.initialMembers) ? body.initialMembers : [];
+        const group = expenses.createGroup(body.name, this.deviceId, memberName, initialMembers);
         this.broadcastUpdate('GROUP_CREATED', { groupId: group.id });
         sendJson(201, group);
       });

@@ -245,6 +245,9 @@ const el = {
   formCreateGroup: document.getElementById('form-create-group'),
   createGroupName: document.getElementById('create-group-name'),
   createYourName: document.getElementById('create-your-name'),
+  createGuestNameInput: document.getElementById('create-guest-name-input'),
+  btnAddCreateGuest: document.getElementById('btn-add-create-guest'),
+  createGroupGuestList: document.getElementById('create-group-guest-list'),
 
   modalJoinGroup: document.getElementById('modal-join-group'),
   formJoinGroup: document.getElementById('form-join-group'),
@@ -422,6 +425,7 @@ function openModal(modalId) {
   const curName = (state.info && state.info.deviceName) || localStorage.getItem('splitwise_p2p_registered_name') || '';
   if (modalId === 'modal-create-group') {
     populateCreateGroupNearbyPeers();
+    if (typeof resetCreateGroupGuests === 'function') resetCreateGroupGuests();
     if (el.createYourName && curName) el.createYourName.value = curName;
   } else if (modalId === 'modal-join-group') {
     if (el.joinYourName && curName) el.joinYourName.value = curName;
@@ -3172,19 +3176,22 @@ function renderMembersList(members, groupId) {
         const baseName = isMe && myDevName ? myDevName : m.name;
         const isDup = (nameCounts[(baseName || '').trim().toLowerCase()] || 0) > 1;
         const displayName = (!isMe && isDup && m.device_id) ? `${baseName} • ${m.device_id.slice(0, 4)}` : baseName;
-        const isPlaceholder = !isMe && (!m.device_id || m.device_id.startsWith('dev_') || m.device_id.startsWith('offline_'));
+        const isGuestSlot = !isMe && Boolean(m.device_id && m.device_id.startsWith('offline_'));
+        const isPlaceholder = !isMe && (!m.device_id || m.device_id.startsWith('dev_') || isGuestSlot);
         const matchedPeer = !isMe && m.device_id ? peers.find((p) => p.deviceId === m.device_id) : null;
         const peerFlags = getPeerPresenceInfo(matchedPeer);
         const onlinePill = peerFlags.isOnline
           ? `<span class="peer-tech-badge cloud-online" style="margin-left: 6px;">🟢 Online</span>`
           : (peerFlags.isCloud ? `<span class="peer-tech-badge cloud-offline" style="margin-left: 6px;">⚪ Offline</span>` : '');
+        const guestBadge = isGuestSlot ? '<span class="guest-member-badge">Guest</span>' : '';
+        const slotLabel = isGuestSlot ? ' • guest' : (isPlaceholder ? ' • offline slot' : '');
         return `
     <div class="member-item" style="justify-content: space-between;">
       <div style="display: flex; align-items: center; gap: 12px;">
         <div class="member-avatar">${escapeHtml((displayName || 'M')[0]).toUpperCase()}</div>
         <div>
-          <div class="member-name">${escapeHtml(displayName)} ${isMe ? '<span style="font-size:0.75rem; color:var(--primary); font-weight:700;">(You)</span>' : ''}${onlinePill}</div>
-          <div style="font-size: 0.75rem; color: var(--text-dim); font-family: monospace;">Device: ${(m.device_id || 'local').slice(0, 8)}${isPlaceholder ? ' • offline slot' : ''}</div>
+          <div class="member-name">${escapeHtml(displayName)} ${isMe ? '<span style="font-size:0.75rem; color:var(--primary); font-weight:700;">(You)</span>' : ''}${guestBadge}${onlinePill}</div>
+          <div style="font-size: 0.75rem; color: var(--text-dim); font-family: monospace;">Device: ${(m.device_id || 'local').slice(0, 8)}${slotLabel}</div>
         </div>
       </div>
       ${isPlaceholder ? `<button type="button" class="btn btn-secondary btn-sm btn-claim-member" data-group-id="${escapeHtml(groupId)}" data-member-id="${escapeHtml(m.id)}" data-member-name="${escapeHtml(m.name)}" style="font-size: 0.72rem; padding: 4px 8px;">🔗 This is me</button>` : ''}
@@ -4595,10 +4602,102 @@ function populateCreateGroupNearbyPeers() {
 }
 window.populateCreateGroupNearbyPeers = populateCreateGroupNearbyPeers;
 
+let pendingCreateGuests = [];
+
+function generateGuestDeviceId() {
+  if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+    return `offline_${window.crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`;
+  }
+  if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(5);
+    window.crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    return `offline_${hex}`;
+  }
+  return `offline_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function renderCreateGroupGuests() {
+  if (!el.createGroupGuestList) return;
+  if (pendingCreateGuests.length === 0) {
+    el.createGroupGuestList.innerHTML = '';
+    return;
+  }
+  el.createGroupGuestList.innerHTML = pendingCreateGuests
+    .map((guest, idx) => `
+      <span class="guest-chip">
+        <span class="guest-chip-name">${escapeHtml(guest.name)}</span>
+        <button type="button" class="guest-chip-remove" data-remove-guest-idx="${idx}" aria-label="Remove ${escapeHtml(guest.name)}">&times;</button>
+      </span>
+    `)
+    .join('');
+}
+
+function resetCreateGroupGuests() {
+  pendingCreateGuests = [];
+  if (el.createGuestNameInput) el.createGuestNameInput.value = '';
+  renderCreateGroupGuests();
+}
+window.resetCreateGroupGuests = resetCreateGroupGuests;
+
+function addCreateGroupGuest(silentWhenEmpty = false) {
+  if (!el.createGuestNameInput) return false;
+  const rawName = el.createGuestNameInput.value.trim();
+  if (!rawName) {
+    if (!silentWhenEmpty) showToast('Enter a guest name first');
+    return false;
+  }
+  const lower = rawName.toLowerCase();
+  if (pendingCreateGuests.some((g) => g.name.toLowerCase() === lower)) {
+    if (!silentWhenEmpty) showToast(`Guest "${rawName}" is already added`);
+    el.createGuestNameInput.value = '';
+    return false;
+  }
+  pendingCreateGuests.push({
+    name: rawName,
+    deviceId: generateGuestDeviceId(),
+    isGuest: true,
+  });
+  el.createGuestNameInput.value = '';
+  renderCreateGroupGuests();
+  triggerHaptic();
+  return true;
+}
+
+safeOn(el.btnAddCreateGuest, 'click', () => {
+  addCreateGroupGuest(false);
+  if (el.createGuestNameInput) el.createGuestNameInput.focus();
+});
+
+if (el.createGuestNameInput) {
+  el.createGuestNameInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      addCreateGroupGuest(false);
+    }
+  });
+}
+
+if (el.createGroupGuestList) {
+  el.createGroupGuestList.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-remove-guest-idx]');
+    if (!btn) return;
+    const idx = parseInt(btn.dataset.removeGuestIdx, 10);
+    if (!isNaN(idx) && idx >= 0 && idx < pendingCreateGuests.length) {
+      pendingCreateGuests.splice(idx, 1);
+      renderCreateGroupGuests();
+      triggerHaptic();
+    }
+  });
+}
+
 safeOn(el.formCreateGroup, 'submit', async (e) => {
   e.preventDefault();
   const name = el.createGroupName.value.trim();
   const yourName = el.createYourName.value.trim();
+
+  // Auto-add a guest if the user typed a name and tapped Create Group directly
+  addCreateGroupGuest(true);
 
   const selectedPeers = [];
   document.querySelectorAll('input[name="createGroupPeer"]:checked').forEach((cb) => {
@@ -4607,24 +4706,36 @@ safeOn(el.formCreateGroup, 'submit', async (e) => {
     } catch (_) {}
   });
 
+  const guestsToAdd = pendingCreateGuests.map((g) => ({
+    name: g.name,
+    deviceId: g.deviceId,
+    isGuest: true,
+  }));
+  const initialMembers = [...selectedPeers, ...guestsToAdd];
+
   closeModal('modal-create-group');
   const res = await fetchApi('/api/groups', {
     method: 'POST',
-    body: JSON.stringify({ name, yourName, initialMembers: selectedPeers }),
+    body: JSON.stringify({ name, yourName, initialMembers }),
   });
 
   if (res && res.id) {
-    const memberMsg = selectedPeers.length > 0 ? ` with ${selectedPeers.length + 1} members` : '';
+    resetCreateGroupGuests();
+    if (el.createGroupName) el.createGroupName.value = '';
+    const totalCount = initialMembers.length + 1;
+    const guestNote = guestsToAdd.length > 0 ? ` (${guestsToAdd.length} guest${guestsToAdd.length === 1 ? '' : 's'})` : '';
+    const memberMsg = initialMembers.length > 0 ? ` with ${totalCount} members${guestNote}` : '';
     showToast(`Group "${name}" created${memberMsg}!`);
     await refreshData();
     openGroupDetail(res.id);
 
-    // Send instant invite to all selected nearby peers
+    // Send instant invite to real nearby peers only (skip guest/offline slots)
     for (const p of selectedPeers) {
-      if (p.deviceId) {
+      const devId = p.deviceId || '';
+      if (devId && !p.isGuest && !devId.startsWith('offline_') && !devId.startsWith('dev_')) {
         fetchApi(`/api/groups/${res.id}/invite`, {
           method: 'POST',
-          body: JSON.stringify({ groupName: name, targetDeviceId: p.deviceId }),
+          body: JSON.stringify({ groupName: name, targetDeviceId: devId }),
         });
       }
     }
@@ -4704,8 +4815,10 @@ async function previewJoinGroupInCloud() {
         el.joinClaimMemberSelect.innerHTML =
           '<option value="">➕ Join as a new member</option>' +
           claimable.map((m) => {
-            const isOfflineSlot = !m.device_id || m.device_id.startsWith('dev_') || m.device_id.startsWith('offline_');
-            return `<option value="${escapeHtml(m.id)}">🔗 I am ${escapeHtml(m.name)}${isOfflineSlot ? ' (offline slot)' : ''}</option>`;
+            const isGuestSlot = Boolean(m.device_id && m.device_id.startsWith('offline_'));
+            const isOfflineSlot = !m.device_id || m.device_id.startsWith('dev_') || isGuestSlot;
+            const slotSuffix = isGuestSlot ? ' (guest)' : (isOfflineSlot ? ' (offline slot)' : '');
+            return `<option value="${escapeHtml(m.id)}">🔗 I am ${escapeHtml(m.name)}${slotSuffix}</option>`;
           }).join('');
         el.joinClaimMemberWrap.style.display = 'block';
       } else {

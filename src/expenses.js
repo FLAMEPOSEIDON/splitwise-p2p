@@ -32,8 +32,9 @@ function createGroup(name, deviceId, memberName, initialMembers = []) {
 
   if (Array.isArray(initialMembers)) {
     for (const m of initialMembers) {
-      if (m && m.name) {
-        addMember(groupId, m.name, m.deviceId || null);
+      if (m && m.name && String(m.name).trim()) {
+        const devId = m.deviceId ? String(m.deviceId).trim() : '';
+        addMember(groupId, String(m.name).trim(), devId || null);
       }
     }
   }

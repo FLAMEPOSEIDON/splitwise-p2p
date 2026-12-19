@@ -571,8 +571,8 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                 try {
                     JSONObject m = initialMembers.getJSONObject(i);
                     String mName = m.getString("name");
-                    String mDevId = m.optString("deviceId", null);
-                    addMember(groupId, mName, mDevId);
+                    String mDevId = m.optString("deviceId", "").trim();
+                    addMember(groupId, mName, mDevId.isEmpty() ? null : mDevId);
                 } catch (Exception ignored) {}
             }
         }
@@ -586,7 +586,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     public void upsertMember(String id, String groupId, String name, String deviceId, String joinedAt) {
         SQLiteDatabase db = getWritableDatabase();
         String trimmedName = (name != null && !name.trim().isEmpty()) ? name.trim() : "Unknown";
-        String devId = deviceId != null ? deviceId : "dev_" + UUID.randomUUID().toString().substring(0, 8);
+        String devId = (deviceId != null && !deviceId.trim().isEmpty()) ? deviceId.trim() : "dev_" + UUID.randomUUID().toString().substring(0, 8);
         String jAt = joinedAt != null ? joinedAt : nowIso();
 
         Cursor c = db.rawQuery("SELECT id FROM members WHERE group_id = ? AND device_id = ?",
