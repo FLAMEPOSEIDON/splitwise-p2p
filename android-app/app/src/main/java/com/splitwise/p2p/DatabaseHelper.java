@@ -951,7 +951,6 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         cv.put("trip_end", cleanEnd);
         cv.put("updated_at", nowIso());
         db.insertWithOnConflict("group_meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
-        noteLocalMutation();
     }
 
     public JSONObject getGroupMeta(String groupId) {
@@ -3114,8 +3113,13 @@ public class DatabaseHelper extends SQLiteOpenHelper {
 
             JSONArray metaArr = new JSONArray();
             for (Map.Entry<String, JSONObject> entry : getAllGroupMetaMap(db).entrySet()) {
-                JSONObject mo = new JSONObject(entry.getValue().toString());
+                JSONObject src = entry.getValue();
+                JSONObject mo = new JSONObject();
                 mo.put("group_id", entry.getKey());
+                mo.put("group_type", src.optString("group_type", "other"));
+                mo.put("icon", src.optString("icon", ""));
+                mo.put("trip_start", src.optString("trip_start", ""));
+                mo.put("trip_end", src.optString("trip_end", ""));
                 metaArr.put(mo);
             }
             backup.put("group_meta", metaArr);

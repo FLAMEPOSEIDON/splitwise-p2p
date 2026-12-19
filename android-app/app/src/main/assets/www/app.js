@@ -465,9 +465,11 @@ function openModal(modalId) {
         mc.scrollTop = 0;
       });
     }
-    try {
-      history.pushState({ modal: modalId }, '', '');
-    } catch (_) {}
+    if (!isNativeApp) {
+      try {
+        history.pushState({ modal: modalId }, '', '');
+      } catch (_) {}
+    }
   }
 }
 
@@ -495,21 +497,18 @@ function closeModal(modalId) {
 }
 
 function handleAndroidBack() {
-  // 0. If the nested category picker is open above Add Expense, close only the picker
-  const catPicker = document.getElementById('modal-category-picker');
-  if (catPicker && catPicker.classList.contains('open')) {
-    closeModal('modal-category-picker');
-    return 'handled';
-  }
-
-  // 1. If any modal is currently open, close it!
+  // 1. If any modal is open, close only the top-most modal (respects nested pickers!)
   const openModals = document.querySelectorAll('.modal-overlay.open');
   if (openModals && openModals.length > 0) {
-    openModals.forEach((m) => {
-      resetModalScrollAndFocus(m);
-      m.classList.remove('open');
-    });
-    document.body.classList.remove('modal-open');
+    const catPicker = document.getElementById('modal-category-picker');
+    const topModal = (catPicker && catPicker.classList.contains('open'))
+      ? catPicker
+      : openModals[openModals.length - 1];
+    resetModalScrollAndFocus(topModal);
+    topModal.classList.remove('open');
+    if (!document.querySelector('.modal-overlay.open')) {
+      document.body.classList.remove('modal-open');
+    }
     return 'handled';
   }
 
@@ -566,25 +565,33 @@ function updateFabVisibility() {
 }
 window.updateFabVisibility = updateFabVisibility;
 
+const _cachedMenuTabBtns = Array.from(document.querySelectorAll('.menu-tab-btn'));
+const _cachedBottomNavItems = Array.from(document.querySelectorAll('.bottom-nav .nav-item'));
+const _cachedRootViewEls = {
+  'view-groups': document.getElementById('view-groups'),
+  'view-chat': document.getElementById('view-chat'),
+  'view-activity': document.getElementById('view-activity'),
+  'view-group-detail': document.getElementById('view-group-detail'),
+  'view-menu': document.getElementById('view-menu'),
+};
+const _cachedMenuPaneEls = {
+  'tab-mesh': document.getElementById('view-network'),
+  'tab-mongo': document.getElementById('view-mongo'),
+  'tab-install': document.getElementById('view-cert'),
+  'tab-updates': document.getElementById('view-updates'),
+};
+
 function switchMenuSubTab(subTabId) {
   state.activeMenuSubTab = subTabId;
 
-  document.querySelectorAll('.menu-tab-btn').forEach((btn) => {
-    if (btn.getAttribute('data-subtab') === subTabId) btn.classList.add('active');
-    else btn.classList.remove('active');
-  });
+  for (let i = 0; i < _cachedMenuTabBtns.length; i++) {
+    const btn = _cachedMenuTabBtns[i];
+    btn.classList.toggle('active', btn.getAttribute('data-subtab') === subTabId);
+  }
 
-  const tabPanes = {
-    'tab-mesh': 'view-network',
-    'tab-mongo': 'view-mongo',
-    'tab-install': 'view-cert',
-    'tab-updates': 'view-updates',
-  };
-
-  Object.entries(tabPanes).forEach(([tab, paneId]) => {
-    const pane = document.getElementById(paneId);
+  for (const [tab, pane] of Object.entries(_cachedMenuPaneEls)) {
     if (pane) pane.style.display = tab === subTabId ? 'block' : 'none';
-  });
+  }
 
   if (subTabId === 'tab-mongo') loadMongoStatus();
   if (subTabId === 'tab-updates') checkForUpdates(false);
@@ -596,7 +603,7 @@ function switchMenuSubTab(subTabId) {
   }
   if (subTabId === 'tab-mesh') {
     renderInfo();
-    triggerManualSync();
+    loadInfo();
   }
 }
 window.switchMenuSubTab = switchMenuSubTab;
@@ -663,20 +670,21 @@ function switchView(viewId, isBack = false) {
   document.body.classList.toggle('view-chat-active', viewId === 'view-chat');
 
   const rootViews = ['view-groups', 'view-chat', 'view-activity', 'view-group-detail', 'view-menu'];
-  rootViews.forEach((v) => {
-    const elem = document.getElementById(v);
-    if (elem) {
-      if (v === viewId) {
-        elem.style.display = v === 'view-chat' ? 'flex' : 'block';
+  for (let i = 0; i < rootViews.length; i++) {
+    const v = rootViews[i];
+    const elem = _cachedRootViewEls[v];
+    if (!elem) continue;
+    if (v === viewId) {
+      elem.style.display = v === 'view-chat' ? 'flex' : 'block';
+      if (v !== 'view-chat') {
         elem.classList.remove('view-enter');
-        if (v !== 'view-chat') {
-          requestAnimationFrame(() => elem.classList.add('view-enter'));
-        }
-      } else {
-        elem.style.display = 'none';
+        void elem.offsetWidth;
+        elem.classList.add('view-enter');
       }
+    } else {
+      elem.style.display = 'none';
     }
-  });
+  }
 
   if (viewId === 'view-menu') {
     if (targetSubTab) {
@@ -686,7 +694,7 @@ function switchView(viewId, isBack = false) {
     }
   }
 
-  if (!isBack) {
+  if (!isBack && !isNativeApp) {
     try {
       history.pushState({ view: viewId }, '', '');
     } catch (_) {}
@@ -710,14 +718,11 @@ function switchView(viewId, isBack = false) {
 
   updateFabVisibility();
 
-  document.querySelectorAll('.bottom-nav .nav-item').forEach((item) => {
+  for (let i = 0; i < _cachedBottomNavItems.length; i++) {
+    const item = _cachedBottomNavItems[i];
     const itemTarget = item.getAttribute('data-view');
-    if (itemTarget === viewId || (viewId === 'view-menu' && itemTarget === 'view-menu')) {
-      item.classList.add('active');
-    } else {
-      item.classList.remove('active');
-    }
-  });
+    item.classList.toggle('active', itemTarget === viewId);
+  }
 
   if (viewId !== 'view-chat') {
     window.scrollTo(0, 0);
@@ -1535,14 +1540,22 @@ function getGroupVisual(group) {
   };
 }
 
+const TRIP_SHORT_DATE_FMT = new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'short' });
+const _tripDateCache = new Map();
+
 function formatShortTripDate(ymd) {
   if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(String(ymd))) return '';
-  const [y, m, d] = String(ymd).split('-').map(Number);
+  const key = String(ymd);
+  const cached = _tripDateCache.get(key);
+  if (cached !== undefined) return cached;
+  const [y, m, d] = key.split('-').map(Number);
+  let out = key;
   try {
-    return new Intl.DateTimeFormat('en-IN', { day: 'numeric', month: 'short' }).format(new Date(y, m - 1, d));
-  } catch (_) {
-    return ymd;
-  }
+    out = TRIP_SHORT_DATE_FMT.format(new Date(y, m - 1, d));
+  } catch (_) {}
+  if (_tripDateCache.size > 200) _tripDateCache.clear();
+  _tripDateCache.set(key, out);
+  return out;
 }
 
 function formatTripDateRange(group) {
@@ -1967,9 +1980,8 @@ async function openGroupDetail(groupId) {
   state.totalPickerYear = new Date().getFullYear();
   if (el.expenseSearchInput) el.expenseSearchInput.value = '';
 
-  document.querySelectorAll('.filter-chip').forEach((c) => {
-    if (c.getAttribute('data-cat') === 'ALL') c.classList.add('active');
-    else c.classList.remove('active');
+  document.querySelectorAll('#category-filter-chips .filter-chip').forEach((c) => {
+    c.classList.toggle('active', c.getAttribute('data-cat') === 'ALL');
   });
 
   switchView('view-group-detail');
@@ -4966,16 +4978,19 @@ if (el.expenseSearchInput) {
   });
 }
 
-document.querySelectorAll('.filter-chip').forEach((chip) => {
-  chip.addEventListener('click', () => {
-    document.querySelectorAll('.filter-chip').forEach((c) => c.classList.remove('active'));
+if (el.categoryFilterChips && !el.categoryFilterChips.dataset.delegatedBound) {
+  el.categoryFilterChips.dataset.delegatedBound = '1';
+  el.categoryFilterChips.addEventListener('click', (e) => {
+    const chip = e.target.closest('.filter-chip[data-cat]');
+    if (!chip) return;
+    el.categoryFilterChips.querySelectorAll('.filter-chip').forEach((c) => c.classList.remove('active'));
     chip.classList.add('active');
     state.categoryFilter = chip.getAttribute('data-cat') || 'ALL';
     if (state.currentGroupData) {
       renderExpensesList(state.currentGroupData.expenses || [], state.currentGroupData.members || []);
     }
   });
-});
+}
 
 // -------------------------------------------------------------
 // 13. Create & Join Group Forms & Profile
@@ -7296,7 +7311,7 @@ function setupSwipeTabNavigation() {
       return;
     }
     const target = e.target;
-    if (target && (target.closest('input, textarea, select, [data-no-swipe]') || isInsideHorizontalScroller(target))) {
+    if (target && (target.closest('input, textarea, select, [data-no-swipe], #home-balance-filter-menu') || isInsideHorizontalScroller(target))) {
       startX = null;
       return;
     }
