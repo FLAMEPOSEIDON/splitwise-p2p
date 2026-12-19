@@ -65,10 +65,31 @@ public class HlcClock {
         return String.format(Locale.US, "%015d-%04d-%s", lastPhysical, counter, deviceId);
     }
 
+    private static String normalizeForCompare(String hlc) {
+        if (hlc == null || hlc.isEmpty()) return "";
+        int firstDash = hlc.indexOf('-');
+        if (firstDash <= 0) return hlc;
+        if (firstDash >= 15) return hlc;
+        String prefix = hlc.substring(0, firstDash);
+        boolean allDigits = true;
+        for (int i = 0; i < prefix.length(); i++) {
+            char ch = prefix.charAt(i);
+            if (ch < '0' || ch > '9') {
+                allDigits = false;
+                break;
+            }
+        }
+        if (!allDigits) return hlc;
+        StringBuilder sb = new StringBuilder(15 + hlc.length() - firstDash);
+        for (int i = prefix.length(); i < 15; i++) sb.append('0');
+        sb.append(hlc);
+        return sb.toString();
+    }
+
     public static int compare(String a, String b) {
         if (a == null && b == null) return 0;
         if (a == null) return -1;
         if (b == null) return 1;
-        return a.compareTo(b);
+        return normalizeForCompare(a).compareTo(normalizeForCompare(b));
     }
 }

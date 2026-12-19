@@ -88,9 +88,20 @@ class HybridLogicalClock {
  * Because of the zero-padded format, plain string comparison
  * already gives the correct total order.
  */
+function normalizeHLC(hlc) {
+  if (!hlc || typeof hlc !== 'string') return '';
+  const firstDash = hlc.indexOf('-');
+  if (firstDash <= 0 || firstDash >= 15) return hlc;
+  const prefix = hlc.slice(0, firstDash);
+  if (!/^\d+$/.test(prefix)) return hlc;
+  return prefix.padStart(15, '0') + hlc.slice(firstDash);
+}
+
 function compareHLC(a, b) {
-  if (a < b) return -1;
-  if (a > b) return 1;
+  const na = normalizeHLC(a);
+  const nb = normalizeHLC(b);
+  if (na < nb) return -1;
+  if (na > nb) return 1;
   return 0;
 }
 

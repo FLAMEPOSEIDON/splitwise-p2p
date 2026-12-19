@@ -560,7 +560,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         ensureGroupColumns(db);
         String groupId = UUID.randomUUID().toString();
         String now = nowIso();
-        String hlc = System.currentTimeMillis() + "-0000-" + (deviceId != null ? deviceId : "0000");
+        String hlc = String.format(Locale.US, "%015d-0000-%s", System.currentTimeMillis(), (deviceId != null ? deviceId : "0000"));
 
         ContentValues cv = new ContentValues();
         cv.put("id", groupId);
@@ -791,7 +791,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     public JSONObject renameGroup(HlcClock clock, String groupId, String newName) {
         if (groupId == null || newName == null || newName.trim().isEmpty()) return new JSONObject();
         String trimmedName = newName.trim();
-        String hlc = clock != null ? clock.tick() : (System.currentTimeMillis() + "-0000-0000");
+        String hlc = clock != null ? clock.tick() : String.format(Locale.US, "%015d-0000-0000", System.currentTimeMillis());
         SQLiteDatabase db = getWritableDatabase();
         ensureGroupColumns(db);
 
@@ -936,6 +936,28 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     }
 
     public void setGroupMeta(String groupId, String groupType, String icon, String tripStart, String tripEnd) {
+        setGroupMetaInternal(groupId, groupType, icon, tripStart, tripEnd, true);
+    }
+
+    public boolean upsertGroupMetaFromRemote(String groupId, String groupType, String icon, String tripStart, String tripEnd) {
+        if (groupId == null || groupId.trim().isEmpty()) return false;
+        JSONObject cur = getGroupMeta(groupId);
+        String cleanType = sanitizeGroupType(groupType);
+        String cleanIcon = icon != null ? icon.trim() : "";
+        if (cleanIcon.length() > 16) cleanIcon = cleanIcon.substring(0, 16);
+        String cleanStart = ("trip".equals(cleanType) && tripStart != null) ? tripStart.trim() : "";
+        String cleanEnd = ("trip".equals(cleanType) && tripEnd != null) ? tripEnd.trim() : "";
+        boolean changed = !cleanType.equals(cur.optString("group_type", "other"))
+                || !cleanIcon.equals(cur.optString("icon", ""))
+                || !cleanStart.equals(cur.optString("trip_start", ""))
+                || !cleanEnd.equals(cur.optString("trip_end", ""));
+        if (changed) {
+            setGroupMetaInternal(groupId, cleanType, cleanIcon, cleanStart, cleanEnd, false);
+        }
+        return changed;
+    }
+
+    private void setGroupMetaInternal(String groupId, String groupType, String icon, String tripStart, String tripEnd, boolean isLocalChange) {
         if (groupId == null || groupId.trim().isEmpty()) return;
         SQLiteDatabase db = getWritableDatabase();
         ensureChatAndInviteTables(db);
@@ -952,6 +974,62 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         cv.put("trip_end", cleanEnd);
         cv.put("updated_at", nowIso());
         db.insertWithOnConflict("group_meta", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        if (isLocalChange) {
+            try {
+                ContentValues gcv = new ContentValues();
+                gcv.put("updated_hlc", String.format(Locale.US, "%015d-0000-meta", System.currentTimeMillis()));
+                db.update("groups", gcv, "id = ?", new String[]{groupId.trim()});
+            } catch (Exception ignored) {}
+            noteLocalMutation();
+        }
+    }
+
+    public int repairUnpaddedHlcCheckpoints(String zeroHlc) {
+        int fixed = 0;
+        SQLiteDatabase db = getWritableDatabase();
+        try {
+            // Reset any sync_state checkpoint whose numeric timestamp prefix is shorter than 15 digits
+            List<String[]> badCheckpoints = new ArrayList<>();
+            try (Cursor c = db.rawQuery("SELECT group_id, peer_device_id, last_seen_hlc FROM sync_state", null)) {
+                while (c.moveToNext()) {
+                    String hlc = c.getString(2);
+                    if (hlc != null && hlc.contains("-")) {
+                        int dash = hlc.indexOf('-');
+                        if (dash > 0 && dash < 15) {
+                            badCheckpoints.add(new String[]{c.getString(0), c.getString(1)});
+                        }
+                    }
+                }
+            }
+            for (String[] pair : badCheckpoints) {
+                updateCheckpoint(pair[0], pair[1], zeroHlc);
+                fixed++;
+            }
+            // Pad any unpadded groups.updated_hlc so PostgREST string comparisons also order correctly
+            List<String[]> badGroups = new ArrayList<>();
+            try (Cursor gc = db.rawQuery("SELECT id, updated_hlc FROM groups", null)) {
+                while (gc.moveToNext()) {
+                    String hlc = gc.getString(1);
+                    if (hlc != null && hlc.contains("-")) {
+                        int dash = hlc.indexOf('-');
+                        if (dash > 0 && dash < 15) {
+                            String prefix = hlc.substring(0, dash);
+                            if (prefix.matches("\\d+")) {
+                                String padded = String.format(Locale.US, "%015d%s", Long.parseLong(prefix), hlc.substring(dash));
+                                badGroups.add(new String[]{gc.getString(0), padded});
+                            }
+                        }
+                    }
+                }
+            }
+            for (String[] pair : badGroups) {
+                ContentValues cv = new ContentValues();
+                cv.put("updated_hlc", pair[1]);
+                db.update("groups", cv, "id = ?", new String[]{pair[0]});
+                fixed++;
+            }
+        } catch (Exception ignored) {}
+        return fixed;
     }
 
     public JSONObject getGroupMeta(String groupId) {

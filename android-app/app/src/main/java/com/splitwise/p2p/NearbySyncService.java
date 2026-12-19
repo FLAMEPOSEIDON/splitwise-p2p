@@ -787,9 +787,15 @@ public class NearbySyncService {
             }
             if (!db.isDeviceMemberOfGroup(gid, deviceId)) return;
 
+            int merged = 0;
             JSONObject info = msg.optJSONObject("info");
             if (info != null) {
                 db.upsertGroupInfo(gid, info.optString("name", ""), info.optString("created_by", ""), info.optString("created_at", ""), info.optString("updated_hlc", ""));
+                if (info.has("group_type") || info.has("icon") || info.has("trip_start") || info.has("trip_end")) {
+                    if (db.upsertGroupMetaFromRemote(gid, info.optString("group_type", "other"), info.optString("icon", ""), info.optString("trip_start", ""), info.optString("trip_end", ""))) {
+                        merged++;
+                    }
+                }
             }
             JSONArray members = msg.optJSONArray("members");
             if (members != null) {
@@ -798,10 +804,9 @@ public class NearbySyncService {
                     db.upsertMember(m.optString("id", null), gid, m.getString("name"), m.getString("device_id"), m.optString("joined_at", null));
                 }
             }
-            int merged = 0;
             JSONArray messages = msg.optJSONArray("messages");
             if (messages != null && messages.length() > 0) {
-                merged = db.mergeMessagesBatch(hlcClock, gid, messages);
+                merged += db.mergeMessagesBatch(hlcClock, gid, messages);
             }
             final int count = merged;
             if (count > 0) {
@@ -862,7 +867,12 @@ public class NearbySyncService {
 
                 JSONObject info = gData.optJSONObject("info");
                 if (info != null) {
-                    db.upsertGroupInfo(gid, info.getString("name"), info.getString("created_by"), info.getString("created_at"));
+                    db.upsertGroupInfo(gid, info.getString("name"), info.getString("created_by"), info.getString("created_at"), info.optString("updated_hlc", ""));
+                    if (info.has("group_type") || info.has("icon") || info.has("trip_start") || info.has("trip_end")) {
+                        if (db.upsertGroupMetaFromRemote(gid, info.optString("group_type", "other"), info.optString("icon", ""), info.optString("trip_start", ""), info.optString("trip_end", ""))) {
+                            totalMerged++;
+                        }
+                    }
                 }
 
                 JSONArray members = gData.getJSONArray("members");

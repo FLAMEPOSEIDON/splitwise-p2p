@@ -22,7 +22,7 @@ const { compareHLC } = require('./hlc');
 function createGroup(name, deviceId, memberName, initialMembers = []) {
   const groupId = randomUUID();
   const now = new Date().toISOString();
-  const hlc = `${Date.now()}-0000-${deviceId || 'local'}`;
+  const hlc = `${String(Date.now()).padStart(15, '0')}-0000-${deviceId || 'local'}`;
 
   db.prepare(
     `INSERT INTO groups (id, name, created_by, created_at, updated_hlc) VALUES (?, ?, ?, ?, ?)`
@@ -213,6 +213,10 @@ function setGroupMeta(groupId, groupType, icon = '', tripStart = '', tripEnd = '
     `INSERT OR REPLACE INTO group_meta (group_id, group_type, icon, trip_start, trip_end, updated_at)
      VALUES (?, ?, ?, ?, ?, ?)`
   ).run(String(groupId).trim(), cleanType, cleanIcon, cleanStart, cleanEnd, new Date().toISOString());
+  try {
+    const nextHlc = `${String(Date.now()).padStart(15, '0')}-0000-meta`;
+    db.prepare(`UPDATE groups SET updated_hlc = ? WHERE id = ?`).run(nextHlc, String(groupId).trim());
+  } catch (_) {}
   return { group_type: cleanType, icon: cleanIcon, trip_start: cleanStart, trip_end: cleanEnd };
 }
 
@@ -243,7 +247,7 @@ function renameGroup(groupId, newName, hlcClock = null) {
   if (!groupId || !newName || !newName.trim()) return null;
   const trimmed = newName.trim();
   const oldName = getGroupName(groupId);
-  const nextHlc = hlcClock ? hlcClock.tick() : `${Date.now()}-0000-local`;
+  const nextHlc = hlcClock ? hlcClock.tick() : `${String(Date.now()).padStart(15, '0')}-0000-local`;
   db.prepare(`UPDATE groups SET name = ?, updated_hlc = ? WHERE id = ?`).run(trimmed, nextHlc, groupId);
   logActivity(groupId, 'GROUP_RENAMED', '✏️', 'Group renamed', `Renamed from "${oldName}" to "${trimmed}"`, null, 0, new Date().toISOString(), new Date().toISOString().split('T')[0]);
   return getGroup(groupId);

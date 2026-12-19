@@ -9,8 +9,18 @@ CREATE TABLE IF NOT EXISTS public.groups (
   name TEXT NOT NULL,
   created_by TEXT NOT NULL,
   created_at TEXT NOT NULL,
-  updated_hlc TEXT NOT NULL DEFAULT ''
+  updated_hlc TEXT NOT NULL DEFAULT '',
+  group_type TEXT NOT NULL DEFAULT 'other',
+  icon TEXT NOT NULL DEFAULT '',
+  trip_start TEXT NOT NULL DEFAULT '',
+  trip_end TEXT NOT NULL DEFAULT ''
 );
+
+-- Safe migrations for existing Supabase databases
+ALTER TABLE public.groups ADD COLUMN IF NOT EXISTS group_type TEXT NOT NULL DEFAULT 'other';
+ALTER TABLE public.groups ADD COLUMN IF NOT EXISTS icon TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.groups ADD COLUMN IF NOT EXISTS trip_start TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.groups ADD COLUMN IF NOT EXISTS trip_end TEXT NOT NULL DEFAULT '';
 
 -- 2. Members table
 CREATE TABLE IF NOT EXISTS public.members (

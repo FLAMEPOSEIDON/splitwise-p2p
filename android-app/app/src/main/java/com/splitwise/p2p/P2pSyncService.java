@@ -723,6 +723,11 @@ public class P2pSyncService {
                     JSONObject info = gData.optJSONObject("info");
                     if (info != null) {
                         db.upsertGroupInfo(gid, info.optString("name", ""), info.optString("created_by", ""), info.optString("created_at", ""), info.optString("updated_hlc", ""));
+                        if (info.has("group_type") || info.has("icon") || info.has("trip_start") || info.has("trip_end")) {
+                            if (db.upsertGroupMetaFromRemote(gid, info.optString("group_type", "other"), info.optString("icon", ""), info.optString("trip_start", ""), info.optString("trip_end", ""))) {
+                                totalMerged++;
+                            }
+                        }
                     }
 
                     JSONArray members = gData.optJSONArray("members");

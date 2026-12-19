@@ -44,6 +44,7 @@ public class SupabaseSyncService {
 
     private static final String CP_PUSH = "__supabase_push__";
     private static final String CP_PULL = "__supabase_pull__";
+    private static final String CP_GROUP_PUSH = "__supabase_group_push__";
     private static final String CP_MSG_PUSH = "__supabase_msg_push__";
     private static final String CP_MSG_PULL = "__supabase_msg_pull__";
     private static final String DM_BUCKET_ID = "__dms__";
@@ -83,6 +84,8 @@ public class SupabaseSyncService {
     private volatile long lastPresencePushMs = 0L;
     private volatile long lastSyncedMutationSeq = -1L;
     private volatile boolean checkedUnreadableCheckpoints = false;
+    private volatile boolean repairedUnpaddedHlc = false;
+    private volatile boolean cloudSupportsGroupMeta = true;
 
     public SupabaseSyncService(Context context, String deviceId, HlcClock hlcClock, DatabaseHelper db, OnCloudSyncListener listener) {
         this(context, deviceId, "Android Peer", hlcClock, db, listener);
@@ -543,6 +546,10 @@ public class SupabaseSyncService {
                 checkedUnreadableCheckpoints = true;
                 db.resetCheckpointsForUnreadableRecords(CP_PULL, CP_MSG_PULL, DM_BUCKET_ID, ZERO_HLC);
             }
+            if (!repairedUnpaddedHlc) {
+                repairedUnpaddedHlc = true;
+                db.repairUnpaddedHlcCheckpoints(ZERO_HLC);
+            }
             SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             boolean needsRepairMigration = !prefs.getBoolean(PREF_CLOUD_E2EE_REPAIR, false);
             if (needsRepairMigration) {
@@ -579,6 +586,17 @@ public class SupabaseSyncService {
                     String gName = rg.optString("name", "");
                     String oldName = db.getGroupName(gid);
                     db.upsertGroupInfo(gid, gName, rg.optString("created_by", ""), rg.optString("created_at", ""), rg.optString("updated_hlc", ""));
+                    if (rg.has("group_type") || rg.has("icon") || rg.has("trip_start") || rg.has("trip_end")) {
+                        if (db.upsertGroupMetaFromRemote(
+                                gid,
+                                rg.optString("group_type", "other"),
+                                rg.optString("icon", ""),
+                                rg.optString("trip_start", ""),
+                                rg.optString("trip_end", "")
+                        )) {
+                            totalMerged++;
+                        }
+                    }
                     if (!gName.isEmpty() && !gName.equals(oldName)) totalMerged++;
                 }
 
@@ -601,6 +619,7 @@ public class SupabaseSyncService {
                 Set<String> msgChangedGroups = probeChangedGroups(groupIds, "messages", "hlc", CP_MSG_PULL);
 
                 for (String gid : groupIds) {
+                    try {
                     if (expChangedGroups == null || expChangedGroups.contains(gid)) {
                         String pullHlc = db.getLastSeenHlc(gid, CP_PULL);
                         boolean more = true;
@@ -670,6 +689,9 @@ public class SupabaseSyncService {
                             }
                         }
                     }
+                    } catch (Exception grpPullErr) {
+                        Log.w(TAG, "Cloud pull skipped for group " + gid + ": " + grpPullErr.getMessage());
+                    }
                 }
             }
 
@@ -716,25 +738,55 @@ public class SupabaseSyncService {
             long prePushSeq = db.getLocalMutationSeq();
             if (needsRepairMigration || prePushSeq != lastSyncedMutationSeq || totalMerged > 0) {
                 for (String gid : groupIds) {
+                    try {
                 String pushHlc = db.getLastSeenHlc(gid, CP_PUSH);
+                String groupPushHlc = db.getLastSeenHlc(gid, CP_GROUP_PUSH);
                 JSONObject gInfo = db.getGroup(gid);
 
-                // 2a. Upsert group info if new or renamed
+                // 2a. Upsert group info + meta if new, renamed, or customized
                 if (gInfo != null) {
                     String gUpdatedHlc = gInfo.optString("updated_hlc", "");
-                    if (ZERO_HLC.equals(pushHlc) || (!gUpdatedHlc.isEmpty() && HlcClock.compare(gUpdatedHlc, pushHlc) > 0)) {
-                        JSONArray gBatch = new JSONArray();
+                    if (ZERO_HLC.equals(groupPushHlc) || (!gUpdatedHlc.isEmpty() && HlcClock.compare(gUpdatedHlc, groupPushHlc) > 0)) {
                         JSONObject gRow = new JSONObject();
                         gRow.put("id", gInfo.getString("id"));
                         gRow.put("name", gInfo.getString("name"));
                         gRow.put("created_by", gInfo.optString("created_by", deviceId));
                         gRow.put("created_at", gInfo.optString("created_at", nowIso()));
                         gRow.put("updated_hlc", gUpdatedHlc);
-                        gBatch.put(gRow);
+                        if (cloudSupportsGroupMeta) {
+                            gRow.put("group_type", gInfo.optString("group_type", "other"));
+                            gRow.put("icon", gInfo.optString("icon", ""));
+                            gRow.put("trip_start", gInfo.optString("trip_start", ""));
+                            gRow.put("trip_end", gInfo.optString("trip_end", ""));
+                        }
 
                         Map<String, String> h = new HashMap<>();
                         h.put("Prefer", "resolution=merge-duplicates,return=minimal");
-                        httpRequest("POST", supabaseUrl + "/rest/v1/groups?on_conflict=id", gBatch.toString(), h);
+                        try {
+                            JSONArray gBatch = new JSONArray();
+                            gBatch.put(gRow);
+                            httpRequest("POST", supabaseUrl + "/rest/v1/groups?on_conflict=id", gBatch.toString(), h);
+                        } catch (Exception metaErr) {
+                            String errMsg = String.valueOf(metaErr.getMessage());
+                            if (cloudSupportsGroupMeta && (errMsg.contains("PGRST204") || errMsg.contains("column") || errMsg.contains("HTTP 400"))) {
+                                // Fallback gracefully until user runs the ALTER TABLE migration in supabase_schema.sql
+                                cloudSupportsGroupMeta = false;
+                                gRow.remove("group_type");
+                                gRow.remove("icon");
+                                gRow.remove("trip_start");
+                                gRow.remove("trip_end");
+                                JSONArray fallbackBatch = new JSONArray();
+                                fallbackBatch.put(gRow);
+                                httpRequest("POST", supabaseUrl + "/rest/v1/groups?on_conflict=id", fallbackBatch.toString(), h);
+                            } else {
+                                throw metaErr;
+                            }
+                        }
+                        if (!gUpdatedHlc.isEmpty()) {
+                            db.updateCheckpoint(gid, CP_GROUP_PUSH, gUpdatedHlc);
+                        } else {
+                            db.updateCheckpoint(gid, CP_GROUP_PUSH, hlcClock.tick());
+                        }
                     }
                 }
 
@@ -803,9 +855,6 @@ public class SupabaseSyncService {
                 if (!toPushExp.isEmpty()) {
                     pushInBatches(supabaseUrl + "/rest/v1/expenses?on_conflict=id", toPushExp, "resolution=merge-duplicates,return=minimal");
                     db.updateCheckpoint(gid, CP_PUSH, maxPushedHlc);
-                } else if (ZERO_HLC.equals(pushHlc) && gInfo != null) {
-                    String gh = gInfo.optString("updated_hlc", "");
-                    if (!gh.isEmpty()) db.updateCheckpoint(gid, CP_PUSH, gh);
                 }
 
                 // 2d. Push incremental messages
@@ -830,7 +879,10 @@ public class SupabaseSyncService {
                     pushInBatches(supabaseUrl + "/rest/v1/messages?on_conflict=id", toPushMsgs, "resolution=merge-duplicates,return=minimal");
                     db.updateCheckpoint(gid, CP_MSG_PUSH, maxPushedMsgHlc);
                 }
-            }
+                    } catch (Exception grpPushErr) {
+                        Log.w(TAG, "Cloud push skipped for group " + gid + ": " + grpPushErr.getMessage());
+                    }
+                }
 
             // 2e. Push Direct Messages (use v1 project/conv E2EE so DMs remain readable across reinstalls and web/cloud-only peers)
             String dmPushHlc = db.getLastSeenHlc(DM_BUCKET_ID, CP_MSG_PUSH);

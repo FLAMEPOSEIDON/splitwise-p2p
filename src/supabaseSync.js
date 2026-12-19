@@ -23,6 +23,7 @@ const CONFIG_PATH = path.join(__dirname, '..', 'data', 'supabase_config.json');
 
 const CP_PUSH = '__supabase_push__';
 const CP_PULL = '__supabase_pull__';
+const CP_GROUP_PUSH = '__supabase_group_push__';
 const CP_MSG_PUSH = '__supabase_msg_push__';
 const CP_MSG_PULL = '__supabase_msg_pull__';
 const DM_BUCKET_ID = '__dms__';
@@ -195,6 +196,9 @@ class SupabaseSyncManager {
         for (const rg of remoteGroups) {
           const oldG = expenses.getGroup(rg.id);
           expenses.updateGroupInfo(rg.id, rg.name, rg.created_by, rg.created_at, rg.updated_hlc || '');
+          if (rg.group_type !== undefined || rg.icon !== undefined || rg.trip_start !== undefined || rg.trip_end !== undefined) {
+            expenses.setGroupMeta(rg.id, rg.group_type || 'other', rg.icon || '', rg.trip_start || '', rg.trip_end || '');
+          }
           if (!oldG || oldG.name !== rg.name) totalMerged++;
         }
 
@@ -278,16 +282,39 @@ class SupabaseSyncManager {
 
       // PHASE 2: PUSH LOCAL DELTAS -> SUPABASE
       for (const gid of groupIds) {
+        try {
         const pushHlc = expenses.getSyncCheckpoint(gid, CP_PUSH);
+        const groupPushHlc = expenses.getSyncCheckpoint(gid, CP_GROUP_PUSH);
         const gInfo = expenses.getGroup(gid);
-        if (gInfo && (pushHlc === ZERO_HLC || (gInfo.updated_hlc && compareHLC(gInfo.updated_hlc, pushHlc) > 0))) {
-          await this._httpRequest('POST', `${baseUrl}/rest/v1/groups?on_conflict=id`, [{
+        if (gInfo && (groupPushHlc === ZERO_HLC || (gInfo.updated_hlc && compareHLC(gInfo.updated_hlc, groupPushHlc) > 0))) {
+          const baseRow = {
             id: gInfo.id,
             name: gInfo.name,
             created_by: gInfo.created_by,
             created_at: gInfo.created_at,
             updated_hlc: gInfo.updated_hlc || '',
-          }], { Prefer: 'resolution=merge-duplicates,return=minimal' });
+          };
+          const fullRow = this.cloudSupportsGroupMeta !== false
+            ? {
+                ...baseRow,
+                group_type: gInfo.group_type || 'other',
+                icon: gInfo.icon || '',
+                trip_start: gInfo.trip_start || '',
+                trip_end: gInfo.trip_end || '',
+              }
+            : baseRow;
+          try {
+            await this._httpRequest('POST', `${baseUrl}/rest/v1/groups?on_conflict=id`, [fullRow], { Prefer: 'resolution=merge-duplicates,return=minimal' });
+          } catch (metaErr) {
+            const msg = String((metaErr && metaErr.message) || '');
+            if (this.cloudSupportsGroupMeta !== false && (msg.includes('PGRST204') || msg.includes('column') || msg.includes('HTTP 400'))) {
+              this.cloudSupportsGroupMeta = false;
+              await this._httpRequest('POST', `${baseUrl}/rest/v1/groups?on_conflict=id`, [baseRow], { Prefer: 'resolution=merge-duplicates,return=minimal' });
+            } else {
+              throw metaErr;
+            }
+          }
+          expenses.updateSyncCheckpoint(gid, CP_GROUP_PUSH, gInfo.updated_hlc || this.hlcClock.tick());
         }
 
         const localMembers = expenses.listMembers(gid);
@@ -327,8 +354,6 @@ class SupabaseSyncManager {
         if (toPushExp.length > 0) {
           await this._pushInBatches(`${baseUrl}/rest/v1/expenses?on_conflict=id`, toPushExp, 'resolution=merge-duplicates,return=minimal');
           expenses.updateSyncCheckpoint(gid, CP_PUSH, maxPushedHlc);
-        } else if (pushHlc === ZERO_HLC && gInfo && gInfo.updated_hlc) {
-          expenses.updateSyncCheckpoint(gid, CP_PUSH, gInfo.updated_hlc);
         }
 
         const msgPushHlc = expenses.getSyncCheckpoint(gid, CP_MSG_PUSH);
@@ -344,6 +369,9 @@ class SupabaseSyncManager {
         if (toPushMsgs.length > 0) {
           await this._pushInBatches(`${baseUrl}/rest/v1/messages?on_conflict=id`, toPushMsgs, 'resolution=ignore-duplicates,return=minimal');
           expenses.updateSyncCheckpoint(gid, CP_MSG_PUSH, maxPushedMsgHlc);
+        }
+        } catch (grpPushErr) {
+          this.log(`Supabase group push skipped (${gid}): ${grpPushErr.message}`);
         }
       }
 
