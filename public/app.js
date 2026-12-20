@@ -3559,8 +3559,13 @@ function openCloudConfigQrModal() {
   const svg = generateQrSvgMarkup(link);
   if (el.modalCloudQrDisplay) el.modalCloudQrDisplay.innerHTML = svg;
   if (el.modalCloudQrSubtext) {
-    const cleanHost = state.cloudConfig.url.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
-    el.modalCloudQrSubtext.textContent = `☁️ ${cleanHost}`;
+    if (state.cloudConfig.configuredViaQr) {
+      const fp = state.cloudConfig.keyFingerprint ? ` • Key ID: ${state.cloudConfig.keyFingerprint}` : '';
+      el.modalCloudQrSubtext.textContent = `🔒 Protected Cloud Config${fp}`;
+    } else {
+      const cleanHost = state.cloudConfig.url.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+      el.modalCloudQrSubtext.textContent = `☁️ ${cleanHost}`;
+    }
   }
   openModal('modal-cloud-qr');
 }
@@ -6887,8 +6892,14 @@ async function loadMongoStatus() {
     }
 
     if (!isEditingCloudConfig) {
-      if (el.supabaseUrl && status.url) el.supabaseUrl.value = status.url;
-      if (el.supabaseAnonKey && status.anonKey) el.supabaseAnonKey.value = status.anonKey;
+      if (el.supabaseUrl) {
+        el.supabaseUrl.value = '';
+        el.supabaseUrl.placeholder = 'Saved & hidden — paste new link or URL to replace';
+      }
+      if (el.supabaseAnonKey) {
+        el.supabaseAnonKey.value = '';
+        el.supabaseAnonKey.placeholder = 'Saved & hidden — paste new key to replace';
+      }
     }
 
     if (isEditingCloudConfig) {
@@ -6915,11 +6926,17 @@ async function loadMongoStatus() {
         }
       }
       if (el.cloudConnectedProject) {
-        const cleanHost = (status.url || '').replace(/^https?:\/\//i, '').replace(/\/+$/, '');
         const keyTag = status.keyFingerprint
           ? ` • Key ID: ${status.keyFingerprint}`
           : (status.anonKey && status.anonKey.length > 6 ? ` • Key ••••${status.anonKey.slice(-6)}` : '');
-        el.cloudConnectedProject.textContent = status.lastError ? status.lastError : `${cleanHost}${keyTag}`;
+        if (status.lastError) {
+          el.cloudConnectedProject.textContent = status.lastError;
+        } else if (status.configuredViaQr) {
+          el.cloudConnectedProject.textContent = `🔒 Connected (Hidden)${keyTag}`;
+        } else {
+          const cleanHost = (status.url || '').replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+          el.cloudConnectedProject.textContent = `${cleanHost}${keyTag}`;
+        }
       }
       const mismatchEl = document.getElementById('cloud-key-mismatch-alert');
       if (mismatchEl) {
@@ -6972,6 +6989,12 @@ async function loadMongoStatus() {
       el.modeBtnMongo.style.color = 'var(--text-muted)';
       el.modeBtnMongo.classList.remove('active');
     }
+    if (el.supabaseUrl) {
+      el.supabaseUrl.placeholder = 'https://xxxxx.supabase.co or splitwise://c?...';
+    }
+    if (el.supabaseAnonKey) {
+      el.supabaseAnonKey.placeholder = 'Paste anon / sb_publishable key';
+    }
     if (el.cloudConnectedSummary) el.cloudConnectedSummary.style.display = 'none';
     if (el.formMongoAddon) el.formMongoAddon.style.display = 'none';
     if (el.btnCancelEditCloud) el.btnCancelEditCloud.style.display = 'none';
@@ -6985,15 +7008,19 @@ async function loadMongoStatus() {
 }
 
 if (el.supabaseUrl) {
-  el.supabaseUrl.addEventListener('change', () => {
+  const handleSupabaseUrlPaste = () => {
     const val = el.supabaseUrl.value.trim();
     if (val.startsWith('splitwise://')) {
       const parsed = parseInviteInput(val);
-      if (parsed.sbUrl) el.supabaseUrl.value = parsed.sbUrl;
-      if (parsed.sbKey && el.supabaseAnonKey) el.supabaseAnonKey.value = parsed.sbKey;
-      showToast('Cloud config pasted! Tap Save & Connect.');
+      if (parsed.sbUrl || parsed.sbKey) {
+        if (parsed.sbUrl) el.supabaseUrl.value = parsed.sbUrl;
+        if (parsed.sbKey && el.supabaseAnonKey) el.supabaseAnonKey.value = parsed.sbKey;
+        showToast('Cloud config pasted! Tap Save & Connect.');
+      }
     }
-  });
+  };
+  el.supabaseUrl.addEventListener('change', handleSupabaseUrlPaste);
+  el.supabaseUrl.addEventListener('input', handleSupabaseUrlPaste);
 }
 
 safeOn(el.modeBtnLocal, 'click', disableCloudSyncWithFeedback);
@@ -7023,6 +7050,14 @@ safeOn(el.modeBtnMongo, 'click', () => {
 
 safeOn(el.btnEditCloud, 'click', () => {
   isEditingCloudConfig = true;
+  if (el.supabaseUrl) {
+    el.supabaseUrl.value = '';
+    el.supabaseUrl.placeholder = 'Saved & hidden — paste new link or URL to replace';
+  }
+  if (el.supabaseAnonKey) {
+    el.supabaseAnonKey.value = '';
+    el.supabaseAnonKey.placeholder = 'Saved & hidden — paste new key to replace';
+  }
   if (el.cloudConnectedSummary) el.cloudConnectedSummary.style.display = 'none';
   if (el.formMongoAddon) el.formMongoAddon.style.display = 'block';
   if (el.btnCancelEditCloud) el.btnCancelEditCloud.style.display = 'inline-flex';
@@ -7101,7 +7136,7 @@ safeOn(el.btnCopyCloudConfig, 'click', () => {
   if (state.cloudConfig && state.cloudConfig.url && state.cloudConfig.anonKey) {
     const shareLink = buildCloudShareLink(state.cloudConfig.url, state.cloudConfig.anonKey);
     navigator.clipboard.writeText(shareLink);
-    showToast('Cloud Config link copied! Friends can paste it in URL or Join Group.');
+    showToast('Config link copied! Send on WhatsApp/Telegram — friends can tap it directly or paste in Join Group / Cloud Sync.');
   } else {
     showToast('Connect Supabase first before sharing config');
   }
@@ -7111,7 +7146,7 @@ safeOn(el.btnModalCopyCloudLink, 'click', () => {
   if (state.cloudConfig && state.cloudConfig.url && state.cloudConfig.anonKey) {
     const shareLink = buildCloudShareLink(state.cloudConfig.url, state.cloudConfig.anonKey);
     navigator.clipboard.writeText(shareLink);
-    showToast('Cloud Config link copied!');
+    showToast('Config link copied! Friends can tap it directly or paste in Join Group / Cloud Sync.');
   }
 });
 

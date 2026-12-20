@@ -102,6 +102,7 @@ class SupabaseSyncManager {
       lastSyncTime: this.config.lastSyncTime || null,
       lastError: this.config.lastError || null,
       keyFingerprint: getConfigFingerprint(this.config.url, this.config.anonKey),
+      configuredViaQr: Boolean(this.config.configuredViaQr),
     };
   }
 

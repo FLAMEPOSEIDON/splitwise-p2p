@@ -107,6 +107,7 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     private volatile boolean hasOtaFiles = false;
     private String pendingNotifConvId = null;
     private String pendingNotifConvType = null;
+    private String pendingDeepLink = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -608,6 +609,10 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
 
     private void captureNotificationIntent(Intent intent) {
         if (intent == null) return;
+        String dataStr = intent.getDataString();
+        if (dataStr != null && dataStr.startsWith("splitwise://")) {
+            pendingDeepLink = dataStr;
+        }
         String cid = intent.getStringExtra("openConvId");
         String ctype = intent.getStringExtra("openConvType");
         if (cid != null && !cid.isEmpty()) {
@@ -617,7 +622,13 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
     }
 
     private void dispatchPendingNotificationOpen() {
-        if (!webViewReady || webView == null || pendingNotifConvId == null || pendingNotifConvId.isEmpty()) return;
+        if (!webViewReady || webView == null) return;
+        if (pendingDeepLink != null && !pendingDeepLink.isEmpty()) {
+            final String link = pendingDeepLink;
+            pendingDeepLink = null;
+            processIncomingInviteLink(link);
+        }
+        if (pendingNotifConvId == null || pendingNotifConvId.isEmpty()) return;
         final String cid = pendingNotifConvId;
         final String ctype = pendingNotifConvType != null ? pendingNotifConvType : "GROUP";
         pendingNotifConvId = null;
@@ -707,6 +718,130 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         if (multicastLock != null && multicastLock.isHeld()) {
             multicastLock.release();
         }
+    }
+
+    private String expandSupabaseUrlParam(String rawU) {
+        if (rawU == null) return "";
+        String u = rawU.trim();
+        if (u.isEmpty()) return "";
+        if (!u.startsWith("http://") && !u.startsWith("https://") && !u.contains(".")) {
+            return "https://" + u + ".supabase.co";
+        }
+        if (!u.startsWith("http://") && !u.startsWith("https://")) {
+            return "https://" + u;
+        }
+        return u;
+    }
+
+    private boolean isSafeCloudHttpsUrl(String url) {
+        if (url == null || url.trim().isEmpty()) return false;
+        try {
+            URL u = new URL(url.trim());
+            if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
+            String host = u.getHost();
+            if (host == null || host.trim().isEmpty()) return false;
+            String h = host.toLowerCase(Locale.US);
+            if (h.equals("localhost") || h.startsWith("127.") || h.startsWith("10.")
+                    || h.startsWith("192.168.") || h.startsWith("169.254.")
+                    || h.equals("::1") || h.matches("^172\\.(1[6-9]|2[0-9]|3[0-1])\\..*")) {
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void processIncomingInviteLink(final String raw) {
+        if (raw == null || raw.trim().isEmpty()) return;
+        new Thread(() -> {
+            try {
+                String groupId = null;
+                String groupName = null;
+                String ip = null;
+                int port = P2pSyncService.SYNC_PORT;
+                String sbUrl = null;
+                String sbKey = null;
+                boolean isExplicitCloudQr = false;
+
+                if (raw.startsWith("splitwise://join") || raw.startsWith("splitwise://cloud") || raw.startsWith("splitwise://c?") || raw.startsWith("splitwise://c/")) {
+                    android.net.Uri uri = android.net.Uri.parse(raw);
+                    isExplicitCloudQr = raw.startsWith("splitwise://cloud") || raw.startsWith("splitwise://c?") || raw.startsWith("splitwise://c/");
+                    groupId = uri.getQueryParameter("gid");
+                    groupName = uri.getQueryParameter("name");
+                    ip = uri.getQueryParameter("ip");
+                    sbUrl = uri.getQueryParameter("sbUrl");
+                    if (sbUrl == null || sbUrl.isEmpty()) sbUrl = uri.getQueryParameter("u");
+                    sbUrl = expandSupabaseUrlParam(sbUrl);
+                    sbKey = uri.getQueryParameter("sbKey");
+                    if (sbKey == null || sbKey.isEmpty()) sbKey = uri.getQueryParameter("k");
+                    String pStr = uri.getQueryParameter("port");
+                    if (pStr != null) {
+                        try { port = Integer.parseInt(pStr); } catch (Exception ignored) {}
+                    }
+                } else if (raw.startsWith("{")) {
+                    JSONObject obj = new JSONObject(raw);
+                    groupId = obj.optString("gid", obj.optString("groupId", null));
+                    groupName = obj.optString("name", obj.optString("groupName", null));
+                    ip = obj.optString("ip", obj.optString("host", null));
+                    sbUrl = expandSupabaseUrlParam(obj.optString("sbUrl", obj.optString("u", "")));
+                    sbKey = obj.optString("sbKey", obj.optString("k", ""));
+                    port = obj.optInt("port", P2pSyncService.SYNC_PORT);
+                } else {
+                    groupId = raw.trim();
+                }
+
+                if (port <= 0 || port > 65535) {
+                    port = P2pSyncService.SYNC_PORT;
+                }
+
+                boolean cloudConfiguredJustNow = false;
+                boolean cloudSuccess = false;
+                String cloudErr = "";
+                if (sbUrl != null && !sbUrl.isEmpty() && sbKey != null && !sbKey.isEmpty()
+                        && isSafeCloudHttpsUrl(sbUrl)
+                        && supabaseSyncService != null
+                        && (isExplicitCloudQr || !supabaseSyncService.isEnabled())) {
+                    JSONObject cfgRes = supabaseSyncService.saveAndTestConfig(true, sbUrl, sbKey, true);
+                    cloudConfiguredJustNow = true;
+                    cloudSuccess = cfgRes.optBoolean("success", false) || cfgRes.optBoolean("connected", false);
+                    cloudErr = cfgRes.optString("error", "");
+                }
+
+                if (groupId != null && !groupId.isEmpty()) {
+                    if (supabaseSyncService != null && supabaseSyncService.isEnabled()) {
+                        supabaseSyncService.joinRemoteGroup(groupId, groupName, deviceName, null);
+                    } else {
+                        dbHelper.joinGroup(groupId, groupName, deviceId, deviceName);
+                    }
+                    if (ip != null && !ip.isEmpty() && syncService != null) {
+                        syncService.connectToPeer(ip, port);
+                    }
+                    broadcastAllSyncs();
+                    final String finalGid = groupId;
+                    runOnUiThread(() -> {
+                        if (webView != null) {
+                            webView.evaluateJavascript("if (window.onGroupJoinedViaQr) window.onGroupJoinedViaQr(" + JSONObject.quote(finalGid) + ");", null);
+                        }
+                        Toast.makeText(MainActivity.this, "Group joined & syncing!", Toast.LENGTH_SHORT).show();
+                    });
+                } else if (cloudConfiguredJustNow) {
+                    if (cloudSuccess) broadcastAllSyncs();
+                    final boolean finalSuccess = cloudSuccess;
+                    final String finalErr = cloudErr;
+                    runOnUiThread(() -> {
+                        if (webView != null) {
+                            webView.evaluateJavascript("if (window.onCloudConfigJoinedViaQr) window.onCloudConfigJoinedViaQr(" + finalSuccess + ", " + JSONObject.quote(finalErr) + ");", null);
+                        }
+                        Toast.makeText(MainActivity.this,
+                                finalSuccess ? "☁️ Cloud Sync connected!" : ("Cloud config error: " + finalErr),
+                                Toast.LENGTH_LONG).show();
+                    });
+                }
+            } catch (Exception e) {
+                Log.e(TAG, "Error handling invite/QR link", e);
+            }
+        }).start();
     }
 
     // --- JavaScript Native Bridge ---
@@ -1185,123 +1320,8 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
             }
         }
 
-        private String expandSupabaseUrlParam(String rawU) {
-            if (rawU == null) return "";
-            String u = rawU.trim();
-            if (u.isEmpty()) return "";
-            if (!u.startsWith("http://") && !u.startsWith("https://") && !u.contains(".")) {
-                return "https://" + u + ".supabase.co";
-            }
-            if (!u.startsWith("http://") && !u.startsWith("https://")) {
-                return "https://" + u;
-            }
-            return u;
-        }
-
-        private boolean isSafeCloudHttpsUrl(String url) {
-            if (url == null || url.trim().isEmpty()) return false;
-            try {
-                URL u = new URL(url.trim());
-                if (!"https".equalsIgnoreCase(u.getProtocol())) return false;
-                String host = u.getHost();
-                if (host == null || host.trim().isEmpty()) return false;
-                String h = host.toLowerCase(Locale.US);
-                if (h.equals("localhost") || h.startsWith("127.") || h.startsWith("10.")
-                        || h.startsWith("192.168.") || h.startsWith("169.254.")
-                        || h.equals("::1") || h.matches("^172\\.(1[6-9]|2[0-9]|3[0-1])\\..*")) {
-                    return false;
-                }
-                return true;
-            } catch (Exception e) {
-                return false;
-            }
-        }
-
         private void handleScannedCode(String raw) {
-            new Thread(() -> {
-                try {
-                    String groupId = null;
-                    String groupName = null;
-                    String ip = null;
-                    int port = P2pSyncService.SYNC_PORT;
-                    String sbUrl = null;
-                    String sbKey = null;
-                    boolean isExplicitCloudQr = false;
-
-                    if (raw.startsWith("splitwise://join") || raw.startsWith("splitwise://cloud") || raw.startsWith("splitwise://c?") || raw.startsWith("splitwise://c/")) {
-                        android.net.Uri uri = android.net.Uri.parse(raw);
-                        isExplicitCloudQr = raw.startsWith("splitwise://cloud") || raw.startsWith("splitwise://c?") || raw.startsWith("splitwise://c/");
-                        groupId = uri.getQueryParameter("gid");
-                        groupName = uri.getQueryParameter("name");
-                        ip = uri.getQueryParameter("ip");
-                        sbUrl = uri.getQueryParameter("sbUrl");
-                        if (sbUrl == null || sbUrl.isEmpty()) sbUrl = uri.getQueryParameter("u");
-                        sbUrl = expandSupabaseUrlParam(sbUrl);
-                        sbKey = uri.getQueryParameter("sbKey");
-                        if (sbKey == null || sbKey.isEmpty()) sbKey = uri.getQueryParameter("k");
-                        String pStr = uri.getQueryParameter("port");
-                        if (pStr != null) {
-                            try { port = Integer.parseInt(pStr); } catch (Exception ignored) {}
-                        }
-                    } else if (raw.startsWith("{")) {
-                        JSONObject obj = new JSONObject(raw);
-                        groupId = obj.optString("gid", obj.optString("groupId", null));
-                        groupName = obj.optString("name", obj.optString("groupName", null));
-                        ip = obj.optString("ip", obj.optString("host", null));
-                        sbUrl = expandSupabaseUrlParam(obj.optString("sbUrl", obj.optString("u", "")));
-                        sbKey = obj.optString("sbKey", obj.optString("k", ""));
-                        port = obj.optInt("port", P2pSyncService.SYNC_PORT);
-                    } else {
-                        groupId = raw.trim();
-                    }
-
-                    if (port <= 0 || port > 65535) {
-                        port = P2pSyncService.SYNC_PORT;
-                    }
-
-                    boolean cloudConfiguredJustNow = false;
-                    boolean cloudSuccess = false;
-                    String cloudErr = "";
-                    if (sbUrl != null && !sbUrl.isEmpty() && sbKey != null && !sbKey.isEmpty()
-                            && isSafeCloudHttpsUrl(sbUrl)
-                            && supabaseSyncService != null
-                            && (isExplicitCloudQr || !supabaseSyncService.isEnabled())) {
-                        JSONObject cfgRes = supabaseSyncService.saveAndTestConfig(true, sbUrl, sbKey);
-                        cloudConfiguredJustNow = true;
-                        cloudSuccess = cfgRes.optBoolean("success", false) || cfgRes.optBoolean("connected", false);
-                        cloudErr = cfgRes.optString("error", "");
-                    }
-
-                    if (groupId != null && !groupId.isEmpty()) {
-                        if (supabaseSyncService != null && supabaseSyncService.isEnabled()) {
-                            supabaseSyncService.joinRemoteGroup(groupId, groupName, deviceName, null);
-                        } else {
-                            dbHelper.joinGroup(groupId, groupName, deviceId, deviceName);
-                        }
-                        if (ip != null && !ip.isEmpty()) {
-                            syncService.connectToPeer(ip, port);
-                        }
-                        broadcastAllSyncs();
-                        final String finalGid = groupId;
-                        runOnUiThread(() -> {
-                            webView.evaluateJavascript("if (window.onGroupJoinedViaQr) window.onGroupJoinedViaQr(" + JSONObject.quote(finalGid) + ");", null);
-                            Toast.makeText(MainActivity.this, "Group joined & syncing!", Toast.LENGTH_SHORT).show();
-                        });
-                    } else if (cloudConfiguredJustNow) {
-                        if (cloudSuccess) broadcastAllSyncs();
-                        final boolean finalSuccess = cloudSuccess;
-                        final String finalErr = cloudErr;
-                        runOnUiThread(() -> {
-                            webView.evaluateJavascript("if (window.onCloudConfigJoinedViaQr) window.onCloudConfigJoinedViaQr(" + finalSuccess + ", " + JSONObject.quote(finalErr) + ");", null);
-                            Toast.makeText(MainActivity.this,
-                                    finalSuccess ? "☁️ Cloud Sync connected via QR!" : ("Cloud QR error: " + finalErr),
-                                    Toast.LENGTH_LONG).show();
-                        });
-                    }
-                } catch (Exception e) {
-                    Log.e(TAG, "Error handling scanned QR", e);
-                }
-            }).start();
+            processIncomingInviteLink(raw);
         }
 
         // CSV Import & Export

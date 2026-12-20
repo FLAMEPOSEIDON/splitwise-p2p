@@ -519,12 +519,12 @@
               <div style="font-size: 0.78rem; color: var(--text-dim); margin: 8px 0 4px;">— OR ENTER MANUALLY —</div>
             </div>
             <div class="form-group">
-              <label class="form-label">Supabase Project URL</label>
-              <input type="url" class="form-input" id="supabase-url" placeholder="e.g. https://xxxxx.supabase.co" style="font-family: monospace; font-size: 0.8rem;" autocomplete="off">
+              <label class="form-label">Supabase Project URL (or paste Share Config link)</label>
+              <input type="text" class="form-input" id="supabase-url" placeholder="https://xxxxx.supabase.co or splitwise://c?..." style="font-family: monospace; font-size: 0.8rem;" autocomplete="off">
             </div>
             <div class="form-group">
               <label class="form-label">Supabase Anon (Public) Key</label>
-              <input type="text" class="form-input" id="supabase-anon-key" placeholder="Paste anon / sb_publishable key" style="font-family: monospace; font-size: 0.8rem;" autocomplete="off">
+              <input type="password" class="form-input" id="supabase-anon-key" placeholder="Paste anon / sb_publishable key" style="font-family: monospace; font-size: 0.8rem;" autocomplete="new-password">
             </div>
             <div style="display: flex; gap: 8px; flex-wrap: wrap;">
               <button type="submit" class="btn btn-primary" id="btn-save-mongo" style="flex: 2; min-width: 140px;">Save &amp; Connect</button>
@@ -553,7 +553,7 @@
             1. Create a free project at <a href="https://supabase.com" target="_blank" rel="noopener noreferrer" style="color: var(--cyan); font-weight: 600; text-decoration: underline;">supabase.com</a>.<br>
             2. Open <strong>SQL Editor</strong> and run the <a href="https://raw.githubusercontent.com/FLAMEPOSEIDON/splitwise-p2p/main/supabase_schema.sql" download="supabase_schema.sql" target="_blank" rel="noopener noreferrer" style="color: var(--cyan); font-weight: 600; text-decoration: underline;"><code>supabase_schema.sql</code></a> script (tap to download).<br>
             3. Go to <strong>Project Settings → API</strong>, copy the <strong>Project URL</strong> &amp; <strong>anon public key</strong>, and paste above.<br>
-            4. <strong>Important:</strong> Every phone must use the <strong>exact same key</strong> (don't mix legacy <code>eyJ...</code> and <code>sb_publishable_</code> keys, or expenses show <em>[Encrypted message]</em>). Tap <strong>Share Config</strong> or <strong>QR</strong> to match automatically!<br>
+            4. <strong>Important:</strong> Every phone must use the <strong>exact same key</strong> (don't mix legacy <code>eyJ...</code> and <code>sb_publishable_</code> keys, or expenses show <em>[Encrypted message]</em>). Tap <strong>Share Config</strong> to send a 1-tap <code>splitwise://</code> link (friends tap it directly on Android, or paste it in <strong>Join Group</strong> / <strong>Cloud Sync</strong>), or scan the <strong>QR</strong>! Saved URL &amp; key stay hidden when editing.<br>
             5. Connected cloud friends appear with live <strong>🟢 Online</strong> status in <strong>Live Peers</strong> and <strong>Chat</strong> for remote 1-on-1 DMs.
           </div>
         </div>

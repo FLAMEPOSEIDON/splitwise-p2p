@@ -80,6 +80,7 @@ public class SupabaseSyncService {
     private volatile String lastSyncTime = "";
     private volatile String lastError = "";
     private volatile boolean connected = false;
+    private volatile boolean configuredViaQr = false;
     private volatile long lastCloudPurgeMs = 0L;
     private volatile long lastPresencePushMs = 0L;
     private volatile long lastSyncedMutationSeq = -1L;
@@ -130,6 +131,7 @@ public class SupabaseSyncService {
                 this.lastSyncTime = obj.optString("lastSyncTime", "");
                 this.lastError = obj.optString("lastError", "");
                 this.connected = obj.optBoolean("connected", false);
+                this.configuredViaQr = obj.optBoolean("configuredViaQr", false);
                 if (this.enabled && !this.supabaseUrl.isEmpty() && !this.anonKey.isEmpty()) {
                     db.setCloudCryptoContext(this.supabaseUrl, this.anonKey, this.identity, false);
                 }
@@ -147,6 +149,7 @@ public class SupabaseSyncService {
             obj.put("lastSyncTime", lastSyncTime);
             obj.put("lastError", lastError);
             obj.put("connected", connected);
+            obj.put("configuredViaQr", configuredViaQr);
             SecurePrefs.putSecret(context, PREF_SUPABASE_CONFIG, obj.toString());
         } catch (Exception ignored) {}
     }
@@ -167,11 +170,16 @@ public class SupabaseSyncService {
             obj.put("lastError", lastError.isEmpty() ? JSONObject.NULL : lastError);
             obj.put("keyFingerprint", MessageCrypto.getConfigFingerprint(supabaseUrl, anonKey));
             obj.put("unreadableCount", lastUnreadableCount);
+            obj.put("configuredViaQr", configuredViaQr);
         } catch (Exception ignored) {}
         return obj;
     }
 
     public JSONObject saveAndTestConfig(boolean enable, String rawUrl, String rawAnonKey) {
+        return saveAndTestConfig(enable, rawUrl, rawAnonKey, false);
+    }
+
+    public JSONObject saveAndTestConfig(boolean enable, String rawUrl, String rawAnonKey, boolean viaQr) {
         JSONObject res = new JSONObject();
         String normUrl = normalizeUrl(rawUrl);
         String cleanKey = rawAnonKey != null ? rawAnonKey.replaceAll("\\s+", "") : "";
@@ -179,6 +187,7 @@ public class SupabaseSyncService {
         if (!enable) {
             this.enabled = false;
             this.connected = false;
+            this.configuredViaQr = false;
             this.lastError = "";
             persistConfig();
             stopPolling();
@@ -201,6 +210,7 @@ public class SupabaseSyncService {
         this.enabled = true;
         this.supabaseUrl = normUrl;
         this.anonKey = cleanKey;
+        this.configuredViaQr = viaQr;
         this.lastError = "";
         this.checkedUnreadableCheckpoints = false;
         db.setCloudCryptoContext(this.supabaseUrl, this.anonKey, this.identity);
