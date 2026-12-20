@@ -202,6 +202,18 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         return healed;
     }
 
+    public int countUnreadableRecords() {
+        SQLiteDatabase db = getReadableDatabase();
+        int count = 0;
+        try (Cursor c = db.rawQuery("SELECT COUNT(*) FROM expenses WHERE description LIKE 'e2ee:%' OR description = '[Encrypted message]'", null)) {
+            if (c.moveToFirst()) count += c.getInt(0);
+        } catch (Exception ignored) {}
+        try (Cursor c = db.rawQuery("SELECT COUNT(*) FROM messages WHERE text LIKE 'e2ee:%' OR text = '[Encrypted message]'", null)) {
+            if (c.moveToFirst()) count += c.getInt(0);
+        } catch (Exception ignored) {}
+        return count;
+    }
+
     public int resetCheckpointsForUnreadableRecords(String cpPull, String cpMsgPull, String dmBucketId, String zeroHlc) {
         SQLiteDatabase db = getWritableDatabase();
         ensureChatAndInviteTables(db);

@@ -12,6 +12,7 @@ const https = require('node:https');
 const { compareHLC } = require('./hlc');
 const expenses = require('./expenses');
 const {
+  getConfigFingerprint,
   isDirectConversationParticipant,
   encryptMessageForCloud,
   decryptMessageFromCloud,
@@ -78,7 +79,7 @@ class SupabaseSyncManager {
   }
 
   _normalizeUrl(raw) {
-    let u = (raw || '').trim();
+    let u = (raw || '').replace(/\s+/g, '');
     while (u.endsWith('/')) u = u.slice(0, -1);
     if (u.endsWith('/rest/v1')) u = u.slice(0, -'/rest/v1'.length);
     return u;
@@ -100,6 +101,7 @@ class SupabaseSyncManager {
       syncing: this.syncing,
       lastSyncTime: this.config.lastSyncTime || null,
       lastError: this.config.lastError || null,
+      keyFingerprint: getConfigFingerprint(this.config.url, this.config.anonKey),
     };
   }
 
@@ -115,7 +117,7 @@ class SupabaseSyncManager {
     }
 
     const cleanUrl = this._normalizeUrl(url);
-    const cleanKey = (anonKey || '').trim();
+    const cleanKey = (anonKey || '').replace(/\s+/g, '');
     if (!cleanUrl || !cleanUrl.startsWith('https://') || !cleanKey) {
       return { success: false, error: 'Valid HTTPS Supabase Project URL (https://...) and Anon Key are required.' };
     }

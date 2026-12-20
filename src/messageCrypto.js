@@ -10,11 +10,22 @@ const HKDF_SALT_V1 = Buffer.from('splitwise-p2p:e2ee:v1', 'utf8');
 const IV_BYTES = 12;
 const TAG_BYTES = 16;
 
+function normalizeKey(raw) {
+  return String(raw || '').replace(/\s+/g, '');
+}
+
 function normalizeUrl(raw) {
-  let u = String(raw || '').trim().toLowerCase();
+  let u = String(raw || '').replace(/\s+/g, '').toLowerCase();
   while (u.endsWith('/')) u = u.slice(0, -1);
   if (u.endsWith('/rest/v1')) u = u.slice(0, -'/rest/v1'.length);
   return u;
+}
+
+function getConfigFingerprint(supabaseUrl, anonKey) {
+  const normUrl = normalizeUrl(supabaseUrl);
+  const cleanKey = normalizeKey(anonKey);
+  if (!cleanKey) return '';
+  return crypto.createHash('sha256').update(`${normUrl}\0${cleanKey}`, 'utf8').digest('hex').slice(0, 6).toUpperCase();
 }
 
 function isEncrypted(text) {
@@ -23,7 +34,7 @@ function isEncrypted(text) {
 
 function deriveConversationKey(supabaseUrl, anonKey, convId) {
   const normUrl = normalizeUrl(supabaseUrl);
-  const cleanKey = String(anonKey || '').trim();
+  const cleanKey = normalizeKey(anonKey);
   const cleanConv = String(convId || '').trim();
   if (!cleanKey || !cleanConv) return null;
 
@@ -167,6 +178,7 @@ function decryptExpenseFromCloud(exp, groupId, supabaseUrl, anonKey) {
 module.exports = {
   PREFIX_V1,
   isEncrypted,
+  getConfigFingerprint,
   isDirectConversationParticipant,
   encryptText,
   decryptText,

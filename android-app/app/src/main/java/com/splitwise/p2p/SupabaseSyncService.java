@@ -83,6 +83,7 @@ public class SupabaseSyncService {
     private volatile long lastCloudPurgeMs = 0L;
     private volatile long lastPresencePushMs = 0L;
     private volatile long lastSyncedMutationSeq = -1L;
+    private volatile int lastUnreadableCount = 0;
     private volatile boolean checkedUnreadableCheckpoints = false;
     private volatile boolean repairedUnpaddedHlc = false;
     private volatile boolean cloudSupportsGroupMeta = true;
@@ -125,13 +126,14 @@ public class SupabaseSyncService {
                 JSONObject obj = new JSONObject(raw);
                 this.enabled = obj.optBoolean("enabled", false);
                 this.supabaseUrl = normalizeUrl(obj.optString("url", ""));
-                this.anonKey = obj.optString("anonKey", "").trim();
+                this.anonKey = obj.optString("anonKey", "").replaceAll("\\s+", "");
                 this.lastSyncTime = obj.optString("lastSyncTime", "");
                 this.lastError = obj.optString("lastError", "");
                 this.connected = obj.optBoolean("connected", false);
                 if (this.enabled && !this.supabaseUrl.isEmpty() && !this.anonKey.isEmpty()) {
                     db.setCloudCryptoContext(this.supabaseUrl, this.anonKey, this.identity, false);
                 }
+                this.lastUnreadableCount = db.countUnreadableRecords();
             }
         } catch (Exception ignored) {}
     }
@@ -163,6 +165,8 @@ public class SupabaseSyncService {
             obj.put("backgroundSyncEnabled", isBackgroundSyncEnabled());
             obj.put("lastSyncTime", lastSyncTime.isEmpty() ? JSONObject.NULL : lastSyncTime);
             obj.put("lastError", lastError.isEmpty() ? JSONObject.NULL : lastError);
+            obj.put("keyFingerprint", MessageCrypto.getConfigFingerprint(supabaseUrl, anonKey));
+            obj.put("unreadableCount", lastUnreadableCount);
         } catch (Exception ignored) {}
         return obj;
     }
@@ -170,7 +174,7 @@ public class SupabaseSyncService {
     public JSONObject saveAndTestConfig(boolean enable, String rawUrl, String rawAnonKey) {
         JSONObject res = new JSONObject();
         String normUrl = normalizeUrl(rawUrl);
-        String cleanKey = rawAnonKey != null ? rawAnonKey.trim() : "";
+        String cleanKey = rawAnonKey != null ? rawAnonKey.replaceAll("\\s+", "") : "";
 
         if (!enable) {
             this.enabled = false;
@@ -198,7 +202,9 @@ public class SupabaseSyncService {
         this.supabaseUrl = normUrl;
         this.anonKey = cleanKey;
         this.lastError = "";
+        this.checkedUnreadableCheckpoints = false;
         db.setCloudCryptoContext(this.supabaseUrl, this.anonKey, this.identity);
+        this.lastUnreadableCount = db.countUnreadableRecords();
 
         try {
             testEndpoint(normUrl, cleanKey);
@@ -935,6 +941,7 @@ public class SupabaseSyncService {
             }
             }
             lastSyncedMutationSeq = db.getLocalMutationSeq();
+            lastUnreadableCount = db.countUnreadableRecords();
 
             // 3. Sync live cloud presence (online status + remote peer discovery)
             syncCloudPresenceInternal();
@@ -1257,7 +1264,7 @@ public class SupabaseSyncService {
 
     private String normalizeUrl(String raw) {
         if (raw == null) return "";
-        String u = raw.trim();
+        String u = raw.replaceAll("\\s+", "");
         while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
         if (u.endsWith("/rest/v1")) u = u.substring(0, u.length() - "/rest/v1".length());
         return u;

@@ -276,9 +276,26 @@ public final class MessageCrypto {
         }
     }
 
+    public static String getConfigFingerprint(String supabaseUrl, String anonKey) {
+        String normUrl = normalizeUrl(supabaseUrl);
+        String cleanKey = normalizeKey(anonKey);
+        if (cleanKey.isEmpty()) return "";
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest((normUrl + "\0" + cleanKey).getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(6);
+            for (int i = 0; i < 3; i++) {
+                sb.append(String.format(Locale.US, "%02X", digest[i]));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     private static SecretKeySpec deriveConversationKey(String supabaseUrl, String anonKey, String convId) {
         String normUrl = normalizeUrl(supabaseUrl);
-        String cleanKey = anonKey != null ? anonKey.trim() : "";
+        String cleanKey = normalizeKey(anonKey);
         String cleanConv = convId != null ? convId.trim() : "";
         if (cleanKey.isEmpty() || cleanConv.isEmpty()) {
             return null;
@@ -308,9 +325,14 @@ public final class MessageCrypto {
         return (safeConv + "\0" + safeId + "\0" + safeSender).getBytes(StandardCharsets.UTF_8);
     }
 
+    private static String normalizeKey(String raw) {
+        if (raw == null) return "";
+        return raw.replaceAll("\\s+", "");
+    }
+
     private static String normalizeUrl(String raw) {
         if (raw == null) return "";
-        String u = raw.trim().toLowerCase(Locale.US);
+        String u = raw.replaceAll("\\s+", "").toLowerCase(Locale.US);
         while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
         if (u.endsWith("/rest/v1")) u = u.substring(0, u.length() - "/rest/v1".length());
         return u;

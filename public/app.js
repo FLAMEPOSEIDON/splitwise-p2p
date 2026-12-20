@@ -6916,8 +6916,22 @@ async function loadMongoStatus() {
       }
       if (el.cloudConnectedProject) {
         const cleanHost = (status.url || '').replace(/^https?:\/\//i, '').replace(/\/+$/, '');
-        const keyTail = status.anonKey && status.anonKey.length > 6 ? ` • Key ••••${status.anonKey.slice(-6)}` : '';
-        el.cloudConnectedProject.textContent = status.lastError ? status.lastError : `${cleanHost}${keyTail}`;
+        const keyTag = status.keyFingerprint
+          ? ` • Key ID: ${status.keyFingerprint}`
+          : (status.anonKey && status.anonKey.length > 6 ? ` • Key ••••${status.anonKey.slice(-6)}` : '');
+        el.cloudConnectedProject.textContent = status.lastError ? status.lastError : `${cleanHost}${keyTag}`;
+      }
+      const mismatchEl = document.getElementById('cloud-key-mismatch-alert');
+      if (mismatchEl) {
+        const unreadable = Number(status.unreadableCount) || 0;
+        if (unreadable > 0) {
+          const fpTxt = status.keyFingerprint ? ` (this phone Key ID: ${escapeHtml(status.keyFingerprint)})` : '';
+          mismatchEl.innerHTML = `⚠️ <strong>${unreadable} encrypted item${unreadable === 1 ? '' : 's'} couldn't decrypt${fpTxt}.</strong><br>Both phones must use the exact same Supabase key (both <code>eyJ...</code> or both <code>sb_publishable_</code>). Tap <strong>✏️ Edit → Scan Friend's Cloud QR</strong> to match keys.`;
+          mismatchEl.style.display = 'block';
+        } else {
+          mismatchEl.style.display = 'none';
+          mismatchEl.innerHTML = '';
+        }
       }
       const bgRow = document.getElementById('cloud-bg-sync-row');
       const bgBtn = document.getElementById('btn-toggle-bg-sync');

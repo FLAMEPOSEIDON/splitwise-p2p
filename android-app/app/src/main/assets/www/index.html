@@ -501,6 +501,7 @@
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-disable-cloud-summary" style="color: var(--rose); border-color: rgba(244, 63, 94, 0.35);">Disable</button>
               </div>
             </div>
+            <div id="cloud-key-mismatch-alert" style="display: none; margin-top: 10px; padding: 9px 11px; border-radius: 8px; background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.45); color: #fde68a; font-size: 0.76rem; line-height: 1.4;"></div>
             <div id="cloud-bg-sync-row" style="display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.08);">
               <div style="min-width: 0;">
                 <div style="font-size: 0.82rem; font-weight: 700; color: var(--text);">⚡ Always-Online Live Sync (Optional)</div>
@@ -552,7 +553,7 @@
             1. Create a free project at <a href="https://supabase.com" target="_blank" rel="noopener noreferrer" style="color: var(--cyan); font-weight: 600; text-decoration: underline;">supabase.com</a>.<br>
             2. Open <strong>SQL Editor</strong> and run the <a href="https://raw.githubusercontent.com/FLAMEPOSEIDON/splitwise-p2p/main/supabase_schema.sql" download="supabase_schema.sql" target="_blank" rel="noopener noreferrer" style="color: var(--cyan); font-weight: 600; text-decoration: underline;"><code>supabase_schema.sql</code></a> script (tap to download).<br>
             3. Go to <strong>Project Settings → API</strong>, copy the <strong>Project URL</strong> &amp; <strong>anon public key</strong>, and paste above.<br>
-            4. Tap <strong>Share Config</strong> (or <strong>Show QR → Copy Cloud Invite</strong>) to configure friends' phones in 1 tap!<br>
+            4. <strong>Important:</strong> Every phone must use the <strong>exact same key</strong> (don't mix legacy <code>eyJ...</code> and <code>sb_publishable_</code> keys, or expenses show <em>[Encrypted message]</em>). Tap <strong>Share Config</strong> or <strong>QR</strong> to match automatically!<br>
             5. Connected cloud friends appear with live <strong>🟢 Online</strong> status in <strong>Live Peers</strong> and <strong>Chat</strong> for remote 1-on-1 DMs.
           </div>
         </div>
