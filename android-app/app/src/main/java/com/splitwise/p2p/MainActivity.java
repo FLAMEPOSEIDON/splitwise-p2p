@@ -250,23 +250,42 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
             }
         });
         webView.setWebViewClient(new WebViewClient() {
+            private boolean handleExternalUrl(String url) {
+                if (url == null) return true;
+                if (url.startsWith("file:") || url.startsWith("http://127.0.0.1") || url.startsWith("http://localhost")) {
+                    return false;
+                }
+                try {
+                    Uri uri = Uri.parse(url);
+                    String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.US) : "";
+                    String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.US) : "";
+                    if ("https".equals(scheme) && (
+                            host.equals("github.com")
+                            || host.equals("raw.githubusercontent.com")
+                            || host.equals("supabase.com")
+                            || host.equals("www.supabase.com")
+                    )) {
+                        Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(intent);
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "Failed to open external link: " + e.getMessage());
+                }
+                return true;
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 if (request != null && request.getUrl() != null) {
-                    String url = request.getUrl().toString();
-                    if (url.startsWith("file:") || url.startsWith("http://127.0.0.1") || url.startsWith("http://localhost")) {
-                        return false;
-                    }
+                    return handleExternalUrl(request.getUrl().toString());
                 }
-                return true; // Prevent WebView from redirecting to broken external pages
+                return true;
             }
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                if (url != null && (url.startsWith("file:") || url.startsWith("http://127.0.0.1") || url.startsWith("http://localhost"))) {
-                    return false;
-                }
-                return true;
+                return handleExternalUrl(url);
             }
 
             @Override
