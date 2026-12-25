@@ -553,6 +553,14 @@ class SupabaseSyncManager {
           );
         } catch (_) {}
       }
+      // Always prune cloud messages older than 30 days so the free DB never fills up
+      const defaultCutoff = expenses.isoMinusSeconds(2592000);
+      try {
+        await this._httpRequest(
+          'DELETE',
+          `${baseUrl}/rest/v1/messages?timestamp=lt.${encodeURIComponent(defaultCutoff)}`
+        );
+      } catch (_) {}
     } catch (_) {}
   }
 

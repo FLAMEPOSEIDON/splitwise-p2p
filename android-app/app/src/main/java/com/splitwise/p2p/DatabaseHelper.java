@@ -3068,17 +3068,21 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         return db.delete("messages", "group_id = ? AND timestamp < ?", new String[]{groupId, cutoff});
     }
 
+    private static final int DEFAULT_CHAT_TTL_SECONDS = 2592000; // 30 days default so DB never fills up
+
     public int purgeExpiredMessages() {
-        if (Boolean.FALSE.equals(sHasActiveRetentions)) return 0;
-        Map<String, Integer> retentions = getAllChatRetentions();
-        if (retentions.isEmpty()) return 0;
         SQLiteDatabase db = getWritableDatabase();
         ensureChatAndInviteTables(db);
         int deleted = 0;
-        for (Map.Entry<String, Integer> entry : retentions.entrySet()) {
-            String cutoff = isoMinusSeconds(entry.getValue());
-            deleted += db.delete("messages", "group_id = ? AND timestamp < ?", new String[]{entry.getKey(), cutoff});
+        if (!Boolean.FALSE.equals(sHasActiveRetentions)) {
+            Map<String, Integer> retentions = getAllChatRetentions();
+            for (Map.Entry<String, Integer> entry : retentions.entrySet()) {
+                String cutoff = isoMinusSeconds(entry.getValue());
+                deleted += db.delete("messages", "group_id = ? AND timestamp < ?", new String[]{entry.getKey(), cutoff});
+            }
         }
+        String defaultCutoff = isoMinusSeconds(DEFAULT_CHAT_TTL_SECONDS);
+        deleted += db.delete("messages", "timestamp < ?", new String[]{defaultCutoff});
         return deleted;
     }
 

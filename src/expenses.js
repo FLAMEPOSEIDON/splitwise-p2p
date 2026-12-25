@@ -1408,6 +1408,8 @@ function setChatRetention(groupId, ttlSeconds) {
   return res.changes || 0;
 }
 
+const DEFAULT_CHAT_TTL_SECONDS = 2592000; // 30 days default so DB never fills up
+
 function purgeExpiredMessages() {
   const rows = listAllChatRetentions();
   let deleted = 0;
@@ -1416,6 +1418,9 @@ function purgeExpiredMessages() {
     const res = db.prepare(`DELETE FROM messages WHERE group_id = ? AND timestamp < ?`).run(r.group_id, cutoff);
     deleted += (res.changes || 0);
   }
+  const defaultCutoff = isoMinusSeconds(DEFAULT_CHAT_TTL_SECONDS);
+  const defRes = db.prepare(`DELETE FROM messages WHERE timestamp < ?`).run(defaultCutoff);
+  deleted += (defRes.changes || 0);
   return deleted;
 }
 

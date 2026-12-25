@@ -84,6 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_member_removals_group_id ON public.member_removal
 CREATE INDEX IF NOT EXISTS idx_expenses_group_hlc ON public.expenses (group_id, updated_hlc);
 CREATE INDEX IF NOT EXISTS idx_messages_group_hlc ON public.messages (group_id, hlc);
 CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON public.messages (group_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_messages_timestamp_global ON public.messages (timestamp);
 CREATE INDEX IF NOT EXISTS idx_presence_last_seen ON public.cloud_presence (last_seen_at);
 
 -- Ensure anon/authenticated roles have schema & table privileges
@@ -155,3 +156,28 @@ BEGIN
   EXCEPTION WHEN duplicate_object THEN NULL;
   END;
 END $$;
+
+-- Automatically prune chat messages older than 30 days on every insert batch
+-- so the free Supabase database never fills up (runs once per statement using index).
+CREATE OR REPLACE FUNCTION public.cleanup_old_messages()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  DELETE FROM public.messages
+  WHERE timestamp < to_char((now() AT TIME ZONE 'UTC') - interval '30 days', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');
+  RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_cleanup_old_messages ON public.messages;
+CREATE TRIGGER trg_cleanup_old_messages
+  AFTER INSERT ON public.messages
+  FOR EACH STATEMENT
+  EXECUTE FUNCTION public.cleanup_old_messages();
+
+-- Immediate one-time cleanup of any messages older than 30 days
+DELETE FROM public.messages
+WHERE timestamp < to_char((now() AT TIME ZONE 'UTC') - interval '30 days', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');

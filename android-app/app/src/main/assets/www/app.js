@@ -6043,7 +6043,7 @@ async function refreshUnreadBadges() {
 
 function formatRetentionShort(ttlSeconds) {
   const ttl = Number(ttlSeconds) || 0;
-  if (ttl <= 0) return 'Off';
+  if (ttl <= 0) return '30d';
   if (ttl <= 3600) return '1h';
   if (ttl <= 86400) return '24h';
   if (ttl <= 604800) return '7d';
@@ -6115,7 +6115,7 @@ window.applyChatRetention = async function(ttlSeconds) {
   showToast(
     state.activeChatRetention > 0
       ? `⏱️ Auto-delete set to ${label} (Local + Cloud)${deletedCount > 0 ? ` • Purged ${deletedCount}` : ''}`
-      : '♾️ Auto-delete turned off for this chat'
+      : '🗓️ Reset to default 30-day auto-clear (Local + Cloud)'
   );
   await loadMessages(targetId, false);
   refreshUnreadBadges();

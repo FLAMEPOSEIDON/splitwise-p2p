@@ -424,7 +424,6 @@ public class SupabaseSyncService {
             }
             lastCloudPurgeMs = now;
             Map<String, Integer> retentions = db.getAllChatRetentions();
-            if (retentions.isEmpty()) return;
             for (Map.Entry<String, Integer> entry : retentions.entrySet()) {
                 String gid = entry.getKey();
                 int ttl = entry.getValue();
@@ -437,6 +436,13 @@ public class SupabaseSyncService {
                 } catch (Exception ex) {
                     Log.d(TAG, "Cloud expired chat cleanup deferred for " + gid + ": " + ex.getMessage());
                 }
+            }
+            // Always prune cloud messages older than 30 days so the free DB never fills up
+            String defaultCutoffIso = db.isoMinusSeconds(2592000);
+            try {
+                httpRequest("DELETE", supabaseUrl + "/rest/v1/messages?timestamp=lt." + urlEnc(defaultCutoffIso), null, null);
+            } catch (Exception ex) {
+                Log.d(TAG, "Global 30-day cloud chat cleanup deferred: " + ex.getMessage());
             }
         } catch (Exception e) {
             Log.d(TAG, "Cloud retention purge skipped: " + e.getMessage());
