@@ -4244,3 +4244,64 @@ body.group-chat-active.keyboard-open .bottom-nav {
 .cat-picker-tile.selected .cat-picker-name {
   color: #ecfdf5;
 }
+
+/* Group Members Tab Cards & Owner Remove Button */
+#tab-content-members {
+  padding-bottom: 28px;
+}
+
+.member-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  margin-bottom: 10px;
+}
+
+.member-item .member-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, var(--primary), var(--cyan));
+  color: #ffffff;
+  font-weight: 700;
+  font-size: 1rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.member-item .member-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-weight: 600;
+  font-size: 0.94rem;
+  color: var(--text);
+  line-height: 1.25;
+}
+
+.btn.btn-secondary.btn-remove-member {
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 6px 12px;
+  color: var(--rose);
+  border: 1px solid rgba(244, 63, 94, 0.45);
+  background: rgba(244, 63, 94, 0.12);
+  border-radius: var(--radius-sm);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.btn.btn-secondary.btn-remove-member:hover,
+.btn.btn-secondary.btn-remove-member:active {
+  background: rgba(244, 63, 94, 0.24);
+  border-color: var(--rose);
+  color: #fff1f2;
+}
