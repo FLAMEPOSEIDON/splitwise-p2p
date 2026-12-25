@@ -431,6 +431,14 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                     "public_key TEXT NOT NULL, " +
                     "first_seen_at TEXT NOT NULL, " +
                     "last_seen_at TEXT NOT NULL);");
+            db.execSQL("CREATE TABLE IF NOT EXISTS member_removals (" +
+                    "id TEXT PRIMARY KEY, " +
+                    "group_id TEXT NOT NULL, " +
+                    "member_id TEXT NOT NULL, " +
+                    "device_id TEXT NOT NULL, " +
+                    "name TEXT NOT NULL DEFAULT '', " +
+                    "removed_by TEXT NOT NULL, " +
+                    "removed_at TEXT NOT NULL);");
             sTablesEnsured = true;
         } catch (Exception ignored) {}
     }
@@ -507,7 +515,13 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         String name = "Someone";
         try (Cursor c = db.rawQuery("SELECT name FROM members WHERE id = ?", new String[]{memberId})) {
             if (c.moveToFirst()) {
-                name = c.getString(0);
+                return c.getString(0);
+            }
+        } catch (Exception ignored) {}
+        try (Cursor rc = db.rawQuery("SELECT name FROM member_removals WHERE member_id = ? LIMIT 1", new String[]{memberId})) {
+            if (rc.moveToFirst()) {
+                String n = rc.getString(0);
+                if (n != null && !n.trim().isEmpty()) return n.trim() + " (left)";
             }
         } catch (Exception ignored) {}
         return name;
@@ -661,9 +675,14 @@ public class DatabaseHelper extends SQLiteOpenHelper {
 
     public void upsertMember(String id, String groupId, String name, String deviceId, String joinedAt) {
         SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
         String trimmedName = (name != null && !name.trim().isEmpty()) ? name.trim() : "Unknown";
         String devId = (deviceId != null && !deviceId.trim().isEmpty()) ? deviceId.trim() : "dev_" + UUID.randomUUID().toString().substring(0, 8);
         String jAt = joinedAt != null ? joinedAt : nowIso();
+
+        if (isMemberRemoved(groupId, id, devId)) {
+            return;
+        }
 
         Cursor c = db.rawQuery("SELECT id FROM members WHERE group_id = ? AND device_id = ?",
                 new String[]{groupId, devId});
@@ -684,6 +703,291 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         cv.put("device_id", devId);
         cv.put("joined_at", jAt);
         db.insertWithOnConflict("members", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    public boolean isMemberRemoved(String groupId, String memberId, String deviceId) {
+        if (groupId == null || groupId.isEmpty()) return false;
+        SQLiteDatabase db = getReadableDatabase();
+        ensureChatAndInviteTables(db);
+        if (memberId != null && !memberId.isEmpty()) {
+            try (Cursor c = db.rawQuery("SELECT 1 FROM member_removals WHERE group_id = ? AND member_id = ? LIMIT 1", new String[]{groupId, memberId})) {
+                if (c.moveToFirst()) return true;
+            } catch (Exception ignored) {}
+        }
+        if (deviceId != null && !deviceId.isEmpty()) {
+            try (Cursor c = db.rawQuery("SELECT 1 FROM member_removals WHERE group_id = ? AND device_id = ? LIMIT 1", new String[]{groupId, deviceId})) {
+                if (c.moveToFirst()) return true;
+            } catch (Exception ignored) {}
+        }
+        return false;
+    }
+
+    public void clearMemberRemoval(String groupId, String deviceId) {
+        if (groupId == null || groupId.isEmpty() || deviceId == null || deviceId.isEmpty()) return;
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        try {
+            db.delete("member_removals", "group_id = ? AND device_id = ?", new String[]{groupId, deviceId});
+        } catch (Exception ignored) {}
+    }
+
+    public JSONArray listFormerMembers(String groupId) {
+        JSONArray arr = new JSONArray();
+        if (groupId == null || groupId.isEmpty()) return arr;
+        SQLiteDatabase db = getReadableDatabase();
+        ensureChatAndInviteTables(db);
+        try (Cursor c = db.rawQuery(
+                "SELECT id, group_id, member_id, device_id, name, removed_by, removed_at FROM member_removals WHERE group_id = ? ORDER BY removed_at DESC",
+                new String[]{groupId})) {
+            while (c.moveToNext()) {
+                JSONObject o = new JSONObject();
+                o.put("id", c.getString(0));
+                o.put("group_id", c.getString(1));
+                o.put("member_id", c.getString(2));
+                o.put("device_id", c.getString(3));
+                o.put("name", c.getString(4));
+                o.put("removed_by", c.getString(5));
+                o.put("removed_at", c.getString(6));
+                arr.put(o);
+            }
+        } catch (Exception ignored) {}
+        return arr;
+    }
+
+    private JSONObject recordMemberRemoval(String groupId, String memberId, String deviceId, String name, String removedBy, String removedAt) {
+        JSONObject o = new JSONObject();
+        try {
+            SQLiteDatabase db = getWritableDatabase();
+            ensureChatAndInviteTables(db);
+            String ts = (removedAt != null && !removedAt.isEmpty()) ? removedAt : nowIso();
+            String safeMem = memberId != null ? memberId : "";
+            String safeDev = deviceId != null ? deviceId : "";
+            String safeName = (name != null && !name.trim().isEmpty()) ? name.trim() : "Member";
+            String safeBy = removedBy != null ? removedBy : "";
+            String remId = "rem_" + groupId + "_" + (!safeMem.isEmpty() ? safeMem : safeDev);
+
+            ContentValues cv = new ContentValues();
+            cv.put("id", remId);
+            cv.put("group_id", groupId);
+            cv.put("member_id", safeMem);
+            cv.put("device_id", safeDev);
+            cv.put("name", safeName);
+            cv.put("removed_by", safeBy);
+            cv.put("removed_at", ts);
+            db.insertWithOnConflict("member_removals", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+
+            o.put("id", remId);
+            o.put("group_id", groupId);
+            o.put("member_id", safeMem);
+            o.put("device_id", safeDev);
+            o.put("name", safeName);
+            o.put("removed_by", safeBy);
+            o.put("removed_at", ts);
+        } catch (Exception ignored) {}
+        return o;
+    }
+
+    public JSONObject removeMemberFromGroup(String groupId, String targetMemberId, String actorDeviceId) {
+        JSONObject out = new JSONObject();
+        try {
+            if (groupId == null || groupId.isEmpty() || targetMemberId == null || targetMemberId.isEmpty()) {
+                out.put("success", false);
+                out.put("error", "Missing group or member ID");
+                return out;
+            }
+            JSONObject group = getGroup(groupId);
+            if (group == null) {
+                out.put("success", false);
+                out.put("error", "Group not found");
+                return out;
+            }
+            SQLiteDatabase db = getWritableDatabase();
+            ensureChatAndInviteTables(db);
+            String memName = null;
+            String memDevId = null;
+            try (Cursor c = db.rawQuery("SELECT name, device_id FROM members WHERE id = ? AND group_id = ?", new String[]{targetMemberId, groupId})) {
+                if (c.moveToFirst()) {
+                    memName = c.getString(0);
+                    memDevId = c.getString(1);
+                }
+            }
+            if (memDevId == null) {
+                out.put("success", false);
+                out.put("error", "Member not found");
+                return out;
+            }
+
+            String createdBy = group.optString("created_by", "");
+            boolean isSelfLeave = actorDeviceId != null && !actorDeviceId.isEmpty() && actorDeviceId.equals(memDevId);
+            boolean isOwner = actorDeviceId != null && !actorDeviceId.isEmpty() && !createdBy.isEmpty() && createdBy.equals(actorDeviceId);
+            if (!isSelfLeave && !isOwner) {
+                out.put("success", false);
+                out.put("error", "Only the group owner can remove other members");
+                return out;
+            }
+
+            String removedAt = nowIso();
+            JSONObject removal = recordMemberRemoval(groupId, targetMemberId, memDevId, memName, actorDeviceId, removedAt);
+            db.delete("members", "id = ? AND group_id = ?", new String[]{targetMemberId, groupId});
+            noteLocalMutation();
+
+            String actType = isSelfLeave ? "MEMBER_LEFT" : "MEMBER_REMOVED";
+            String actTitle = isSelfLeave ? (memName + " left the group") : (memName + " was removed");
+            logActivity(groupId, actType, "🚪", actTitle, "from \"" + group.optString("name", "Group") + "\"", null, 0, removedAt, todayDate());
+
+            out.put("success", true);
+            out.put("groupId", groupId);
+            out.put("memberId", targetMemberId);
+            out.put("deviceId", memDevId);
+            out.put("name", memName);
+            out.put("removedBy", actorDeviceId != null ? actorDeviceId : "");
+            out.put("removedAt", removedAt);
+            out.put("selfLeft", isSelfLeave);
+            out.put("removal", removal);
+        } catch (Exception e) {
+            try {
+                out.put("success", false);
+                out.put("error", e.getMessage() != null ? e.getMessage() : "Error removing member");
+            } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    public boolean applyRemoteMemberRemoval(String groupId, String memberId, String deviceId, String name, String removedBy, String removedAt, String myDeviceId) {
+        if (groupId == null || groupId.isEmpty()) return false;
+        if ((memberId == null || memberId.isEmpty()) && (deviceId == null || deviceId.isEmpty())) return false;
+        JSONObject group = getGroup(groupId);
+        if (group == null) return false;
+
+        String createdBy = group.optString("created_by", "");
+        boolean isSelfLeave = removedBy != null && !removedBy.isEmpty() && removedBy.equals(deviceId);
+        boolean isOwnerAction = removedBy != null && !removedBy.isEmpty() && !createdBy.isEmpty() && removedBy.equals(createdBy);
+        if (!isSelfLeave && !isOwnerAction) return false;
+
+        if (myDeviceId != null && !myDeviceId.isEmpty() && myDeviceId.equals(deviceId)) {
+            markGroupLeftLocally(groupId, group.optString("name", "Group"));
+            return true;
+        }
+
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        String foundId = null;
+        String foundName = null;
+        String foundDev = null;
+        if (memberId != null && !memberId.isEmpty()) {
+            try (Cursor c = db.rawQuery("SELECT id, name, device_id FROM members WHERE id = ? AND group_id = ?", new String[]{memberId, groupId})) {
+                if (c.moveToFirst()) {
+                    foundId = c.getString(0);
+                    foundName = c.getString(1);
+                    foundDev = c.getString(2);
+                }
+            }
+        } else {
+            try (Cursor c = db.rawQuery("SELECT id, name, device_id FROM members WHERE group_id = ? AND device_id = ?", new String[]{groupId, deviceId})) {
+                if (c.moveToFirst()) {
+                    foundId = c.getString(0);
+                    foundName = c.getString(1);
+                    foundDev = c.getString(2);
+                }
+            }
+        }
+        if (foundId == null && isMemberRemoved(groupId, memberId, deviceId)) {
+            return false;
+        }
+
+        String finalMemId = foundId != null ? foundId : (memberId != null ? memberId : "");
+        String finalDevId = foundDev != null ? foundDev : (deviceId != null ? deviceId : "");
+        String finalName = foundName != null ? foundName : ((name != null && !name.isEmpty()) ? name : "Member");
+        String ts = (removedAt != null && !removedAt.isEmpty()) ? removedAt : nowIso();
+
+        recordMemberRemoval(groupId, finalMemId, finalDevId, finalName, removedBy, ts);
+        if (foundId != null) {
+            db.delete("members", "id = ? AND group_id = ?", new String[]{foundId, groupId});
+        } else if (!finalDevId.isEmpty()) {
+            db.delete("members", "group_id = ? AND device_id = ?", new String[]{groupId, finalDevId});
+        }
+        String actType = isSelfLeave ? "MEMBER_LEFT" : "MEMBER_REMOVED";
+        String actTitle = isSelfLeave ? (finalName + " left the group") : (finalName + " was removed");
+        logActivity(groupId, actType, "🚪", actTitle, "from \"" + group.optString("name", "Group") + "\"", null, 0, ts, todayDate());
+        noteLocalMutation();
+        return true;
+    }
+
+    public void markGroupLeftLocally(String groupId, String groupName) {
+        if (groupId == null || groupId.trim().isEmpty()) return;
+        String gName = (groupName != null && !groupName.trim().isEmpty()) ? groupName.trim() : getGroupName(groupId);
+        deleteGroup(groupId, true);
+        SQLiteDatabase db = getWritableDatabase();
+        ensureChatAndInviteTables(db);
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put("group_id", groupId);
+            cv.put("group_name", gName);
+            cv.put("inviter_name", "");
+            cv.put("inviter_device_id", "");
+            cv.put("received_at", nowIso());
+            cv.put("status", "LEFT");
+            db.insertWithOnConflict("group_invites", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        } catch (Exception ignored) {}
+        logActivity("", "GROUP_LEFT", "🚪", "Left group", "You left \"" + gName + "\"", null, 0, nowIso(), todayDate());
+        noteLocalMutation();
+    }
+
+    public JSONObject leaveGroup(String groupId, String myDeviceId) {
+        JSONObject out = new JSONObject();
+        try {
+            if (groupId == null || groupId.trim().isEmpty()) {
+                out.put("success", false);
+                out.put("error", "Missing group ID");
+                return out;
+            }
+            JSONObject group = getGroup(groupId);
+            if (group == null) {
+                out.put("success", false);
+                out.put("error", "Group not found");
+                return out;
+            }
+            String gName = group.optString("name", "Group");
+            String memberId = "";
+            String memberName = "Member";
+            SQLiteDatabase db = getReadableDatabase();
+            if (myDeviceId != null && !myDeviceId.isEmpty()) {
+                try (Cursor c = db.rawQuery("SELECT id, name FROM members WHERE group_id = ? AND device_id = ?", new String[]{groupId, myDeviceId})) {
+                    if (c.moveToFirst()) {
+                        memberId = c.getString(0);
+                        memberName = c.getString(1);
+                    }
+                } catch (Exception ignored) {}
+            }
+            String removedAt = nowIso();
+            JSONObject removal = new JSONObject();
+            removal.put("id", "rem_" + groupId + "_" + (!memberId.isEmpty() ? memberId : myDeviceId));
+            removal.put("group_id", groupId);
+            removal.put("member_id", memberId);
+            removal.put("device_id", myDeviceId != null ? myDeviceId : "");
+            removal.put("name", memberName);
+            removal.put("removed_by", myDeviceId != null ? myDeviceId : "");
+            removal.put("removed_at", removedAt);
+
+            markGroupLeftLocally(groupId, gName);
+
+            out.put("success", true);
+            out.put("groupId", groupId);
+            out.put("groupName", gName);
+            out.put("memberId", memberId);
+            out.put("deviceId", myDeviceId != null ? myDeviceId : "");
+            out.put("name", memberName);
+            out.put("removedBy", myDeviceId != null ? myDeviceId : "");
+            out.put("removedAt", removedAt);
+            out.put("selfLeft", true);
+            out.put("removal", removal);
+        } catch (Exception e) {
+            try {
+                out.put("success", false);
+                out.put("error", e.getMessage() != null ? e.getMessage() : "Error leaving group");
+            } catch (Exception ignored) {}
+        }
+        return out;
     }
 
     public void updateMemberNameForDevice(String deviceId, String newName) {
@@ -813,6 +1117,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     }
 
     public void joinGroup(String groupId, String groupName, String deviceId, String yourName) {
+        clearMemberRemoval(groupId, deviceId);
         SQLiteDatabase db = getWritableDatabase();
         Cursor c = db.rawQuery("SELECT id, name FROM groups WHERE id = ?", new String[]{groupId});
         boolean exists = c.moveToFirst();
@@ -950,11 +1255,16 @@ public class DatabaseHelper extends SQLiteOpenHelper {
     }
 
     public void deleteGroup(String groupId) {
+        deleteGroup(groupId, false);
+    }
+
+    public void deleteGroup(String groupId, boolean skipActivityLog) {
         if (groupId == null || groupId.trim().isEmpty()) return;
         SQLiteDatabase db = getWritableDatabase();
         String groupName = getGroupName(groupId);
         db.delete("expenses", "group_id = ?", new String[]{groupId});
         db.delete("members", "group_id = ?", new String[]{groupId});
+        try { db.delete("member_removals", "group_id = ?", new String[]{groupId}); } catch (Exception ignored) {}
         db.delete("sync_state", "group_id = ?", new String[]{groupId});
         db.delete("activity_log", "group_id = ?", new String[]{groupId});
         try { db.delete("messages", "group_id = ?", new String[]{groupId}); } catch (Exception ignored) {}
@@ -965,7 +1275,9 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         try { db.delete("group_meta", "group_id = ?", new String[]{groupId}); } catch (Exception ignored) {}
         try { db.delete("recurring_expenses", "group_id = ?", new String[]{groupId}); } catch (Exception ignored) {}
         db.delete("groups", "id = ?", new String[]{groupId});
-        logActivity("", "GROUP_DELETED", "🗑️", "Group deleted", "\"" + groupName + "\" and all its data were deleted", null, 0, nowIso(), todayDate());
+        if (!skipActivityLog) {
+            logActivity("", "GROUP_DELETED", "🗑️", "Group deleted", "\"" + groupName + "\" and all its data were deleted", null, 0, nowIso(), todayDate());
+        }
     }
 
     public Set<String> getArchivedGroupIds(SQLiteDatabase db) {

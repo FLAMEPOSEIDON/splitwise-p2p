@@ -196,6 +196,8 @@ const el = {
   btnShowGroupQr: document.getElementById('btn-show-group-qr'),
   btnImportCsvDetail: document.getElementById('btn-import-csv-detail'),
   btnExportCsv: document.getElementById('btn-export-csv'),
+  btnLeaveGroup: document.getElementById('btn-leave-group'),
+  btnMembersLeaveGroup: document.getElementById('btn-members-leave-group'),
   btnDeleteGroup: document.getElementById('btn-delete-group'),
 
   tabContentExpenses: document.getElementById('tab-content-expenses'),
@@ -1002,6 +1004,20 @@ async function fetchApi(endpoint, options = {}) {
         }
         return { success: false, error: 'Update APK to save group customization' };
       }
+      const matchLeave = endpoint.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/leave$/);
+      if (matchLeave && options.method === 'POST') {
+        if (typeof window.AndroidBridge.leaveGroup === 'function') {
+          return JSON.parse(window.AndroidBridge.leaveGroup(matchLeave[1]) || '{"success":false}');
+        }
+        return { success: false, error: 'Please update the APK to leave groups' };
+      }
+      const matchRemoveMember = endpoint.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/members\/([a-zA-Z0-9_-]+)$/);
+      if (matchRemoveMember && options.method === 'DELETE') {
+        if (typeof window.AndroidBridge.removeMemberFromGroup === 'function') {
+          return JSON.parse(window.AndroidBridge.removeMemberFromGroup(matchRemoveMember[1], matchRemoveMember[2]) || '{"success":false}');
+        }
+        return { success: false, error: 'Please update the APK to remove members' };
+      }
       const matchDetail = endpoint.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)$/);
       if (matchDetail && (!options.method || options.method === 'GET')) {
         return JSON.parse(window.AndroidBridge.getGroupDetail(matchDetail[1]));
@@ -1698,15 +1714,29 @@ function openGroupInfo(groupId) {
 
   if (infoMembersList && group.members) {
     const myDevId = state.info && state.info.deviceId;
+    const isOwner = Boolean(myDevId && group.created_by && group.created_by === myDevId);
     infoMembersList.innerHTML = group.members.map((m) => {
       const isMe = myDevId && m.device_id === myDevId;
+      const isGroupOwner = Boolean(group.created_by && m.device_id === group.created_by);
+      const ownerBadge = isGroupOwner ? '<span class="member-owner-badge">👑 Owner</span>' : '';
+      const removeBtn = (isOwner && !isMe)
+        ? `<button type="button" class="btn btn-secondary btn-sm btn-remove-member btn-info-remove-member" data-group-id="${escapeHtml(group.id)}" data-member-id="${escapeHtml(m.id)}" data-member-name="${escapeHtml(m.name)}">Remove</button>`
+        : `<div style="font-size: 0.72rem; color: var(--text-dim); font-family: monospace;">${(m.device_id || 'local').slice(0, 8)}</div>`;
       return `
-        <div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; background: var(--bg-card); border-radius: 8px; border: 1px solid var(--border);">
-          <div style="font-weight: 600; font-size: 0.9rem;">${escapeHtml(m.name)} ${isMe ? '<span style="color:var(--primary); font-size:0.75rem;">(You)</span>' : ''}</div>
-          <div style="font-size: 0.72rem; color: var(--text-dim); font-family: monospace;">${m.device_id.slice(0, 8)}</div>
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; background: var(--bg-card); border-radius: 8px; border: 1px solid var(--border);">
+          <div style="font-weight: 600; font-size: 0.9rem; min-width: 0; overflow-wrap: anywhere;">${escapeHtml(m.name)} ${isMe ? '<span style="color:var(--primary); font-size:0.75rem;">(You)</span>' : ''}${ownerBadge}</div>
+          ${removeBtn}
         </div>
       `;
     }).join('');
+    if (!infoMembersList.dataset.delegatedBound) {
+      infoMembersList.dataset.delegatedBound = '1';
+      infoMembersList.addEventListener('click', (e) => {
+        const btn = e.target.closest('.btn-info-remove-member');
+        if (!btn) return;
+        removeMemberFromGroup(btn.dataset.groupId || '', btn.dataset.memberId || '', btn.dataset.memberName || '');
+      });
+    }
   }
 
   openModal('modal-group-info');
@@ -2098,7 +2128,7 @@ function renderGroupDetail() {
   }
 }
 
-function buildDisambiguatedMemberMap(members) {
+function buildDisambiguatedMemberMap(members, formerMembers = null) {
   const myDeviceId = state.info && state.info.deviceId;
   const myDevName = state.info && state.info.deviceName;
   const nameCounts = {};
@@ -2115,6 +2145,15 @@ function buildDisambiguatedMemberMap(members) {
     const isDup = (nameCounts[baseName.toLowerCase()] || 0) > 1;
     const tag = (!isMe && isDup && m.device_id) ? ` • ${m.device_id.slice(0, 4)}` : '';
     map[m.id] = `${baseName}${tag}${isMe ? ' (You)' : ''}`;
+  }
+  const former = Array.isArray(formerMembers)
+    ? formerMembers
+    : ((state.currentGroupData && Array.isArray(state.currentGroupData.formerMembers)) ? state.currentGroupData.formerMembers : []);
+  for (const fm of former) {
+    const fmId = fm && (fm.member_id || fm.id);
+    if (fmId && !map[fmId]) {
+      map[fmId] = `${(fm.name || 'Member').trim()} (left)`;
+    }
   }
   return map;
 }
@@ -3392,7 +3431,13 @@ function renderMembersList(members, groupId) {
   const myDeviceId = state.info && state.info.deviceId;
   const myDevName = state.info && state.info.deviceName;
   const peers = (state.info && state.info.peers) || [];
-  const memSig = `${groupId}|${myDeviceId || ''}|${myDevName || ''}|${(members || []).map((m) => `${m.id}:${m.device_id}:${m.name}`).join(',')}|${peers.map((p) => `${p.deviceId}:${p.name}:${Boolean(p.isOnline)}:${Boolean(p.isCloudOnline)}`).join(',')}`;
+  const activeGrp = (state.currentGroupData && state.currentGroupData.group && state.currentGroupData.group.id === groupId)
+    ? state.currentGroupData.group
+    : (state.groups || []).find((g) => g.id === groupId);
+  const createdBy = (activeGrp && activeGrp.created_by) ? activeGrp.created_by : '';
+  const isOwner = Boolean(myDeviceId && createdBy && createdBy === myDeviceId);
+
+  const memSig = `${groupId}|${createdBy}|${myDeviceId || ''}|${myDevName || ''}|${(members || []).map((m) => `${m.id}:${m.device_id}:${m.name}`).join(',')}|${peers.map((p) => `${p.deviceId}:${p.name}:${Boolean(p.isOnline)}:${Boolean(p.isCloudOnline)}`).join(',')}`;
   if (el.membersListContainer && el.membersListContainer.dataset.renderSig === memSig) {
     return;
   }
@@ -3407,6 +3452,7 @@ function renderMembersList(members, groupId) {
     .map(
       (m) => {
         const isMe = myDeviceId && m.device_id === myDeviceId;
+        const isGroupOwner = Boolean(createdBy && m.device_id === createdBy);
         const baseName = isMe && myDevName ? myDevName : m.name;
         const isDup = (nameCounts[(baseName || '').trim().toLowerCase()] || 0) > 1;
         const displayName = (!isMe && isDup && m.device_id) ? `${baseName} • ${m.device_id.slice(0, 4)}` : baseName;
@@ -3417,18 +3463,26 @@ function renderMembersList(members, groupId) {
         const onlinePill = peerFlags.isOnline
           ? `<span class="peer-tech-badge cloud-online" style="margin-left: 6px;">🟢 Online</span>`
           : (peerFlags.isCloud ? `<span class="peer-tech-badge cloud-offline" style="margin-left: 6px;">⚪ Offline</span>` : '');
+        const ownerBadge = isGroupOwner ? '<span class="member-owner-badge">👑 Owner</span>' : '';
         const guestBadge = isGuestSlot ? '<span class="guest-member-badge">Guest</span>' : '';
         const slotLabel = isGuestSlot ? ' • guest' : (isPlaceholder ? ' • offline slot' : '');
+        const actionBtns = [];
+        if (isPlaceholder) {
+          actionBtns.push(`<button type="button" class="btn btn-secondary btn-sm btn-claim-member" data-group-id="${escapeHtml(groupId)}" data-member-id="${escapeHtml(m.id)}" data-member-name="${escapeHtml(m.name)}" style="font-size: 0.72rem; padding: 4px 8px;">🔗 This is me</button>`);
+        }
+        if (isOwner && !isMe) {
+          actionBtns.push(`<button type="button" class="btn btn-secondary btn-sm btn-remove-member" data-group-id="${escapeHtml(groupId)}" data-member-id="${escapeHtml(m.id)}" data-member-name="${escapeHtml(m.name)}">Remove</button>`);
+        }
         return `
-    <div class="member-item" style="justify-content: space-between;">
-      <div style="display: flex; align-items: center; gap: 12px;">
+    <div class="member-item" style="justify-content: space-between; gap: 10px;">
+      <div style="display: flex; align-items: center; gap: 12px; min-width: 0;">
         <div class="member-avatar">${escapeHtml((displayName || 'M')[0]).toUpperCase()}</div>
-        <div>
-          <div class="member-name">${escapeHtml(displayName)} ${isMe ? '<span style="font-size:0.75rem; color:var(--primary); font-weight:700;">(You)</span>' : ''}${guestBadge}${onlinePill}</div>
+        <div style="min-width: 0;">
+          <div class="member-name">${escapeHtml(displayName)} ${isMe ? '<span style="font-size:0.75rem; color:var(--primary); font-weight:700;">(You)</span>' : ''}${ownerBadge}${guestBadge}${onlinePill}</div>
           <div style="font-size: 0.75rem; color: var(--text-dim); font-family: monospace;">Device: ${(m.device_id || 'local').slice(0, 8)}${slotLabel}</div>
         </div>
       </div>
-      ${isPlaceholder ? `<button type="button" class="btn btn-secondary btn-sm btn-claim-member" data-group-id="${escapeHtml(groupId)}" data-member-id="${escapeHtml(m.id)}" data-member-name="${escapeHtml(m.name)}" style="font-size: 0.72rem; padding: 4px 8px;">🔗 This is me</button>` : ''}
+      ${actionBtns.length > 0 ? `<div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end;">${actionBtns.join('')}</div>` : ''}
     </div>
   `;
       }
@@ -3438,6 +3492,11 @@ function renderMembersList(members, groupId) {
   if (!el.membersListContainer.dataset.delegatedBound) {
     el.membersListContainer.dataset.delegatedBound = '1';
     el.membersListContainer.addEventListener('click', (e) => {
+      const remBtn = e.target.closest('.btn-remove-member');
+      if (remBtn) {
+        removeMemberFromGroup(remBtn.dataset.groupId || '', remBtn.dataset.memberId || '', remBtn.dataset.memberName || '');
+        return;
+      }
       const btn = e.target.closest('.btn-claim-member');
       if (btn) {
         claimExistingMember(btn.dataset.groupId || '', btn.dataset.memberId || '', btn.dataset.memberName || '');
@@ -4598,6 +4657,78 @@ async function deleteCurrentGroup() {
   }
 }
 
+async function leaveGroupById(groupId) {
+  const targetGid = groupId || state.activeGroupId;
+  if (!targetGid) return;
+  const grpObj = (state.currentGroupData && state.currentGroupData.group && state.currentGroupData.group.id === targetGid)
+    ? state.currentGroupData
+    : (state.groups || []).find((g) => g.id === targetGid);
+  const groupName = (grpObj && grpObj.group ? grpObj.group.name : (grpObj && grpObj.name)) || 'this group';
+  const myDevId = state.info && state.info.deviceId;
+  const membersList = (grpObj && grpObj.members) || [];
+  const balMap = (grpObj && grpObj.balances) || {};
+  const myMem = myDevId ? membersList.find((m) => m.device_id === myDevId) : null;
+  const myBal = myMem ? (Number(balMap[myMem.id]) || 0) : 0;
+
+  let balWarn = '';
+  if (myBal > 0.01) balWarn = `\n\n⚠️ Note: You are currently owed ${formatMoney(myBal)} in this group.`;
+  else if (myBal < -0.01) balWarn = `\n\n⚠️ Note: You currently owe ${formatMoney(Math.abs(myBal))} in this group.`;
+
+  const confirmed = confirm(`Leave "${groupName}"?${balWarn}\n\nThis group will be removed from your device and other members will see you left.`);
+  if (!confirmed) return;
+
+  const res = await fetchApi(`/api/groups/${targetGid}/leave`, { method: 'POST' });
+  if (res && res.success) {
+    closeModal('modal-group-actions');
+    closeModal('modal-group-info');
+    showToast(`Left "${groupName}"`);
+    if (state.activeGroupId === targetGid) {
+      state.activeGroupId = null;
+      state.currentGroupData = null;
+      switchView('view-groups');
+    }
+    await refreshData();
+  } else {
+    showToast((res && res.error) || 'Could not leave group');
+  }
+}
+window.leaveGroupById = leaveGroupById;
+
+async function removeMemberFromGroup(groupId, memberId, memberName) {
+  if (!groupId || !memberId) return;
+  const grpObj = (state.currentGroupData && state.currentGroupData.group && state.currentGroupData.group.id === groupId)
+    ? state.currentGroupData
+    : (state.groups || []).find((g) => g.id === groupId);
+  const groupName = (grpObj && grpObj.group ? grpObj.group.name : (grpObj && grpObj.name)) || 'this group';
+  const balMap = (grpObj && grpObj.balances) || {};
+  const memBal = Number(balMap[memberId]) || 0;
+
+  let balWarn = '';
+  if (memBal > 0.01) balWarn = `\n\n⚠️ ${memberName} is currently owed ${formatMoney(memBal)}. Past expenses stay in history as "${memberName} (left)".`;
+  else if (memBal < -0.01) balWarn = `\n\n⚠️ ${memberName} currently owes ${formatMoney(Math.abs(memBal))}. Past expenses stay in history as "${memberName} (left)".`;
+
+  const confirmed = confirm(`Remove "${memberName}" from "${groupName}"?${balWarn}\n\nOnly the group owner can remove members.`);
+  if (!confirmed) return;
+
+  const res = await fetchApi(`/api/groups/${groupId}/members/${memberId}`, { method: 'DELETE' });
+  if (res && res.success) {
+    showToast(`Removed "${memberName}" from "${groupName}"`);
+    await refreshData();
+    if (state.activeGroupId === groupId) {
+      await loadGroupDetail(groupId, false);
+    }
+    const infoModal = document.getElementById('modal-group-info');
+    if (infoModal && infoModal.classList.contains('open')) {
+      openGroupInfo(groupId);
+    }
+  } else {
+    showToast((res && res.error) || 'Only the group owner can remove members');
+  }
+}
+window.removeMemberFromGroup = removeMemberFromGroup;
+
+safeOn(el.btnLeaveGroup, 'click', () => leaveGroupById(state.activeGroupId));
+safeOn(el.btnMembersLeaveGroup, 'click', () => leaveGroupById(state.activeGroupId));
 safeOn(el.btnDeleteGroup, 'click', deleteCurrentGroup);
 window.deleteCurrentGroup = deleteCurrentGroup;
 
@@ -6066,6 +6197,15 @@ function formatChatDayLabel(d, todayStr, yesterdayStr) {
   return IN_DATE_FMT.format(d);
 }
 
+function formatChatTextWithLinks(text) {
+  const escaped = escapeHtml(text);
+  return escaped.replace(/(https?:\/\/[^\s<>"']+)/gi, (rawUrl) => {
+    const clean = rawUrl.replace(/[.,;:!?)]+$/, '');
+    const trailing = rawUrl.slice(clean.length);
+    return `<a href="${clean}" target="_blank" rel="noopener noreferrer" class="chat-link">${clean}</a>${trailing}`;
+  });
+}
+
 function buildChatBubblesHtml(items, myDeviceId, stateRef) {
   const today = new Date();
   const todayStr = today.toDateString();
@@ -6094,7 +6234,7 @@ function buildChatBubblesHtml(items, myDeviceId, stateRef) {
     parts.push(`
       <div class="chat-bubble ${isMine ? 'mine' : 'peer'}${isConsecutive ? ' consecutive' : ''}">
         ${isConsecutive ? '' : `<div class="chat-sender-name">${escapeHtml(isMine ? 'You' : m.sender_name)}</div>`}
-        <div class="chat-text">${escapeHtml(m.text)}</div>
+        <div class="chat-text">${formatChatTextWithLinks(m.text)}</div>
         <div class="chat-time">${timeStr}</div>
       </div>
     `);
@@ -6225,7 +6365,7 @@ function appendOptimisticMessage(containerId, text) {
   const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   bubble.innerHTML = `
     <div class="chat-sender-name">You</div>
-    <div class="chat-text">${escapeHtml(text)}</div>
+    <div class="chat-text">${formatChatTextWithLinks(text)}</div>
     <div class="chat-time">${timeStr}</div>
   `;
   container.appendChild(bubble);
@@ -6363,6 +6503,12 @@ safeOn(document.getElementById('btn-sheet-archive'), 'click', async () => {
   });
   showToast(nextArchived ? `📦 "${group.name}" archived` : `📂 "${group.name}" unarchived`);
   await refreshData();
+});
+
+safeOn(document.getElementById('btn-sheet-leave'), 'click', () => {
+  const gid = currentActionGroupId;
+  closeModal('modal-group-actions');
+  if (gid) leaveGroupById(gid);
 });
 
 safeOn(document.getElementById('btn-sheet-delete'), 'click', async () => {

@@ -260,12 +260,11 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
                     Uri uri = Uri.parse(url);
                     String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.US) : "";
                     String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.US) : "";
-                    if ("https".equals(scheme) && (
-                            host.equals("github.com")
-                            || host.equals("raw.githubusercontent.com")
-                            || host.equals("supabase.com")
-                            || host.equals("www.supabase.com")
-                    )) {
+                    if ("splitwise".equals(scheme)) {
+                        processIncomingInviteLink(url);
+                        return true;
+                    }
+                    if (("https".equals(scheme) || "http".equals(scheme)) && !host.isEmpty()) {
                         Intent intent = new Intent(Intent.ACTION_VIEW, uri);
                         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                         startActivity(intent);
@@ -998,13 +997,67 @@ public class MainActivity extends Activity implements P2pSyncService.OnSyncListe
         }
 
         @JavascriptInterface
+        public String leaveGroup(String groupId) {
+            try {
+                JSONObject res = (supabaseSyncService != null)
+                        ? supabaseSyncService.leaveGroupOnCloudAndLocal(groupId)
+                        : dbHelper.leaveGroup(groupId, deviceId);
+                if (res.optBoolean("success", false)) {
+                    JSONObject packet = new JSONObject();
+                    packet.put("type", "MEMBER_REMOVED");
+                    packet.put("groupId", groupId);
+                    packet.put("memberId", res.optString("memberId", ""));
+                    packet.put("deviceId", res.optString("deviceId", deviceId));
+                    packet.put("name", res.optString("name", deviceName));
+                    packet.put("removedBy", deviceId);
+                    packet.put("removedAt", res.optString("removedAt", ""));
+                    if (syncService != null) syncService.broadcastMemberRemoved(packet);
+                    if (nearbySyncService != null) nearbySyncService.broadcastMemberRemoved(packet);
+                    broadcastAllSyncs();
+                    notifyWebView("DATA_MERGED");
+                }
+                return res.toString();
+            } catch (Exception e) {
+                return "{\"success\":false,\"error\":\"Error leaving group\"}";
+            }
+        }
+
+        @JavascriptInterface
+        public String removeMemberFromGroup(String groupId, String memberId) {
+            try {
+                JSONObject res = (supabaseSyncService != null)
+                        ? supabaseSyncService.removeMemberFromCloudAndLocal(groupId, memberId)
+                        : dbHelper.removeMemberFromGroup(groupId, memberId, deviceId);
+                if (res.optBoolean("success", false)) {
+                    JSONObject packet = new JSONObject();
+                    packet.put("type", "MEMBER_REMOVED");
+                    packet.put("groupId", groupId);
+                    packet.put("memberId", res.optString("memberId", memberId));
+                    packet.put("deviceId", res.optString("deviceId", ""));
+                    packet.put("name", res.optString("name", "Member"));
+                    packet.put("removedBy", deviceId);
+                    packet.put("removedAt", res.optString("removedAt", ""));
+                    if (syncService != null) syncService.broadcastMemberRemoved(packet);
+                    if (nearbySyncService != null) nearbySyncService.broadcastMemberRemoved(packet);
+                    broadcastAllSyncs();
+                    notifyWebView("DATA_MERGED");
+                }
+                return res.toString();
+            } catch (Exception e) {
+                return "{\"success\":false,\"error\":\"Error removing member\"}";
+            }
+        }
+
+        @JavascriptInterface
         public String getGroupDetail(String groupId) {
             try {
                 JSONObject res = new JSONObject();
                 JSONArray members = dbHelper.listMembers(groupId);
+                JSONArray formerMembers = dbHelper.listFormerMembers(groupId);
                 JSONArray expenses = dbHelper.listExpenses(groupId, false);
                 res.put("group", dbHelper.getGroup(groupId));
                 res.put("members", members);
+                res.put("formerMembers", formerMembers);
                 res.put("expenses", expenses);
 
                 JSONObject bObj = new JSONObject();

@@ -63,6 +63,7 @@ function upsertMember(id, groupId, name, deviceId, joinedAt) {
   const trimmedName = (name && String(name).trim()) ? String(name).trim() : 'Unknown';
   const devId = deviceId || `dev_${randomUUID().slice(0, 8)}`;
   const jAt = joinedAt || new Date().toISOString();
+  if (isMemberRemoved(groupId, id, devId)) return;
   const existing = db.prepare(`SELECT id FROM members WHERE group_id = ? AND device_id = ?`).get(groupId, devId);
   if (existing) {
     db.prepare(`UPDATE members SET name = ? WHERE id = ?`).run(trimmedName, existing.id);
@@ -71,6 +72,170 @@ function upsertMember(id, groupId, name, deviceId, joinedAt) {
   db.prepare(
     `INSERT OR REPLACE INTO members (id, group_id, name, device_id, joined_at) VALUES (?, ?, ?, ?, ?)`
   ).run(id || randomUUID(), groupId, trimmedName, devId, jAt);
+}
+
+function isMemberRemoved(groupId, memberId, deviceId) {
+  if (!groupId) return false;
+  try {
+    if (memberId) {
+      const byMem = db.prepare(`SELECT 1 FROM member_removals WHERE group_id = ? AND member_id = ? LIMIT 1`).get(groupId, memberId);
+      if (byMem) return true;
+    }
+    if (deviceId) {
+      const byDev = db.prepare(`SELECT 1 FROM member_removals WHERE group_id = ? AND device_id = ? LIMIT 1`).get(groupId, deviceId);
+      if (byDev) return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+function clearMemberRemoval(groupId, deviceId) {
+  if (!groupId || !deviceId) return;
+  try {
+    db.prepare(`DELETE FROM member_removals WHERE group_id = ? AND device_id = ?`).run(groupId, deviceId);
+  } catch (_) {}
+}
+
+function listFormerMembers(groupId) {
+  if (!groupId) return [];
+  try {
+    return db.prepare(
+      `SELECT id, group_id, member_id, device_id, name, removed_by, removed_at FROM member_removals WHERE group_id = ? ORDER BY removed_at DESC`
+    ).all(groupId);
+  } catch (_) {
+    return [];
+  }
+}
+
+function recordMemberRemoval(groupId, memberId, deviceId, name, removedBy, removedAt) {
+  if (!groupId || (!memberId && !deviceId)) return null;
+  const ts = removedAt || new Date().toISOString();
+  const remId = `rem_${groupId}_${memberId || deviceId}`;
+  try {
+    db.prepare(
+      `INSERT OR REPLACE INTO member_removals (id, group_id, member_id, device_id, name, removed_by, removed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(remId, groupId, memberId || '', deviceId || '', name || 'Member', removedBy || '', ts);
+  } catch (_) {}
+  return { id: remId, group_id: groupId, member_id: memberId || '', device_id: deviceId || '', name: name || 'Member', removed_by: removedBy || '', removed_at: ts };
+}
+
+function removeMemberFromGroup(groupId, targetMemberId, actorDeviceId) {
+  if (!groupId || !targetMemberId) return { success: false, error: 'Missing group or member ID' };
+  const group = getGroup(groupId);
+  if (!group) return { success: false, error: 'Group not found' };
+  const target = db.prepare(`SELECT * FROM members WHERE id = ? AND group_id = ?`).get(targetMemberId, groupId);
+  if (!target) return { success: false, error: 'Member not found' };
+
+  const isSelfLeave = Boolean(actorDeviceId && target.device_id === actorDeviceId);
+  const isOwner = Boolean(group.created_by && actorDeviceId && group.created_by === actorDeviceId);
+  if (!isSelfLeave && !isOwner) {
+    return { success: false, error: 'Only the group owner can remove other members' };
+  }
+
+  const removedAt = new Date().toISOString();
+  const removal = recordMemberRemoval(groupId, target.id, target.device_id, target.name, actorDeviceId || '', removedAt);
+  db.prepare(`DELETE FROM members WHERE id = ? AND group_id = ?`).run(target.id, groupId);
+
+  const actType = isSelfLeave ? 'MEMBER_LEFT' : 'MEMBER_REMOVED';
+  const actTitle = isSelfLeave ? `${target.name} left the group` : `${target.name} was removed`;
+  logActivity(groupId, actType, '🚪', actTitle, `from "${group.name}"`, null, 0, removedAt, removedAt.split('T')[0]);
+
+  return {
+    success: true,
+    groupId,
+    memberId: target.id,
+    deviceId: target.device_id,
+    name: target.name,
+    removedBy: actorDeviceId || '',
+    removedAt,
+    selfLeft: isSelfLeave,
+    removal,
+  };
+}
+
+function applyRemoteMemberRemoval(groupId, memberId, deviceId, name, removedBy, removedAt, myDeviceId) {
+  if (!groupId || (!memberId && !deviceId)) return false;
+  const group = getGroup(groupId);
+  if (!group) return false;
+  const isSelfLeave = Boolean(removedBy && deviceId && removedBy === deviceId);
+  const isOwnerAction = Boolean(removedBy && group.created_by && removedBy === group.created_by);
+  if (!isSelfLeave && !isOwnerAction) return false;
+
+  if (myDeviceId && deviceId === myDeviceId) {
+    markGroupLeftLocally(groupId, group.name || 'Group');
+    return true;
+  }
+
+  const target = memberId
+    ? db.prepare(`SELECT id, name, device_id FROM members WHERE id = ? AND group_id = ?`).get(memberId, groupId)
+    : db.prepare(`SELECT id, name, device_id FROM members WHERE group_id = ? AND device_id = ?`).get(groupId, deviceId);
+  if (!target && isMemberRemoved(groupId, memberId, deviceId)) return false;
+
+  const finalMemId = (target && target.id) || memberId || '';
+  const finalDevId = (target && target.device_id) || deviceId || '';
+  const finalName = (target && target.name) || name || 'Member';
+  const ts = removedAt || new Date().toISOString();
+
+  recordMemberRemoval(groupId, finalMemId, finalDevId, finalName, removedBy || '', ts);
+  if (target) {
+    db.prepare(`DELETE FROM members WHERE id = ? AND group_id = ?`).run(target.id, groupId);
+  } else if (finalDevId) {
+    db.prepare(`DELETE FROM members WHERE group_id = ? AND device_id = ?`).run(groupId, finalDevId);
+  }
+  const actType = isSelfLeave ? 'MEMBER_LEFT' : 'MEMBER_REMOVED';
+  const actTitle = isSelfLeave ? `${finalName} left the group` : `${finalName} was removed`;
+  logActivity(groupId, actType, '🚪', actTitle, `from "${group.name}"`, null, 0, ts, ts.split('T')[0]);
+  return true;
+}
+
+function markGroupLeftLocally(groupId, groupName) {
+  if (!groupId) return;
+  const ts = new Date().toISOString();
+  const gName = groupName || getGroupName(groupId);
+  deleteGroup(groupId, true);
+  try {
+    db.prepare(
+      `INSERT OR REPLACE INTO group_invites (group_id, group_name, inviter_name, inviter_device_id, received_at, status)
+       VALUES (?, ?, '', '', ?, 'LEFT')`
+    ).run(groupId, gName || 'Group', ts);
+  } catch (_) {}
+  logActivity('', 'GROUP_LEFT', '🚪', 'Left group', `You left "${gName}"`, null, 0, ts, ts.split('T')[0]);
+}
+
+function leaveGroup(groupId, myDeviceId) {
+  if (!groupId) return { success: false, error: 'Missing group ID' };
+  const group = getGroup(groupId);
+  if (!group) return { success: false, error: 'Group not found' };
+  const me = myDeviceId
+    ? db.prepare(`SELECT id, name, device_id FROM members WHERE group_id = ? AND device_id = ?`).get(groupId, myDeviceId)
+    : null;
+  const removedAt = new Date().toISOString();
+  const memberId = me ? me.id : '';
+  const memberName = me ? me.name : '';
+  const gName = group.name || 'Group';
+  const removal = {
+    id: `rem_${groupId}_${memberId || myDeviceId}`,
+    group_id: groupId,
+    member_id: memberId,
+    device_id: myDeviceId || '',
+    name: memberName || 'Member',
+    removed_by: myDeviceId || '',
+    removed_at: removedAt,
+  };
+  markGroupLeftLocally(groupId, gName);
+  return {
+    success: true,
+    groupId,
+    groupName: gName,
+    memberId,
+    deviceId: myDeviceId || '',
+    name: memberName || 'Member',
+    removedBy: myDeviceId || '',
+    removedAt,
+    selfLeft: true,
+    removal,
+  };
 }
 
 function claimMemberSlot(hlcClock, groupId, targetMemberId, myDeviceId, myName) {
@@ -134,6 +299,7 @@ function getOrCreateMember(groupId, name, deviceId) {
 }
 
 function joinGroupStub(groupId, deviceId, yourName) {
+  clearMemberRemoval(groupId, deviceId);
   const existing = getGroup(groupId);
   if (!existing) {
     const now = new Date().toISOString();
@@ -192,11 +358,12 @@ function updateGroupInfo(groupId, name, createdBy, createdAt, updatedHlc = '') {
   );
 }
 
-function deleteGroup(groupId) {
+function deleteGroup(groupId, skipActivityLog = false) {
   if (!groupId) return;
   const gName = getGroupName(groupId);
   db.prepare('DELETE FROM expenses WHERE group_id = ?').run(groupId);
   db.prepare('DELETE FROM members WHERE group_id = ?').run(groupId);
+  try { db.prepare('DELETE FROM member_removals WHERE group_id = ?').run(groupId); } catch (_) {}
   db.prepare('DELETE FROM sync_state WHERE group_id = ?').run(groupId);
   db.prepare('DELETE FROM activity_log WHERE group_id = ?').run(groupId);
   try { db.prepare('DELETE FROM messages WHERE group_id = ?').run(groupId); } catch (_) {}
@@ -207,7 +374,9 @@ function deleteGroup(groupId) {
   try { db.prepare('DELETE FROM group_meta WHERE group_id = ?').run(groupId); } catch (_) {}
   try { db.prepare('DELETE FROM recurring_expenses WHERE group_id = ?').run(groupId); } catch (_) {}
   db.prepare('DELETE FROM groups WHERE id = ?').run(groupId);
-  logActivity('', 'GROUP_DELETED', '🗑️', 'Group deleted', `"${gName}" and all its data were deleted`, null, 0, new Date().toISOString(), new Date().toISOString().split('T')[0]);
+  if (!skipActivityLog) {
+    logActivity('', 'GROUP_DELETED', '🗑️', 'Group deleted', `"${gName}" and all its data were deleted`, null, 0, new Date().toISOString(), new Date().toISOString().split('T')[0]);
+  }
 }
 
 function sanitizeGroupType(raw) {
@@ -367,7 +536,10 @@ function getMemberName(memberId) {
   if (!memberId) return 'Someone';
   try {
     const row = db.prepare('SELECT name FROM members WHERE id = ?').get(memberId);
-    return row && row.name ? row.name : 'Someone';
+    if (row && row.name) return row.name;
+    const rem = db.prepare('SELECT name FROM member_removals WHERE member_id = ? LIMIT 1').get(memberId);
+    if (rem && rem.name) return `${rem.name} (left)`;
+    return 'Someone';
   } catch (_) {
     return 'Someone';
   }
@@ -1634,6 +1806,13 @@ module.exports = {
   updateGroupInfo,
   addMember,
   upsertMember,
+  isMemberRemoved,
+  clearMemberRemoval,
+  listFormerMembers,
+  removeMemberFromGroup,
+  applyRemoteMemberRemoval,
+  leaveGroup,
+  markGroupLeftLocally,
   updateMemberNameForDevice,
   claimMemberSlot,
   getOrCreateMember,

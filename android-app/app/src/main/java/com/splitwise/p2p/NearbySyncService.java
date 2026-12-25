@@ -393,6 +393,42 @@ public class NearbySyncService {
         }
     }
 
+    public void broadcastMemberRemoved(JSONObject packet) {
+        if (packet == null) return;
+        String groupId = packet.optString("groupId", "");
+        String targetDevId = packet.optString("deviceId", "");
+        if (groupId.isEmpty()) return;
+        Set<String> groupMemberDevIds = db.getGroupMemberDeviceIds(groupId);
+        for (String endpointId : connectedEndpoints.keySet()) {
+            if (!Boolean.TRUE.equals(endpointAuthenticated.get(endpointId))) continue;
+            String peerDevId = endpointToDeviceId.get(endpointId);
+            if (peerDevId == null || peerDevId.isEmpty()) continue;
+            Set<String> negotiated = endpointToSharedGroups.get(endpointId);
+            boolean isTarget = !targetDevId.isEmpty() && targetDevId.equals(peerDevId);
+            if (groupMemberDevIds.contains(peerDevId) || (negotiated != null && negotiated.contains(groupId)) || isTarget) {
+                sendPayload(endpointId, packet);
+            }
+        }
+    }
+
+    private void handleMemberRemoved(String endpointId, JSONObject msg) {
+        try {
+            String remoteDeviceId = endpointToDeviceId.get(endpointId);
+            if (remoteDeviceId == null || remoteDeviceId.equals(deviceId)) return;
+            String gid = msg.optString("groupId", "");
+            if (gid.isEmpty() || db.getGroup(gid) == null) return;
+            String targetMemId = msg.optString("memberId", "");
+            String targetDevId = msg.optString("deviceId", "");
+            String targetName = msg.optString("name", "Member");
+            String removedAt = msg.optString("removedAt", "");
+            if (db.applyRemoteMemberRemoval(gid, targetMemId, targetDevId, targetName, remoteDeviceId, removedAt, deviceId)) {
+                mainHandler.post(() -> listener.onDataMerged(1));
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Error handling member removed nearby", e);
+        }
+    }
+
     private void sendPayload(String endpointId, JSONObject msg) {
         try {
             byte[] bytes = msg.toString().getBytes(StandardCharsets.UTF_8);
@@ -493,6 +529,8 @@ public class NearbySyncService {
                 handleInstantChat(endpointId, msg);
             } else if ("GROUP_RENAME".equals(type)) {
                 handleGroupRename(endpointId, msg);
+            } else if ("MEMBER_REMOVED".equals(type)) {
+                handleMemberRemoved(endpointId, msg);
             }
         } catch (Exception e) {
             Log.e(TAG, "Error parsing nearby message", e);
@@ -680,6 +718,7 @@ public class NearbySyncService {
                 header.put("groupId", gid);
                 header.put("info", db.getGroup(gid));
                 header.put("members", db.listMembers(gid));
+                header.put("formerMembers", db.listFormerMembers(gid));
                 header.put("messages", db.listMessages(gid));
                 sendPayload(endpointId, header);
 
@@ -746,6 +785,7 @@ public class NearbySyncService {
                 header.put("groupId", gid);
                 header.put("info", db.getGroup(gid));
                 header.put("members", db.listMembers(gid));
+                header.put("formerMembers", db.listFormerMembers(gid));
                 header.put("messages", db.listMessages(gid));
                 sendPayload(endpointId, header);
 
@@ -809,6 +849,30 @@ public class NearbySyncService {
                         merged++;
                     }
                 }
+            }
+            JSONArray formerMembers = msg.optJSONArray("formerMembers");
+            if (formerMembers != null) {
+                for (int i = 0; i < formerMembers.length(); i++) {
+                    JSONObject fm = formerMembers.getJSONObject(i);
+                    if (db.applyRemoteMemberRemoval(
+                            gid,
+                            fm.optString("member_id", ""),
+                            fm.optString("device_id", ""),
+                            fm.optString("name", "Member"),
+                            fm.optString("removed_by", ""),
+                            fm.optString("removed_at", ""),
+                            deviceId
+                    )) {
+                        merged++;
+                    }
+                }
+            }
+            if (db.getGroup(gid) == null) {
+                if (merged > 0) {
+                    final int cOut = merged;
+                    mainHandler.post(() -> listener.onDataMerged(cOut));
+                }
+                return;
             }
             JSONArray members = msg.optJSONArray("members");
             if (members != null) {
@@ -900,6 +964,25 @@ public class NearbySyncService {
                         }
                     }
                 }
+
+                JSONArray formerMembers = gData.optJSONArray("formerMembers");
+                if (formerMembers != null) {
+                    for (int i = 0; i < formerMembers.length(); i++) {
+                        JSONObject fm = formerMembers.getJSONObject(i);
+                        if (db.applyRemoteMemberRemoval(
+                                gid,
+                                fm.optString("member_id", ""),
+                                fm.optString("device_id", ""),
+                                fm.optString("name", "Member"),
+                                fm.optString("removed_by", ""),
+                                fm.optString("removed_at", ""),
+                                deviceId
+                        )) {
+                            totalMerged++;
+                        }
+                    }
+                }
+                if (db.getGroup(gid) == null) continue;
 
                 JSONArray members = gData.getJSONArray("members");
                 for (int i = 0; i < members.length(); i++) {

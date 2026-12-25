@@ -186,4 +186,16 @@ db.exec(`
   );
 `);
 
+db.exec(`
+  CREATE TABLE IF NOT EXISTS member_removals (
+    id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    removed_by TEXT NOT NULL,
+    removed_at TEXT NOT NULL
+  );
+`);
+
 module.exports = { db, DB_PATH };

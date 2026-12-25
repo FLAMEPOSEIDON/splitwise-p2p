@@ -23,7 +23,7 @@
 const WebSocket = require('ws');
 const { db } = require('./db');
 const { compareHLC } = require('./hlc');
-const { listGroups, listMembers, addMember, listExpenses, getGroup, updateGroupInfo, upsertGroupMetaFromRemote } = require('./expenses');
+const { listGroups, listMembers, addMember, listExpenses, getGroup, updateGroupInfo, upsertGroupMetaFromRemote, listFormerMembers, applyRemoteMemberRemoval } = require('./expenses');
 
 class Sync {
   constructor({ deviceId, deviceName, port, hlcClock, onSyncComplete, onLog }) {
@@ -186,12 +186,13 @@ class Sync {
       const since = (msg.checkpoints && msg.checkpoints[groupId]) || '000000000000000-0000-0000';
 
       const members = listMembers(groupId);
+      const formerMembers = listFormerMembers(groupId);
       const expenses = listExpenses(groupId, { includeDeleted: true }).filter(
         (e) => compareHLC(e.updated_hlc, since) > 0
       );
       const info = getGroup(groupId);
 
-      payload.groups[groupId] = { info, members, expenses };
+      payload.groups[groupId] = { info, members, formerMembers, expenses };
     }
 
     this._send(ws, payload);
@@ -227,7 +228,17 @@ class Sync {
         }
       }
 
-      for (const member of data.members) {
+      if (Array.isArray(data.formerMembers)) {
+        for (const fm of data.formerMembers) {
+          if (applyRemoteMemberRemoval(groupId, fm.member_id, fm.device_id, fm.name, fm.removed_by, fm.removed_at, this.deviceId)) {
+            mergedCount += 1;
+          }
+        }
+      }
+
+      if (!getGroup(groupId)) continue;
+
+      for (const member of (data.members || [])) {
         addMember(groupId, member.name, member.device_id);
       }
 

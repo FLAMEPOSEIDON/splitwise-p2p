@@ -89,6 +89,8 @@ public class SupabaseSyncService {
     private volatile boolean repairedUnpaddedHlc = false;
     private volatile boolean cloudSupportsGroupMeta = true;
     private volatile long cloudGroupMetaRetryAfterMs = 0L;
+    private volatile boolean cloudSupportsMemberRemovals = true;
+    private volatile long cloudMemberRemovalsRetryAfterMs = 0L;
 
     private static String optNonNullString(JSONObject obj, String key, String fallback) {
         if (obj == null || !obj.has(key) || obj.isNull(key)) return fallback;
@@ -630,19 +632,64 @@ public class SupabaseSyncService {
                     }
                 }
 
-                // 1b. Pull members
+                // 1b. Pull member_removals (optional table, graceful fallback with 60s retry)
+                Map<String, Set<String>> removedSetByGroup = new HashMap<>();
+                boolean tryRemPull = cloudSupportsMemberRemovals || System.currentTimeMillis() >= cloudMemberRemovalsRetryAfterMs;
+                if (tryRemPull) {
+                    try {
+                        String remResp = httpRequest("GET", supabaseUrl + "/rest/v1/member_removals?group_id=in." + urlEnc(inClause) + "&select=*", null, null);
+                        cloudSupportsMemberRemovals = true;
+                        cloudMemberRemovalsRetryAfterMs = 0L;
+                        JSONArray remArr = new JSONArray(remResp);
+                        for (int i = 0; i < remArr.length(); i++) {
+                            JSONObject rem = remArr.getJSONObject(i);
+                            String rGid = rem.optString("group_id", "");
+                            String rMemId = rem.optString("member_id", "");
+                            String rDevId = rem.optString("device_id", "");
+                            String rName = rem.optString("name", "Member");
+                            String rBy = rem.optString("removed_by", "");
+                            String rAt = rem.optString("removed_at", "");
+                            if (db.applyRemoteMemberRemoval(rGid, rMemId, rDevId, rName, rBy, rAt, deviceId)) {
+                                totalMerged++;
+                            }
+                            if (!rGid.isEmpty() && !rDevId.isEmpty()) {
+                                removedSetByGroup.computeIfAbsent(rGid, k -> new HashSet<>()).add(rDevId);
+                            }
+                        }
+                    } catch (Exception remErr) {
+                        String rMsg = String.valueOf(remErr.getMessage());
+                        if (rMsg.contains("PGRST205") || rMsg.contains("does not exist") || rMsg.contains("HTTP 404") || rMsg.contains("missing")) {
+                            cloudSupportsMemberRemovals = false;
+                            cloudMemberRemovalsRetryAfterMs = System.currentTimeMillis() + 60_000L;
+                        }
+                    }
+                }
+
+                // 1c. Pull members
                 String mResp = httpRequest("GET", supabaseUrl + "/rest/v1/members?group_id=in." + urlEnc(inClause) + "&select=*", null, null);
                 JSONArray remoteMembers = new JSONArray(mResp);
                 for (int i = 0; i < remoteMembers.length(); i++) {
                     JSONObject rm = remoteMembers.getJSONObject(i);
+                    String rmGid = rm.getString("group_id");
+                    String rmDev = rm.getString("device_id");
+                    if (db.getGroup(rmGid) == null) continue;
+                    Set<String> remSet = removedSetByGroup.get(rmGid);
+                    if (remSet != null && remSet.contains(rmDev)) continue;
                     db.upsertMember(
                             rm.optString("id", null),
-                            rm.getString("group_id"),
+                            rmGid,
                             rm.getString("name"),
-                            rm.getString("device_id"),
+                            rmDev,
                             rm.optString("joined_at", null)
                     );
                 }
+
+                // Prune any groups this device left or was removed from during pull
+                List<String> remainingGids = new ArrayList<>();
+                for (String gid : groupIds) {
+                    if (db.getGroup(gid) != null) remainingGids.add(gid);
+                }
+                groupIds = remainingGids;
 
                 // 1c/1d. Batch-probe which groups actually have remote changes before per-group delta pulls
                 Set<String> expChangedGroups = probeChangedGroups(groupIds, "expenses", "updated_hlc", CP_PULL);
@@ -1096,6 +1143,69 @@ public class SupabaseSyncService {
     /**
      * Claims an existing member slot on Supabase (and locally), removing any redundant local stub row.
      */
+    private void pushMemberRemovalCloud(JSONObject removal) {
+        if (!isEnabled() || !isNetworkAvailable() || removal == null) return;
+        String gid = removal.optString("group_id", "");
+        if (gid.isEmpty()) return;
+        String memId = removal.optString("member_id", "");
+        String devId = removal.optString("device_id", "");
+        if (!memId.isEmpty()) {
+            try {
+                httpRequest("DELETE", supabaseUrl + "/rest/v1/members?id=eq." + urlEnc(memId), null, null);
+            } catch (Exception ignored) {}
+        }
+        if (!devId.isEmpty()) {
+            try {
+                httpRequest("DELETE", supabaseUrl + "/rest/v1/members?group_id=eq." + urlEnc(gid) + "&device_id=eq." + urlEnc(devId), null, null);
+            } catch (Exception ignored) {}
+        }
+        try {
+            JSONArray batch = new JSONArray();
+            batch.put(removal);
+            Map<String, String> h = new HashMap<>();
+            h.put("Prefer", "resolution=merge-duplicates,return=minimal");
+            httpRequest("POST", supabaseUrl + "/rest/v1/member_removals?on_conflict=id", batch.toString(), h);
+            cloudSupportsMemberRemovals = true;
+            cloudMemberRemovalsRetryAfterMs = 0L;
+        } catch (Exception remErr) {
+            String rMsg = String.valueOf(remErr.getMessage());
+            if (rMsg.contains("PGRST205") || rMsg.contains("does not exist") || rMsg.contains("HTTP 404") || rMsg.contains("missing")) {
+                cloudSupportsMemberRemovals = false;
+                cloudMemberRemovalsRetryAfterMs = System.currentTimeMillis() + 60_000L;
+            }
+        }
+    }
+
+    public JSONObject removeMemberFromCloudAndLocal(String groupId, String targetMemberId) {
+        JSONObject localRes = db.removeMemberFromGroup(groupId, targetMemberId, deviceId);
+        if (!localRes.optBoolean("success", false)) {
+            return localRes;
+        }
+        JSONObject removal = localRes.optJSONObject("removal");
+        if (isEnabled() && isNetworkAvailable() && removal != null) {
+            syncExecutor.execute(() -> {
+                pushMemberRemovalCloud(removal);
+                runSyncInternal();
+            });
+        }
+        return localRes;
+    }
+
+    public JSONObject leaveGroupOnCloudAndLocal(String groupId) {
+        JSONObject localRes = db.leaveGroup(groupId, deviceId);
+        if (!localRes.optBoolean("success", false)) {
+            return localRes;
+        }
+        JSONObject removal = localRes.optJSONObject("removal");
+        if (isEnabled() && isNetworkAvailable() && removal != null) {
+            syncExecutor.execute(() -> {
+                pushMemberRemovalCloud(removal);
+                runSyncInternal();
+            });
+        }
+        return localRes;
+    }
+
     public JSONObject claimMemberOnCloudAndLocal(String groupId, String targetMemberId, String myName) {
         JSONObject localRes = db.claimMemberSlot(hlcClock, groupId, targetMemberId, deviceId, myName);
         if (!localRes.optBoolean("success", false)) {

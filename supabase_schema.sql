@@ -67,8 +67,20 @@ CREATE TABLE IF NOT EXISTS public.cloud_presence (
   last_seen_at TEXT NOT NULL
 );
 
+-- 6. Member Removals table (tombstones for Leave Group & Remove Member across offline peers)
+CREATE TABLE IF NOT EXISTS public.member_removals (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  removed_by TEXT NOT NULL,
+  removed_at TEXT NOT NULL
+);
+
 -- Performance indexes for fast incremental HLC delta sync
 CREATE INDEX IF NOT EXISTS idx_members_group_id ON public.members (group_id);
+CREATE INDEX IF NOT EXISTS idx_member_removals_group_id ON public.member_removals (group_id);
 CREATE INDEX IF NOT EXISTS idx_expenses_group_hlc ON public.expenses (group_id, updated_hlc);
 CREATE INDEX IF NOT EXISTS idx_messages_group_hlc ON public.messages (group_id, hlc);
 CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON public.messages (group_id, timestamp);
@@ -76,7 +88,7 @@ CREATE INDEX IF NOT EXISTS idx_presence_last_seen ON public.cloud_presence (last
 
 -- Ensure anon/authenticated roles have schema & table privileges
 GRANT USAGE ON SCHEMA public TO anon, authenticated;
-GRANT ALL ON TABLE public.groups, public.members, public.expenses, public.messages, public.cloud_presence TO anon, authenticated;
+GRANT ALL ON TABLE public.groups, public.members, public.expenses, public.messages, public.cloud_presence, public.member_removals TO anon, authenticated;
 
 -- Enable Row Level Security with anon access for peer-to-peer group sync
 ALTER TABLE public.groups ENABLE ROW LEVEL SECURITY;
@@ -84,6 +96,7 @@ ALTER TABLE public.members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.expenses ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.messages ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.cloud_presence ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.member_removals ENABLE ROW LEVEL SECURITY;
 
 DO $$
 BEGIN
@@ -102,6 +115,9 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'cloud_presence' AND policyname = 'Allow splitwise_p2p presence access') THEN
     CREATE POLICY "Allow splitwise_p2p presence access" ON public.cloud_presence FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
   END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'member_removals' AND policyname = 'Allow splitwise_p2p member_removals access') THEN
+    CREATE POLICY "Allow splitwise_p2p member_removals access" ON public.member_removals FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+  END IF;
 END $$;
 
 -- Enable Supabase Realtime so remote group members get live updates
@@ -110,6 +126,7 @@ ALTER TABLE public.members REPLICA IDENTITY FULL;
 ALTER TABLE public.expenses REPLICA IDENTITY FULL;
 ALTER TABLE public.messages REPLICA IDENTITY FULL;
 ALTER TABLE public.cloud_presence REPLICA IDENTITY FULL;
+ALTER TABLE public.member_removals REPLICA IDENTITY FULL;
 
 DO $$
 BEGIN
@@ -131,6 +148,10 @@ BEGIN
   END;
   BEGIN
     ALTER PUBLICATION supabase_realtime ADD TABLE public.cloud_presence;
+  EXCEPTION WHEN duplicate_object THEN NULL;
+  END;
+  BEGIN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.member_removals;
   EXCEPTION WHEN duplicate_object THEN NULL;
   END;
 END $$;

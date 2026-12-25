@@ -354,6 +354,50 @@ public class P2pSyncService {
         });
     }
 
+    public void broadcastMemberRemoved(JSONObject packet) {
+        if (packet == null) return;
+        final String groupId = packet.optString("groupId", "");
+        final String targetDevId = packet.optString("deviceId", "");
+        if (groupId.isEmpty()) return;
+        threadPool.execute(() -> {
+            try {
+                Set<String> groupMemberDevIds = db.getGroupMemberDeviceIds(groupId);
+                List<P2pSessionCrypto.EncryptedChannel> snapshot;
+                synchronized (activeChannels) {
+                    snapshot = new ArrayList<>(activeChannels);
+                }
+                for (P2pSessionCrypto.EncryptedChannel ch : snapshot) {
+                    try {
+                        Set<String> negotiated = channelToSharedGroups.get(ch);
+                        boolean inShared = negotiated != null && negotiated.contains(groupId);
+                        boolean inMembers = groupMemberDevIds.contains(ch.remoteDeviceId);
+                        boolean isTarget = !targetDevId.isEmpty() && targetDevId.equals(ch.remoteDeviceId);
+                        if (inShared || inMembers || isTarget) {
+                            ch.sendJson(packet);
+                        }
+                    } catch (Exception ignored) {}
+                }
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private void handleMemberRemoved(P2pSessionCrypto.EncryptedChannel channel, JSONObject msg) {
+        try {
+            String remoteDeviceId = channel.remoteDeviceId;
+            if (remoteDeviceId == null || remoteDeviceId.equals(deviceId)) return;
+            String gid = msg.optString("groupId", "");
+            if (gid.isEmpty() || db.getGroup(gid) == null) return;
+            String targetMemId = msg.optString("memberId", "");
+            String targetDevId = msg.optString("deviceId", "");
+            String targetName = msg.optString("name", "Member");
+            String removedAt = msg.optString("removedAt", "");
+            // Verify authenticated sender is actually allowed (must match removedBy)
+            if (db.applyRemoteMemberRemoval(gid, targetMemId, targetDevId, targetName, remoteDeviceId, removedAt, deviceId)) {
+                mainHandler.post(() -> listener.onDataMerged(1));
+            }
+        } catch (Exception ignored) {}
+    }
+
     public synchronized void updateDeviceName(String newName) {
         if (newName == null || newName.trim().isEmpty()) return;
         this.deviceName = newName.trim();
@@ -390,6 +434,8 @@ public class P2pSyncService {
                         handleInstantChat(channel, msg);
                     } else if ("GROUP_RENAME".equals(type)) {
                         handleGroupRename(channel, msg);
+                    } else if ("MEMBER_REMOVED".equals(type)) {
+                        handleMemberRemoved(channel, msg);
                     }
                 } catch (Exception ignored) {}
             }
@@ -629,6 +675,7 @@ public class P2pSyncService {
                 JSONObject gData = new JSONObject();
                 gData.put("info", db.getGroup(gid));
                 gData.put("members", db.listMembers(gid));
+                gData.put("formerMembers", db.listFormerMembers(gid));
                 gData.put("expenses", db.listExpenses(gid, true));
                 gData.put("messages", db.listMessages(gid));
                 groupsObj.put(gid, gData);
@@ -673,6 +720,7 @@ public class P2pSyncService {
                 JSONObject gData = new JSONObject();
                 gData.put("info", db.getGroup(gid));
                 gData.put("members", db.listMembers(gid));
+                gData.put("formerMembers", db.listFormerMembers(gid));
 
                 JSONArray allExpenses = db.listExpenses(gid, true);
                 JSONArray filtered = new JSONArray();
@@ -742,6 +790,26 @@ public class P2pSyncService {
                             }
                         }
                     }
+
+                    JSONArray formerMembers = gData.optJSONArray("formerMembers");
+                    if (formerMembers != null) {
+                        for (int i = 0; i < formerMembers.length(); i++) {
+                            JSONObject fm = formerMembers.getJSONObject(i);
+                            if (db.applyRemoteMemberRemoval(
+                                    gid,
+                                    fm.optString("member_id", ""),
+                                    fm.optString("device_id", ""),
+                                    fm.optString("name", "Member"),
+                                    fm.optString("removed_by", ""),
+                                    fm.optString("removed_at", ""),
+                                    deviceId
+                            )) {
+                                totalMerged++;
+                            }
+                        }
+                    }
+
+                    if (db.getGroup(gid) == null) continue;
 
                     JSONArray members = gData.optJSONArray("members");
                     if (members != null) {

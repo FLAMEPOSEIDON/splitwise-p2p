@@ -61,6 +61,60 @@ body {
   scrollbar-width: none;
   -ms-overflow-style: none;
   text-rendering: optimizeSpeed;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+input,
+textarea,
+code,
+.chat-text,
+.group-id-badge,
+.selectable-text {
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
+}
+
+.chat-link {
+  color: #38bdf8;
+  text-decoration: underline;
+  word-break: break-all;
+}
+
+.chat-bubble.mine .chat-link {
+  color: #d1fae5;
+}
+
+.member-owner-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: #fbbf24;
+  vertical-align: middle;
+}
+
+.btn-remove-member {
+  font-size: 0.72rem;
+  padding: 4px 9px;
+  color: var(--rose);
+  border-color: rgba(244, 63, 94, 0.4);
+  background: rgba(244, 63, 94, 0.08);
+  white-space: nowrap;
+}
+
+.btn-remove-member:hover,
+.btn-remove-member:active {
+  background: rgba(244, 63, 94, 0.2);
+  border-color: var(--rose);
 }
 
 body.modal-open {

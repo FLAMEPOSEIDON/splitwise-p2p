@@ -277,6 +277,9 @@
           <button class="btn-action-pill" id="btn-export-csv">
             <span>📤 Export CSV</span>
           </button>
+          <button class="btn-action-pill" id="btn-leave-group" style="color: #fbbf24; border-color: rgba(245, 158, 11, 0.4);">
+            <span>🚪 Leave</span>
+          </button>
           <button class="btn-action-pill" id="btn-delete-group" style="color: var(--danger); border-color: rgba(239, 68, 68, 0.4);">
             <span>🗑️ Delete</span>
           </button>
@@ -368,6 +371,12 @@
             Send an instant group invite to discovered nearby phones with SettleMint.
           </p>
           <div id="group-nearby-invite-list"></div>
+        </div>
+
+        <div style="margin-top: 16px;">
+          <button type="button" class="btn btn-secondary btn-block" id="btn-members-leave-group" style="color: #fbbf24; border-color: rgba(245, 158, 11, 0.4);">
+            🚪 Leave This Group
+          </button>
         </div>
       </div>
 
@@ -1231,6 +1240,14 @@
           <div class="sheet-action-text">
             <div class="sheet-action-label" id="btn-sheet-archive-label">Archive Group</div>
             <div class="sheet-action-sub">Hide from active list without losing history</div>
+          </div>
+        </button>
+
+        <button type="button" class="sheet-action-item" id="btn-sheet-leave">
+          <span class="sheet-action-icon">🚪</span>
+          <div class="sheet-action-text">
+            <div class="sheet-action-label" style="color: #fbbf24;">Leave Group</div>
+            <div class="sheet-action-sub">Leave this group and remove it from your device</div>
           </div>
         </button>
 

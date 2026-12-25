@@ -469,6 +469,7 @@ class WebServer {
         return;
       }
       const members = expenses.listMembers(groupId);
+      const formerMembers = expenses.listFormerMembers(groupId);
       const expList = expenses.listExpenses(groupId);
       const balances = expenses.computeBalances(groupId);
       const settlements = expenses.computePairwiseDebts(groupId);
@@ -477,6 +478,7 @@ class WebServer {
       sendJson(200, {
         group,
         members,
+        formerMembers,
         expenses: expList,
         balances,
         settlements,
@@ -519,6 +521,45 @@ class WebServer {
         const updated = expenses.renameGroup(groupId, body.name.trim(), this.hlcClock);
         this.broadcastUpdate('GROUP_RENAMED', { groupId, name: body.name.trim() });
         sendJson(200, { success: true, group: updated });
+      });
+      return;
+    }
+
+    // POST /api/groups/:id/leave (Leave group for current device)
+    const leaveGroupMatch = pathname.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/leave$/);
+    if (leaveGroupMatch && req.method === 'POST') {
+      const groupId = leaveGroupMatch[1];
+      Promise.resolve(
+        this.supabaseSync
+          ? this.supabaseSync.leaveGroupOnCloudAndLocal(groupId)
+          : expenses.leaveGroup(groupId, this.deviceId)
+      ).then((resLeave) => {
+        if (resLeave && resLeave.success) {
+          this.broadcastUpdate('GROUP_LEFT', { groupId });
+          sendJson(200, resLeave);
+        } else {
+          sendJson(400, resLeave || { success: false, error: 'Could not leave group' });
+        }
+      });
+      return;
+    }
+
+    // DELETE /api/groups/:id/members/:memberId (Owner removes a member, or member removes self)
+    const removeMemberMatch = pathname.match(/^\/api\/groups\/([a-zA-Z0-9_-]+)\/members\/([a-zA-Z0-9_-]+)$/);
+    if (removeMemberMatch && req.method === 'DELETE') {
+      const groupId = removeMemberMatch[1];
+      const memberId = removeMemberMatch[2];
+      Promise.resolve(
+        this.supabaseSync
+          ? this.supabaseSync.removeMemberFromCloudAndLocal(groupId, memberId)
+          : expenses.removeMemberFromGroup(groupId, memberId, this.deviceId)
+      ).then((resRem) => {
+        if (resRem && resRem.success) {
+          this.broadcastUpdate('MEMBER_REMOVED', { groupId, memberId });
+          sendJson(200, resRem);
+        } else {
+          sendJson(resRem && /owner/i.test(resRem.error || '') ? 403 : 400, resRem || { success: false, error: 'Could not remove member' });
+        }
       });
       return;
     }

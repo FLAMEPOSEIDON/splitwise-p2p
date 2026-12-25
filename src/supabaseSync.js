@@ -220,11 +220,47 @@ class SupabaseSyncManager {
           }
         }
 
-        // 1b. Members
+        // 1b. Pull member_removals (optional table, graceful fallback with 60s retry)
+        const removedSetByGroup = new Map();
+        const tryRemovalsPull = this.cloudSupportsMemberRemovals !== false || Date.now() >= (this.cloudMemberRemovalsRetryAfterMs || 0);
+        if (tryRemovalsPull) {
+          try {
+            const remRows = await this._httpRequest('GET', `${baseUrl}/rest/v1/member_removals?group_id=in.${encodeURIComponent(inClause)}&select=*`);
+            this.cloudSupportsMemberRemovals = true;
+            this.cloudMemberRemovalsRetryAfterMs = 0;
+            if (Array.isArray(remRows)) {
+              for (const rem of remRows) {
+                if (expenses.applyRemoteMemberRemoval(rem.group_id, rem.member_id, rem.device_id, rem.name, rem.removed_by, rem.removed_at, this.deviceId)) {
+                  totalMerged++;
+                }
+                if (rem.group_id && rem.device_id) {
+                  if (!removedSetByGroup.has(rem.group_id)) removedSetByGroup.set(rem.group_id, new Set());
+                  removedSetByGroup.get(rem.group_id).add(rem.device_id);
+                }
+              }
+            }
+          } catch (remErr) {
+            const rMsg = String((remErr && remErr.message) || '');
+            if (rMsg.includes('PGRST205') || rMsg.includes('does not exist') || rMsg.includes('404') || rMsg.includes('missing')) {
+              this.cloudSupportsMemberRemovals = false;
+              this.cloudMemberRemovalsRetryAfterMs = Date.now() + 60000;
+            }
+          }
+        }
+
+        // 1c. Members
         const remoteMembers = await this._httpRequest('GET', `${baseUrl}/rest/v1/members?group_id=in.${encodeURIComponent(inClause)}&select=*`);
         for (const rm of remoteMembers) {
+          if (!expenses.getGroup(rm.group_id)) continue;
+          const remSet = removedSetByGroup.get(rm.group_id);
+          if (remSet && remSet.has(rm.device_id)) continue;
           expenses.upsertMember(rm.id, rm.group_id, rm.name, rm.device_id, rm.joined_at);
         }
+
+        // Prune any groups this device left or was removed from during phase 1b
+        const activeGroupIds = groupIds.filter((gid) => Boolean(expenses.getGroup(gid)));
+        groupIds.length = 0;
+        groupIds.push(...activeGroupIds);
 
         // 1c & 1d. Expenses & Messages per group
         for (const gid of groupIds) {
@@ -589,6 +625,7 @@ class SupabaseSyncManager {
         }
         await this.claimMemberOnCloudAndLocal(groupId, claimMemberId, yourName);
       } else {
+        expenses.clearMemberRemoval(groupId, this.deviceId);
         const cur = expenses.getGroup(groupId);
         if (!cur) {
           expenses.joinGroupStub(groupId, this.deviceId, yourName || 'Me');
@@ -606,6 +643,55 @@ class SupabaseSyncManager {
     } catch (err) {
       return { success: false, error: err.message };
     }
+  }
+
+  async _pushMemberRemovalCloud(removal) {
+    if (!this.isEnabled() || !removal || !removal.group_id) return;
+    const baseUrl = this.config.url;
+    if (removal.member_id) {
+      try {
+        await this._httpRequest('DELETE', `${baseUrl}/rest/v1/members?id=eq.${encodeURIComponent(removal.member_id)}`);
+      } catch (_) {}
+    }
+    if (removal.device_id) {
+      try {
+        await this._httpRequest(
+          'DELETE',
+          `${baseUrl}/rest/v1/members?group_id=eq.${encodeURIComponent(removal.group_id)}&device_id=eq.${encodeURIComponent(removal.device_id)}`
+        );
+      } catch (_) {}
+    }
+    try {
+      await this._httpRequest('POST', `${baseUrl}/rest/v1/member_removals?on_conflict=id`, [removal], { Prefer: 'resolution=merge-duplicates,return=minimal' });
+      this.cloudSupportsMemberRemovals = true;
+      this.cloudMemberRemovalsRetryAfterMs = 0;
+    } catch (remErr) {
+      const rMsg = String((remErr && remErr.message) || '');
+      if (rMsg.includes('PGRST205') || rMsg.includes('does not exist') || rMsg.includes('404') || rMsg.includes('missing')) {
+        this.cloudSupportsMemberRemovals = false;
+        this.cloudMemberRemovalsRetryAfterMs = Date.now() + 60000;
+      }
+    }
+  }
+
+  async removeMemberFromCloudAndLocal(groupId, targetMemberId) {
+    const res = expenses.removeMemberFromGroup(groupId, targetMemberId, this.deviceId);
+    if (!res.success) return res;
+    if (this.isEnabled() && res.removal) {
+      await this._pushMemberRemovalCloud(res.removal);
+      this.scheduleSync();
+    }
+    return res;
+  }
+
+  async leaveGroupOnCloudAndLocal(groupId) {
+    const res = expenses.leaveGroup(groupId, this.deviceId);
+    if (!res.success) return res;
+    if (this.isEnabled() && res.removal) {
+      await this._pushMemberRemovalCloud(res.removal);
+      this.scheduleSync();
+    }
+    return res;
   }
 
   async claimMemberOnCloudAndLocal(groupId, targetMemberId, myName) {
